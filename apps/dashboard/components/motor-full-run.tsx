@@ -12,7 +12,7 @@ import {
 
 type StageSettings = Omit<
   MotorFullRunStage,
-  "runIds" | "lastSuccessRate" | "lastBestFitness"
+  "runIds" | "runStartIndex" | "lastSuccessRate" | "lastBestFitness"
 >;
 
 export function MotorFullRunPanel({
@@ -49,7 +49,7 @@ export function MotorFullRunPanel({
     motorSessions.map((session, index) => ({
       session: session.id,
       agents: Math.min(32, maxAgents),
-      episodes: 64,
+      episodes: session.id === "M8" ? 64 : 20 * motorTrialPlan(1, Math.min(32, maxAgents)).episodesPerEvolution,
       ticksPerEpisode: 80,
       tickMs: 100,
       seed: 42 + index,
@@ -69,6 +69,15 @@ export function MotorFullRunPanel({
   );
   const selectedPlan =
     plans.find((plan) => plan.id === selectedPlanId) ?? activePlan ?? plans[0];
+  async function navigateStage(direction: "next-stage" | "previous-stage") {
+    if (!selectedPlan) return;
+    setSubmitting(true);
+    try {
+      acceptPlan(await act(`phase3a/full-runs/${selectedPlan.id}/${direction}`, {}));
+    } finally {
+      setSubmitting(false);
+    }
+  }
   const update = (index: number, change: Partial<StageSettings>) =>
     setStages((current) =>
       current.map((stage, position) =>
@@ -94,6 +103,8 @@ export function MotorFullRunPanel({
         stage.agents > limit
       )
         return [`${stage.session}: agent count must be 1–${limit}`];
+      if (index > 0 && index < 8 && stage.agents !== stages[0].agents)
+        return [`${stage.session}: use the M0 agent count to carry every genome forward`];
       if (
         !Number.isInteger(stage.episodes) ||
         stage.episodes < (index === 8 ? 1 : population.episodesPerEvolution)
@@ -101,6 +112,8 @@ export function MotorFullRunPanel({
         return [
           `${stage.session}: allow at least ${index === 8 ? 1 : population.episodesPerEvolution} trial episodes`,
         ];
+      if (index < 8 && stage.episodes % population.episodesPerEvolution !== 0)
+        return [`${stage.session}: use a whole number of generations`];
       if (stage.episodes * stage.maxAttempts > 100000)
         return [`${stage.session}: total retry episodes exceed 100,000`];
       if (
@@ -149,9 +162,9 @@ export function MotorFullRunPanel({
         <div>
           <h3>Full Run · M0–M8</h3>
           <p>
-            Train each motor session in order. Each completed stage passes its
-            champion to the next. Set conditions below to control when it
-            advances.
+            Train each motor session in order. M0–M7 carry the full population
+            into the next stage; M8 evaluates the frozen M7 champion. Set
+            conditions below to control when it advances.
           </p>
         </div>
         {!!plans.length && (
@@ -164,7 +177,7 @@ export function MotorFullRunPanel({
               {plans.map((plan) => (
                 <option key={plan.id} value={plan.id}>
                   {plan.id.slice(0, 8)} · {plan.status} ·{" "}
-                  {Math.min(plan.stageIndex + 1, 9)}/9
+                  {Math.min(plan.stageIndex + 1, plan.stages.length)}/{plan.stages.length}
                 </option>
               ))}
             </select>
@@ -183,21 +196,23 @@ export function MotorFullRunPanel({
             <strong>
               {selectedPlan.status === "completed"
                 ? "All sessions complete"
-                : `${selectedPlan.stages[Math.min(selectedPlan.stageIndex, 8)].session} · ${selectedPlan.status}`}
+                : `${selectedPlan.stages[Math.min(selectedPlan.stageIndex, selectedPlan.stages.length - 1)].continuous ? "Mixed movement" : selectedPlan.stages[Math.min(selectedPlan.stageIndex, selectedPlan.stages.length - 1)].session} · ${selectedPlan.status}`}
             </strong>
-            <span>{selectedPlan.stageIndex}/9 stages passed</span>
+            <span>{selectedPlan.status === "completed" ? "All stages reached" : `Stage ${Math.min(selectedPlan.stageIndex + 1, selectedPlan.stages.length)} of ${selectedPlan.stages.length}`}</span>
           </div>
-          <progress value={selectedPlan.stageIndex} max={9} />
+          <progress value={selectedPlan.stageIndex} max={selectedPlan.stages.length} />
           {selectedPlan.error && <p role="status">{selectedPlan.error}</p>}
+          {selectedPlan.pendingStageIndex !== undefined &&
+            <p role="status">Switching to {selectedPlan.stages[selectedPlan.pendingStageIndex].session} from the latest completed generation…</p>}
           <div className="motor-full-run-progress-grid">
             {selectedPlan.stages.map((stage, index) => {
-              const latest = stage.runIds.at(-1);
+              const latest = stage.runIds.slice(stage.runStartIndex ?? 0).at(-1);
               const run = latest
                 ? runs.find((entry) => entry.id === latest)
                 : undefined;
               return (
-                <div key={stage.session}>
-                  <strong>{stage.session}</strong>
+                <div key={`${stage.session}-${index}`}>
+                  <strong>{stage.continuous ? "Mixed movement · ongoing" : stage.session}</strong>
                   <span>
                     {index < selectedPlan.stageIndex
                       ? "Passed"
@@ -222,6 +237,14 @@ export function MotorFullRunPanel({
               );
             })}
           </div>
+          {["running", "paused", "completed", "failed"].includes(selectedPlan.status) &&
+            <div className="input-actions">
+              <button type="button" disabled={submitting || !available || selectedPlan.pendingStageIndex !== undefined || selectedPlan.stageIndex === 0}
+                onClick={() => navigateStage("previous-stage")}>Previous stage</button>
+              <button type="button" disabled={submitting || !available || selectedPlan.pendingStageIndex !== undefined || selectedPlan.stageIndex >= selectedPlan.stages.length - 1}
+                onClick={() => navigateStage("next-stage")}>Next stage</button>
+              <small>Stage changes use the latest completed NEAT generation; earlier runs stay in the history.</small>
+            </div>}
           {activePlan?.id === selectedPlan.id && (
             <div className="input-actions">
               {selectedPlan.status === "running" ? (
@@ -297,10 +320,8 @@ export function MotorFullRunPanel({
                 episodes:
                   session.id === "M8"
                     ? defaults.episodes
-                    : Math.max(
-                        defaults.episodes,
-                        motorTrialPlan(1, defaults.agents).episodesPerEvolution,
-                      ),
+                    : Math.max(1, Math.ceil(defaults.episodes / motorTrialPlan(1, defaults.agents).episodesPerEvolution)) *
+                      motorTrialPlan(1, defaults.agents).episodesPerEvolution,
                 ticksPerEpisode: defaults.ticksPerEpisode,
                 tickMs: defaults.tickMs,
                 seed: (defaults.seed + index) % 2147483648,
@@ -330,7 +351,7 @@ export function MotorFullRunPanel({
               <summary>
                 <strong>{stage.session}</strong> {motorSessions[index].name}
                 <span>
-                  {stage.agents} agents · {stage.episodes} episodes ·{" "}
+                  {stage.agents} agents · {index === 8 ? `${stage.episodes} trial episodes` : `${stage.episodes / minimum} generations`} ·{" "}
                   {stage.minSuccessRate
                     ? `${(stage.minSuccessRate * 100).toFixed(0)}% success`
                     : "completion"}
@@ -345,19 +366,23 @@ export function MotorFullRunPanel({
                     max={maxAgents}
                     value={stage.agents}
                     onChange={(event) =>
-                      update(index, { agents: Number(event.target.value) })
+                      update(index, {
+                        agents: Number(event.target.value),
+                        ...(index < 8 ? { episodes: Math.max(1, Math.ceil(stage.episodes / minimum)) *
+                          motorTrialPlan(1, Math.max(1, Number(event.target.value))).episodesPerEvolution } : {}),
+                      })
                     }
                   />
                 </label>
                 <label>
-                  Trial episodes
+                  {index === 8 ? "Trial episodes" : "Generations"}
                   <input
                     type="number"
-                    min={minimum}
-                    max={100000}
-                    value={stage.episodes}
+                    min={1}
+                    max={index === 8 ? 100000 : Math.floor(100000 / minimum)}
+                    value={index === 8 ? stage.episodes : stage.episodes / minimum}
                     onChange={(event) =>
-                      update(index, { episodes: Number(event.target.value) })
+                      update(index, { episodes: Number(event.target.value) * minimum })
                     }
                   />
                 </label>

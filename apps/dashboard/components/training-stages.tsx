@@ -62,7 +62,7 @@ export function TrainingStages({
       const stageId: TrainingStageId | undefined = run.spec.preview
         ? "phase0"
         : run.spec.stage === "motor"
-          ? "phase3a"
+          ? run.spec.locomotion ? "phase3b" : "phase3a"
           : run.spec.stage === "pvp"
             ? "phase3d"
             : run.spec.stage === "interaction"
@@ -91,6 +91,7 @@ export function TrainingStages({
                     {stage ? `${stage.code} · ${stage.name}` : run.spec.stage}
                     {run.spec.combat ? ` · ${run.spec.combat}` : ""}
                     {run.spec.motor ? ` · ${run.spec.motor}` : ""}
+                    {run.spec.interaction ? ` · ${run.spec.interaction}` : ""}
                   </strong>
                   <span>
                     {run.status} · trial {run.episode}/{run.spec.episodes} · run {run.id.slice(0, 8)}
@@ -126,8 +127,8 @@ export function TrainingStages({
       </section>
       <p className="notice">
         Phase 0 offers a live agent preview, Phase 1A has supervised training,
-        and Phase 3A has motor skill sessions. Phase 3D has combat sessions. Other stages are planned from the training
-        roadmap.
+        Phase 3A trains motor skills, 3C trains targeting and mining, and 3D trains combat.
+        Crafting, placement, and container skills have separate planned stages in Phase 3.
       </p>
       {trainingPhases.map((name, phase) => (
         <section
@@ -160,7 +161,7 @@ export function TrainingStages({
                     ) : (
                       <Badge
                         status={
-                          stage.id === "phase1a" || stage.id === "phase0" || stage.id === "phase3a" || stage.id === "phase3c" || stage.id === "phase3d"
+                          stage.id === "phase1a" || stage.id === "phase0" || stage.id === "phase2b" || stage.id === "phase3a" || stage.id === "phase3c" || stage.id === "phase3d"
                             ? "ready"
                             : "not implemented"
                         }
@@ -177,12 +178,20 @@ export function TrainingStages({
                       ? "Live agent preview · no training"
                       : stage.id === "phase1a"
                         ? "Supervised training · checkpoints · fine-tuning · loss graphs"
+                        : stage.id === "phase2b"
+                          ? "Mob segmentation · dataset import · supervised baseline"
                         : stage.id === "phase3a"
                           ? "M0–M8 · NEAT reinforcement learning · isolated arenas"
                         : stage.id === "phase3c"
-                          ? "A0–A2 targeting · M0–M5 mining · structured SkillResult"
+                          ? "A0–A1 targeting · M0–M5 mining · NEAT Full Run"
                         : stage.id === "phase3d"
                           ? "C0–C35 · NEAT combat training · isolated mob arenas"
+                        : stage.id === "phase3e"
+                          ? "Recipes · ingredients · crafting workstations"
+                        : stage.id === "phase3f"
+                          ? "Block placement · item use · equipment"
+                        : stage.id === "phase3g"
+                          ? "Containers · item transfer · smelting"
                         : "Planned stage · training not yet available"}
                   </small>
                   <label className="stage-completion">
@@ -197,7 +206,7 @@ export function TrainingStages({
                     onClick={() => onOpen(stage.id)}
                     aria-label={`Open Phase ${stage.code} · ${stage.name}`}
                   >
-                    {stage.id === "phase1a" || stage.id === "phase0" || stage.id === "phase3a" || stage.id === "phase3c" || stage.id === "phase3d"
+                    {stage.id === "phase1a" || stage.id === "phase0" || stage.id === "phase2b" || stage.id === "phase3a" || stage.id === "phase3c" || stage.id === "phase3d"
                       ? "Open stage"
                       : "View planned stage"}
                     <ArrowUpRight size={14} aria-hidden="true" />

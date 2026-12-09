@@ -13,6 +13,8 @@ import type {
   AgentInputFrame,
   CaptureFrame,
   BackendSnapshot,
+  CombatArenaOperation,
+  CombatArenaSnapshot,
 } from "@mlcraft/core";
 import { Store } from "./store.js";
 import {
@@ -25,6 +27,7 @@ import { LocalProcessExecutor, type RunExecutor } from "./executor.js";
 import { initialPlayback, changePlayback } from "./playback.js";
 import { DEFAULT_AGENT_SETUP } from "@mlcraft/core";
 import { arenaSpawn } from "../../../packages/core/src/arenas.js";
+import { agentSetupSchema } from "./agent-setup.js";
 export class Scheduler {
   private soundRequests = new Map<string, {
     runId: string;
@@ -169,6 +172,9 @@ export class Scheduler {
   modelSnapshot(id: string) {
     return this.models.get(id);
   }
+  clearModelSnapshots(runIds: string[]) {
+    for (const runId of runIds) this.models.delete(runId);
+  }
   private workers = new Map<string, ChildProcess>();
   private kills = new Map<string, ReturnType<typeof setTimeout>>();
   private closing = false;
@@ -196,6 +202,7 @@ export class Scheduler {
         runId: string,
         arena: ArenaSpec,
         agents: number,
+        combat?: boolean,
       ) => Promise<void>;
       spawn: (
         requestId: string,
@@ -204,7 +211,7 @@ export class Scheduler {
         index: number,
       ) => Promise<void>;
       cancel: (runId: string) => void;
-      status?: (requestId: string, runId: string) => Promise<Array<{ alive: number; kills: number }>>;
+      status?: (requestId: string, runId: string, operation?: CombatArenaOperation) => Promise<CombatArenaSnapshot>;
     },
     private rules?: {
       apply: (
@@ -217,6 +224,7 @@ export class Scheduler {
     },
     private naturalSpawn?: (username: string, radius: number) => void,
     private naturalTarget?: (requestId: string, username: string, target: import("@mlcraft/core").ArenaPoint) => Promise<import("@mlcraft/core").ArenaPoint>,
+    private canLaunch: (run: Run) => boolean = () => true,
   ) {}
   capacity() {
     return {
@@ -288,6 +296,7 @@ export class Scheduler {
   pump() {
     if (this.closing) return;
     for (const run of this.store.queued()) {
+      if (!this.canLaunch(run)) continue;
       const cap = this.capacity();
       if (cap.activeRuns >= cap.maxRuns) break;
       if (cap.activeAgents + run.spec.agents > cap.maxAgents) continue;
@@ -298,6 +307,7 @@ export class Scheduler {
         continue;
       this.update(run.id, { status: "running" });
       const child = this.executor.launch(run);
+      let activeArena = run.spec.arena;
       this.workers.set(run.id, child);
       this.log(run.id, `Worker started (${run.spec.agents} agents)`);
       child.stdout?.on("data", (d) =>
@@ -314,7 +324,7 @@ export class Scheduler {
       );
       child.on("message", (message: WorkerMessage) => {
         const current = this.store.getRun(run.id)!;
-        if (current.status === "cancelled" && message.type !== "models") return;
+        if (["cancelled", "interrupted"].includes(current.status) && message.type !== "models") return;
         switch (message.type) {
           case "sound": {
             const pending = this.soundRequests.get(message.requestId);
@@ -438,7 +448,8 @@ export class Scheduler {
                     run.id,
                     runArena,
                     current.spec.agents,
-                  );
+                    current.spec.stage === "pvp",
+                  ).then(() => { activeArena = runArena; });
                 const index = Number(
                   message.username.slice(`rl_${run.id.slice(0, 6)}_`.length),
                 );
@@ -467,7 +478,7 @@ export class Scheduler {
               if (child.connected) child.send({ type: "setup-result", requestId: message.requestId, error: "Combat arena status unavailable" }, () => {});
               break;
             }
-            this.arena.status(message.requestId, run.id).then(
+            this.arena.status(message.requestId, run.id, message.operation).then(
               (status) => { if (child.connected) child.send({ type: "setup-result", requestId: message.requestId, status }, () => {}); },
               (error) => { if (child.connected) child.send({ type: "setup-result", requestId: message.requestId, error: (error as Error).message }, () => {}); },
             );
@@ -497,14 +508,18 @@ export class Scheduler {
               break;
             }
             Promise.resolve()
-              .then(() =>
-                this.setupAgent!(message.requestId, message.username, {
-                  ...(run.spec.setup ?? DEFAULT_AGENT_SETUP),
-                  ...(run.spec.arena
-                    ? { spawn: arenaSpawn(run.spec.arena, Number(suffix)) }
-                    : {}),
-                }),
-              )
+              .then(() => {
+                const submitted = run.spec.continuous && message.setup
+                  ? agentSetupSchema.parse(message.setup)
+                  : undefined;
+                const arena = run.spec.stage === "pvp" ? activeArena : run.spec.arena;
+                const managed = {
+                  ...(submitted ?? run.spec.setup ?? DEFAULT_AGENT_SETUP),
+                  ...(arena ? { spawn: arenaSpawn(arena, Number(suffix)) } : {}),
+                };
+                return this.setupAgent!(message.requestId, message.username,
+                  submitted && run.spec.stage !== "pvp" ? submitted : managed);
+              })
               .then(
                 () => result(),
                 (error) => result((error as Error).message),
@@ -621,6 +636,7 @@ export class Scheduler {
         this.publish();
       });
       child.on("error", (err) => {
+        if (["interrupted", "cancelled"].includes(this.store.getRun(run.id)!.status)) return;
         this.update(run.id, { status: "failed", error: err.message });
         this.log(run.id, err.message, "error");
       });
@@ -760,15 +776,21 @@ export class Scheduler {
       });
     });
   }
-  async close() {
+  async close(preserveForRecovery = false) {
     this.closing = true;
     const pending = [...this.workers.entries()].map(async ([id, child]) => {
       const exit = new Promise<void>((resolve) =>
         child.once("close", () => resolve()),
       );
       const state = this.store.getRun(id)!.status;
-      if (["running", "paused", "pausing"].includes(state))
-        this.action(id, "cancel");
+      if (["running", "paused", "pausing"].includes(state)) {
+        if (preserveForRecovery) {
+          this.update(id, { status: "interrupted", error: "Control service stopped; checkpoint recovery pending.",
+            recovery: { status: "pending", wasPaused: state !== "running" } });
+          if (child.connected) child.send({ type: "cancel" });
+          this.kills.set(id, setTimeout(() => child.kill("SIGKILL"), 5000));
+        } else this.action(id, "cancel");
+      }
       await exit;
     });
     await Promise.all(pending);

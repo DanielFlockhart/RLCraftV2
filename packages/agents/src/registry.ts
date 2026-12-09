@@ -1,8 +1,8 @@
 import type { Policy, Trainer, StageId, RunSpec } from "@mlcraft/core";
 import { PlaceholderPolicy, PlaceholderTrainer } from "./policy.js";
 import { MotorNeat, MotorPolicy, MotorTrainer } from "./motor-neat.js";
-import { CombatNeat, CombatPolicy, CombatTrainer } from "./combat-neat.js";
-import { InteractionBaselinePolicy, InteractionBaselineTrainer } from "./interaction-baseline.js";
+import { CombatNeat, CombatPolicy, CombatTrainer, ScriptedCombatPolicy } from "./combat-neat.js";
+import { InteractionPolicy, InteractionTrainer } from "./interaction-neat.js";
 export interface TrainingPlugin {
   createPolicy(agentId: string, spec: RunSpec): Policy;
   createTrainer(spec: RunSpec): Trainer;
@@ -11,9 +11,16 @@ const placeholder: TrainingPlugin = {
   createPolicy: () => new PlaceholderPolicy(),
   createTrainer: () => new PlaceholderTrainer(),
 };
+let interactionPopulation: MotorNeat | undefined;
 const interaction: TrainingPlugin = {
-  createPolicy: () => new InteractionBaselinePolicy(),
-  createTrainer: () => new InteractionBaselineTrainer(),
+  createTrainer: (spec) => {
+    interactionPopulation = new MotorNeat(spec);
+    return new InteractionTrainer(interactionPopulation);
+  },
+  createPolicy: (agentId, spec) => {
+    if (!interactionPopulation) throw new Error("Interaction trainer must initialize before policies");
+    return new InteractionPolicy(interactionPopulation, Number(agentId.slice(agentId.lastIndexOf("_") + 1)), spec);
+  },
 };
 let motorPopulation: MotorNeat | undefined;
 const motor: TrainingPlugin = {
@@ -32,7 +39,8 @@ const combat: TrainingPlugin = {
     combatPopulation = new CombatNeat(spec);
     return new CombatTrainer(combatPopulation);
   },
-  createPolicy: (agentId) => {
+  createPolicy: (agentId, spec) => {
+    if (spec.combatBaseline) return new ScriptedCombatPolicy();
     if (!combatPopulation) throw new Error("Combat trainer must initialize before policies");
     return new CombatPolicy(combatPopulation, Number(agentId.slice(agentId.lastIndexOf("_") + 1)));
   },

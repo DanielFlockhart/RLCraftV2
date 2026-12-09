@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "id": "minecraft-mobs-v1",
+  "description": "Minecraft 1.18.1 mob classes; other labelled mobs are ignored.",
+  "classes": ["background", "creeper", "zombie", "skeleton", "spider", "cow", "pig", "sheep"],
+  "ignore_index": 255
+}

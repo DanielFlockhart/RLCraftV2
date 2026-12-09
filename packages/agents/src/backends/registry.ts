@@ -275,6 +275,7 @@ export async function loadBackendRegistry(
         context.inputs,
         context.assetDirectory,
         context.combatBounds,
+        context.combatOpponent,
       );
     },
     {

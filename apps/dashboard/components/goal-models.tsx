@@ -20,6 +20,8 @@ import type {
   GoalModelJob,
 } from "@mlcraft/core";
 import { PlayerInventory } from "./player-inventory";
+import { KnownStorageInventories } from "./storage-inventories";
+import { InventoryLayoutControl } from "./inventory-layout-control";
 
 const percentage = (value: number | null | undefined) =>
   value == null ? "—" : `${(value * 100).toFixed(1)}%`;
@@ -71,6 +73,7 @@ export function GoalModels({ online }: { online: boolean }) {
   const [prediction, setPrediction] = useState<GoalPrediction>();
   const [predictionModel, setPredictionModel] = useState("");
   const [inventorySlot, setInventorySlot] = useState<number>();
+  const [organized, setOrganized] = useState(true);
   const [showTraining, setShowTraining] = useState(false);
   const [parentId, setParentId] = useState("");
   const [trainingMode, setTrainingMode] = useState<"fine_tune" | "continue">(
@@ -106,7 +109,7 @@ export function GoalModels({ online }: { online: boolean }) {
     datasets?.jobs.filter(
       (job) =>
         job.status === "completed" &&
-        job.generatorId === "phase1a" &&
+        ["phase1a", "progression"].includes(job.generatorId) &&
         job.artifacts.includes("train.jsonl"),
     ) ?? [];
   const sourceId = datasetId || eligible[0]?.id || "";
@@ -209,6 +212,12 @@ export function GoalModels({ online }: { online: boolean }) {
       )}
       <section className="panel dataset-panel">
         <h2>Phase 1A models</h2>
+        <p className="world-help">
+          Train all 75 progression objectives and prerequisite goals with
+          separate player and storage inventories.{" "}
+          <Link href="/?view=datasets">Create a full-progression dataset</Link>{" "}
+          with one million training examples by default.
+        </p>
         <div className="dataset-actions">
           <button
             className="primary"
@@ -263,10 +272,10 @@ export function GoalModels({ online }: { online: boolean }) {
               : "Train Phase 1A goal prediction"}
           </h2>
           <p className="world-help">
-            Learn the iron-pickaxe progression prior from inventory totals and
-            player/world context. Train and validation splits must contain
-            examples. Test and OOD splits are evaluated after selecting the best
-            checkpoint.
+            Learn the selected dataset's progression policy from its requested
+            objective, carried items, known storage and player/world context.
+            Train and validation splits must contain examples. Test and OOD
+            splits are evaluated after selecting the best checkpoint.
           </p>
           <form
             onSubmit={(event) => {
@@ -338,7 +347,10 @@ export function GoalModels({ online }: { online: boolean }) {
                   </option>
                   {eligible.map((job) => (
                     <option key={job.id} value={job.id}>
-                      {job.id.slice(0, 8)} ·{" "}
+                      {job.generatorId === "progression"
+                        ? "Full progression"
+                        : "Iron pickaxe"}{" "}
+                      · {job.id.slice(0, 8)} ·{" "}
                       {new Date(job.createdAt).toLocaleString()}
                     </option>
                   ))}
@@ -568,6 +580,7 @@ export function GoalModels({ online }: { online: boolean }) {
                         <th>Rows</th>
                         <th>Top 1</th>
                         <th>Top 3</th>
+                        <th>Raw top 1</th>
                         <th>Invalid before mask</th>
                         <th>Invalid after mask</th>
                         <th>Blocked accuracy</th>
@@ -581,6 +594,7 @@ export function GoalModels({ online }: { online: boolean }) {
                             <td>{value.rows.toLocaleString()}</td>
                             <td>{percentage(value.top1)}</td>
                             <td>{percentage(value.top3)}</td>
+                            <td>{percentage(value.raw_top1)}</td>
                             <td>{percentage(value.raw_invalid_rate)}</td>
                             <td>{percentage(value.masked_invalid_rate)}</td>
                             <td>{percentage(value.blocked_accuracy)}</td>
@@ -594,7 +608,9 @@ export function GoalModels({ online }: { online: boolean }) {
                   Goal accuracy is measured on non-blocked examples and includes
                   COMPLETE. The legality mask guarantees valid selections;
                   blocked accuracy measures the learned blocked output
-                  independently.
+                  independently. Raw top 1 measures the network before legality
+                  filtering; a single valid candidate can make masked accuracy
+                  high even before learning.
                 </p>
                 <details>
                   <summary>Test performance by goal and sample family</summary>
@@ -647,6 +663,62 @@ export function GoalModels({ online }: { online: boolean }) {
                     </div>
                   </div>
                 </details>
+                {focus.evaluation.splits.test.per_objective && (
+                  <details>
+                    <summary>
+                      Test performance across every progression objective
+                    </summary>
+                    <div className="table-wrap">
+                      <table>
+                        <thead>
+                          <tr>
+                            <th>Objective</th>
+                            <th>Rows</th>
+                            <th>Selection accuracy</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {Object.entries(
+                            focus.evaluation.splits.test.per_objective,
+                          ).map(([name, value]) => (
+                            <tr key={name}>
+                              <td>{name}</td>
+                              <td>{value.rows.toLocaleString()}</td>
+                              <td>{percentage(value.accuracy)}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </details>
+                )}
+                {focus.evaluation.splits.test.per_world_scenario && (
+                  <details>
+                    <summary>Test performance by world-state scenario</summary>
+                    <div className="table-wrap">
+                      <table>
+                        <thead>
+                          <tr>
+                            <th>World state</th>
+                            <th>Rows</th>
+                            <th>Selection accuracy</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {Object.entries(
+                            focus.evaluation.splits.test.per_world_scenario,
+                          ).map(([name, value]) => (
+                            <tr key={name}>
+                              <td>{name.replaceAll("_", " ")}</td>
+                              <td>{value.rows.toLocaleString()}</td>
+                              <td>{percentage(value.accuracy)}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </details>
+                )}
               </>
             )}
             <div className="dataset-actions">
@@ -736,9 +808,17 @@ export function GoalModels({ online }: { online: boolean }) {
               {example && (
                 <div className="goal-prediction-grid">
                   <div>
+                    <InventoryLayoutControl
+                      organized={organized}
+                      onChange={(value) => {
+                        setOrganized(value);
+                        setInventorySlot(undefined);
+                      }}
+                    />
                     <PlayerInventory
                       value={example.inventory}
                       onSelect={setInventorySlot}
+                      organized={organized}
                     />
                     {inventorySlot !== undefined && (
                       <div>
@@ -754,6 +834,10 @@ export function GoalModels({ online }: { online: boolean }) {
                         </pre>
                       </div>
                     )}
+                    <KnownStorageInventories
+                      inventories={example.storage_inventories}
+                      organized={organized}
+                    />
                     <p>
                       Teacher: <b>{example.target.goal ?? "BLOCKED"}</b>
                     </p>
@@ -762,7 +846,9 @@ export function GoalModels({ online }: { online: boolean }) {
                       <pre className="dataset-raw-data">
                         {JSON.stringify(
                           {
+                            objective: example.objective,
                             inventory: example.inventory,
+                            storage_inventories: example.storage_inventories,
                             context: example.context,
                           },
                           null,

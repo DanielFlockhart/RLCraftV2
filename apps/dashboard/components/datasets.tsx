@@ -5,7 +5,7 @@ import type { DatasetSnapshot, DatasetJob } from "@mlcraft/core";
 
 export function Datasets({ online }: { online: boolean }) {
   const [data, setData] = useState<DatasetSnapshot>();
-  const [generatorId, setGeneratorId] = useState("phase1a");
+  const [generatorId, setGeneratorId] = useState("progression");
   const [parameters, setParameters] = useState<Record<string, number>>({});
   const [parentId, setParentId] = useState("");
   const [selected, setSelected] = useState("");
@@ -234,6 +234,12 @@ export function Datasets({ online }: { online: boolean }) {
                   </td>
                   <td>
                     <div className="dataset-actions">
+                      <Link
+                        className="run-link"
+                        href={`/datasets/${job.id}/analyse`}
+                      >
+                        Analyse
+                      </Link>
                       {job.status === "running" ? (
                         <button
                           disabled={!online || busy}
@@ -302,6 +308,9 @@ export function Datasets({ online }: { online: boolean }) {
             </p>
           )}
           <div className="dataset-actions">
+            <Link className="run-link" href={`/datasets/${focus.id}/analyse`}>
+              Analyse dataset →
+            </Link>
             {focus.status === "completed" && (
               <Link className="run-link" href={`/datasets/${focus.id}`}>
                 Inspect examples →

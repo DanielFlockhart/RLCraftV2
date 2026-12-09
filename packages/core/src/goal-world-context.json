@@ -1,0 +1,315 @@
+{
+  "dimension_overworld": {
+    "group": "dimension",
+    "type": "boolean",
+    "label": "dimension overworld"
+  },
+  "dimension_nether": {
+    "group": "dimension",
+    "type": "boolean",
+    "label": "dimension nether"
+  },
+  "dimension_end": {
+    "group": "dimension",
+    "type": "boolean",
+    "label": "dimension end"
+  },
+  "nether_portal_known": {
+    "group": "portals",
+    "type": "boolean",
+    "label": "nether portal known"
+  },
+  "nether_portal_accessible": {
+    "group": "portals",
+    "type": "boolean",
+    "label": "nether portal accessible"
+  },
+  "nether_portal_nearby": {
+    "group": "portals",
+    "type": "boolean",
+    "label": "nether portal nearby"
+  },
+  "nether_portal_active": {
+    "group": "portals",
+    "type": "boolean",
+    "label": "nether portal active"
+  },
+  "nether_portal_frame_ready": {
+    "group": "portals",
+    "type": "boolean",
+    "label": "nether portal frame ready"
+  },
+  "portal_build_site_accessible": {
+    "group": "portals",
+    "type": "boolean",
+    "label": "portal build site accessible"
+  },
+  "end_portal_known": {
+    "group": "portals",
+    "type": "boolean",
+    "label": "end portal known"
+  },
+  "end_portal_accessible": {
+    "group": "portals",
+    "type": "boolean",
+    "label": "end portal accessible"
+  },
+  "end_portal_nearby": {
+    "group": "portals",
+    "type": "boolean",
+    "label": "end portal nearby"
+  },
+  "end_portal_active": {
+    "group": "portals",
+    "type": "boolean",
+    "label": "end portal active"
+  },
+  "end_portal_frames_known": {
+    "group": "portals",
+    "type": "boolean",
+    "label": "end portal frames known"
+  },
+  "end_exit_portal_active": {
+    "group": "portals",
+    "type": "boolean",
+    "label": "end exit portal active"
+  },
+  "end_exit_portal_accessible": {
+    "group": "portals",
+    "type": "boolean",
+    "label": "end exit portal accessible"
+  },
+  "end_exit_portal_nearby": {
+    "group": "portals",
+    "type": "boolean",
+    "label": "end exit portal nearby"
+  },
+  "fortress_known": {
+    "group": "structures",
+    "type": "boolean",
+    "label": "fortress known"
+  },
+  "fortress_accessible": {
+    "group": "structures",
+    "type": "boolean",
+    "label": "fortress accessible"
+  },
+  "fortress_nearby": {
+    "group": "structures",
+    "type": "boolean",
+    "label": "fortress nearby"
+  },
+  "blaze_spawner_known": {
+    "group": "structures",
+    "type": "boolean",
+    "label": "blaze spawner known"
+  },
+  "blaze_spawner_accessible": {
+    "group": "structures",
+    "type": "boolean",
+    "label": "blaze spawner accessible"
+  },
+  "blaze_spawner_nearby": {
+    "group": "structures",
+    "type": "boolean",
+    "label": "blaze spawner nearby"
+  },
+  "stronghold_known": {
+    "group": "structures",
+    "type": "boolean",
+    "label": "stronghold known"
+  },
+  "stronghold_accessible": {
+    "group": "structures",
+    "type": "boolean",
+    "label": "stronghold accessible"
+  },
+  "stronghold_nearby": {
+    "group": "structures",
+    "type": "boolean",
+    "label": "stronghold nearby"
+  },
+  "main_end_island_accessible": {
+    "group": "structures",
+    "type": "boolean",
+    "label": "main end island accessible"
+  },
+  "main_end_island_nearby": {
+    "group": "structures",
+    "type": "boolean",
+    "label": "main end island nearby"
+  },
+  "end_gateway_known": {
+    "group": "structures",
+    "type": "boolean",
+    "label": "end gateway known"
+  },
+  "end_gateway_accessible": {
+    "group": "structures",
+    "type": "boolean",
+    "label": "end gateway accessible"
+  },
+  "end_gateway_nearby": {
+    "group": "structures",
+    "type": "boolean",
+    "label": "end gateway nearby"
+  },
+  "end_city_known": {
+    "group": "structures",
+    "type": "boolean",
+    "label": "end city known"
+  },
+  "end_city_accessible": {
+    "group": "structures",
+    "type": "boolean",
+    "label": "end city accessible"
+  },
+  "end_city_nearby": {
+    "group": "structures",
+    "type": "boolean",
+    "label": "end city nearby"
+  },
+  "end_ship_known": {
+    "group": "structures",
+    "type": "boolean",
+    "label": "end ship known"
+  },
+  "end_ship_accessible": {
+    "group": "structures",
+    "type": "boolean",
+    "label": "end ship accessible"
+  },
+  "end_ship_nearby": {
+    "group": "structures",
+    "type": "boolean",
+    "label": "end ship nearby"
+  },
+  "dragon_alive": {
+    "group": "combat",
+    "type": "boolean",
+    "label": "dragon alive"
+  },
+  "hostile_threat_nearby": {
+    "group": "combat",
+    "type": "boolean",
+    "label": "hostile threat nearby"
+  },
+  "villager_known": {
+    "group": "trading",
+    "type": "boolean",
+    "label": "villager known"
+  },
+  "villager_accessible": {
+    "group": "trading",
+    "type": "boolean",
+    "label": "villager accessible"
+  },
+  "villager_nearby": {
+    "group": "trading",
+    "type": "boolean",
+    "label": "villager nearby"
+  },
+  "cleric_trade_unlocked": {
+    "group": "trading",
+    "type": "boolean",
+    "label": "cleric trade unlocked"
+  },
+  "cleric_stock_available": {
+    "group": "trading",
+    "type": "boolean",
+    "label": "cleric stock available"
+  },
+  "piglin_known": {
+    "group": "trading",
+    "type": "boolean",
+    "label": "piglin known"
+  },
+  "piglin_accessible": {
+    "group": "trading",
+    "type": "boolean",
+    "label": "piglin accessible"
+  },
+  "piglin_nearby": {
+    "group": "trading",
+    "type": "boolean",
+    "label": "piglin nearby"
+  },
+  "piglin_hostile": {
+    "group": "trading",
+    "type": "boolean",
+    "label": "piglin hostile"
+  },
+  "gold_armor_equipped": {
+    "group": "trading",
+    "type": "boolean",
+    "label": "gold armor equipped"
+  },
+  "enderman_accessible": {
+    "group": "trading",
+    "type": "boolean",
+    "label": "enderman accessible"
+  },
+  "furnace_accessible": {
+    "group": "workstations",
+    "type": "boolean",
+    "label": "furnace accessible"
+  },
+  "can_sleep": {
+    "group": "workstations",
+    "type": "boolean",
+    "label": "can sleep"
+  },
+  "water_source_accessible": {
+    "group": "workstations",
+    "type": "boolean",
+    "label": "water source accessible"
+  },
+  "lava_source_accessible": {
+    "group": "workstations",
+    "type": "boolean",
+    "label": "lava source accessible"
+  },
+  "safe_to_craft": {
+    "group": "safety",
+    "type": "boolean",
+    "label": "safe to craft"
+  },
+  "on_fire": {
+    "group": "safety",
+    "type": "boolean",
+    "label": "on fire"
+  },
+  "in_water": {
+    "group": "safety",
+    "type": "boolean",
+    "label": "in water"
+  },
+  "end_portal_frames_remaining": {
+    "group": "portals",
+    "type": "integer",
+    "min": 0,
+    "max": 12,
+    "label": "end portal frames remaining"
+  },
+  "end_crystals_remaining": {
+    "group": "combat",
+    "type": "integer",
+    "min": 0,
+    "max": 10,
+    "label": "end crystals remaining"
+  },
+  "cleric_pearl_price": {
+    "group": "trading",
+    "type": "integer",
+    "min": 0,
+    "max": 64,
+    "label": "cleric pearl price"
+  },
+  "air": {
+    "group": "safety",
+    "type": "integer",
+    "min": 0,
+    "max": 300,
+    "label": "air"
+  }
+}

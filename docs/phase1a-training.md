@@ -134,3 +134,7 @@ checkpoint reloads for each prediction. Responses contain the objective, chosen
 goal/ID, status, masked and raw probabilities, validity mask, ranked valid goals,
 learned blocked probability and worker latency. Agent execution remains a later
 integration step.
+
+## Full-progression model
+
+Phase 1A now also supports objective-conditioned full-progression training with separate storage inventories and a bounded streaming loader. See [full-progression goal training](progression-goal-training.md). The original fixed iron-pickaxe model documented in this guide remains compatible with its saved datasets and checkpoints.

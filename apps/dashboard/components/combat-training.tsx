@@ -1,19 +1,22 @@
 "use client";
 import { useEffect, useState } from "react";
-import {
-  CartesianGrid,
-  Line,
-  LineChart,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from "recharts";
-import type { Run } from "@mlcraft/core";
-import { combatSessions, combatSetup } from "../../../packages/core/src/combat";
-import { CombatFullRunPanel } from "./combat-full-run";
+import type { CombatFullRun, CombatSession, Metric, Run } from "@mlcraft/core";
+import { combatSessions, combatSetup, combatTrialPlan, MAX_COMBAT_POPULATION } from "../../../packages/core/src/combat";
+import { summarizeCombatFitness, type CombatFitnessSegment } from "../../../packages/core/src/combat-fitness";
+import { CombatFullRunPanel, type CombatPlanFitness } from "./combat-full-run";
+import { CombatArchitectures } from "./combat-architecture";
+import { NeatStageFitnessChart, type StageFitnessPoint } from "./neat-stage-fitness";
+import { NeatTrainingCharts, neatChartSeries } from "./neat-training-charts";
 
 type WorldStatus = { ready: boolean; server: string; reason: string };
+type CombatHistory = {
+  trials: Array<NonNullable<Metric["combat"]> & { episode: number }>;
+  evolutions: Array<CombatFitnessSegment["evolutions"][number] & {
+    bestFitness: number; generationBestFitness?: number; species: number; generationBestWins?: number;
+  }>;
+  episodes: Array<CombatFitnessSegment["episodes"][number] & { reward: number }>;
+};
+const emptyHistory: CombatHistory = { trials: [], evolutions: [], episodes: [] };
 const terminal = new Set(["completed", "interrupted", "failed", "cancelled"]);
 function jsonl<T>(body: string): T[] {
   return body
@@ -27,54 +30,63 @@ function jsonl<T>(body: string): T[] {
       }
     });
 }
-function CombatChart({
-  rows,
-  field,
-  label,
-  color,
-}: {
-  rows: Array<Record<string, number>>;
-  field: string;
-  label: string;
-  color: string;
-}) {
-  return (
-    <div className="chart">
-      {rows.length ? (
-        <ResponsiveContainer width="100%" height="100%">
-          <LineChart
-            data={rows}
-            margin={{ top: 10, right: 15, left: -15, bottom: 0 }}
-          >
-            <CartesianGrid
-              stroke="#25332f"
-              vertical={false}
-              strokeDasharray="3 5"
-            />
-            <XAxis dataKey="episode" stroke="#788b82" fontSize={10} />
-            <YAxis stroke="#788b82" fontSize={10} />
-            <Tooltip
-              contentStyle={{
-                background: "#17231d",
-                border: "1px solid #35483c",
-              }}
-            />
-            <Line
-              dataKey={field}
-              name={label}
-              type="monotone"
-              stroke={color}
-              strokeWidth={2}
-              dot={false}
-              isAnimationActive={false}
-            />
-          </LineChart>
-        </ResponsiveContainer>
-      ) : (
-        <p className="chart-empty">Waiting for completed trials…</p>
-      )}
-    </div>
-  );
+
+async function readCombatHistory(runId: string, signal: AbortSignal): Promise<CombatHistory> {
+  async function read<T>(name: string): Promise<T[]> {
+    const response = await fetch(`/api/control/runs/${runId}/artifacts/${name}`, {
+      cache: "no-store",
+      signal,
+    });
+    if (response.status === 404) return [];
+    if (!response.ok) throw new Error(`Could not load ${name}: ${response.status}`);
+    return jsonl<T>(await response.text());
+  }
+  const [trials, evolutions, episodes] = await Promise.all([
+    read<CombatHistory["trials"][number]>("combat-trials.jsonl"),
+    read<CombatHistory["evolutions"][number]>("evolution.jsonl"),
+    read<CombatFitnessSegment["episodes"][number]>("episodes.jsonl"),
+  ]);
+  return {
+    trials,
+    evolutions,
+    episodes: episodes.map(({ episode, agents, combat }) => ({
+      episode,
+      agents: agents.map(({ reward }) => ({ reward })),
+      combat: combat && { trials: combat.trials },
+      reward: agents.reduce((sum, agent) => sum + agent.reward, 0) / Math.max(1, agents.length),
+    })),
+  };
+}
+
+function mergeHistoryRows<T>(rows: T[], index: (row: T) => number): T[] {
+  return [...new Map(rows.map((row) => [index(row), row])).values()]
+    .sort((a, b) => index(a) - index(b));
+}
+
+function useCombatPlanFitness(plan: CombatFullRun | undefined, runs: Run[], online: boolean) {
+  const [fitness, setFitness] = useState<CombatPlanFitness>();
+  const planId = plan?.id;
+  const activeRun = runs.find((run) => run.id === plan?.stages[plan.stageIndex]?.runIds.at(-1));
+  const activeEvolution = activeRun
+    ? Math.floor(Math.max(0, activeRun.episode - 1) /
+        combatTrialPlan(1, activeRun.spec.agents, activeRun.spec.combatPopulation).episodesPerEvolution)
+    : 0;
+  const revision = plan
+    ? `${plan.status}:${plan.stageIndex}:${activeRun?.status}:${activeEvolution}:${plan.stages.map((stage) => stage.runIds.join(",")).join("|")}`
+    : "";
+  useEffect(() => {
+    if (!online || !planId) return;
+    const controller = new AbortController();
+    fetch(`/api/control/phase3d/full-runs/${planId}/fitness`, {
+      cache: "no-store", signal: controller.signal,
+    }).then(async (response) => {
+      if (!response.ok) return;
+      const result: CombatPlanFitness = await response.json();
+      if (!controller.signal.aborted) setFitness(result);
+    }).catch(() => {});
+    return () => controller.abort();
+  }, [online, planId, revision]);
+  return fitness?.id === planId ? fitness : undefined;
 }
 
 export function CombatTraining({
@@ -100,30 +112,111 @@ export function CombatTraining({
   );
   const [world, setWorld] = useState<WorldStatus>();
   const [busy, setBusy] = useState(false);
+  const [clearArmed, setClearArmed] = useState(false);
+  const [clearResult, setClearResult] = useState("");
+  const [checkpointRunIds, setCheckpointRunIds] = useState<string[]>();
   const [agents, setAgents] = useState(Math.min(32, maxAgents));
-  const [episodes, setEpisodes] = useState(64);
-  const [ticksPerEpisode, setTicksPerEpisode] = useState(120);
+  const [population, setPopulation] = useState(256);
+  const [generations, setGenerations] = useState(40);
+  const [ticksPerEpisode, setTicksPerEpisode] = useState(240);
   const [tickMs, setTickMs] = useState(100);
-  const [seed, setSeed] = useState(42);
+  const [seed, setSeed] = useState(43);
   const [sourceRunId, setSourceRunId] = useState("");
+  const [evaluationSource, setEvaluationSource] = useState("baseline");
+  const [combatObjective, setCombatObjective] = useState<NonNullable<Run["spec"]["combatObjective"]>>("defeat");
+  const [evaluationSession, setEvaluationSession] = useState<CombatSession>("C0");
   const [resumeRunId, setResumeRunId] = useState("");
   const [additionalEpisodes, setAdditionalEpisodes] = useState(64);
   const [selectedRunId, setSelectedRunId] = useState("");
-  const [trials, setTrials] = useState<
-    Array<{ episode: number; winRate: number; kills: number }>
-  >([]);
-  const [evolutions, setEvolutions] = useState<
-    Array<{ episode: number; bestFitness: number; species: number; generationBestWins?: number }>
-  >([]);
-  const [episodesHistory, setEpisodesHistory] = useState<
-    Array<{ episode: number; reward: number }>
-  >([]);
+  const [plans, setPlans] = useState<CombatFullRun[]>([]);
+  const [selectedPlanId, setSelectedPlanId] = useState("");
+  const [history, setHistory] = useState<CombatHistory & { key: string; averageFitness: StageFitnessPoint[] }>();
   const selected =
     combatRuns.find((run) => run.id === selectedRunId) ?? combatRuns[0];
+  const selectedPlan = plans.find((plan) => plan.id === selectedPlanId) ??
+    plans.find((plan) => ["running", "paused"].includes(plan.status));
+  const performancePlanId = selected?.spec.combatFullRunId;
+  const performanceStage = selected?.spec.combatFullRunStage;
+  const performancePlan = plans.find((plan) => plan.id === performancePlanId);
+  const selectedPlanFitness = useCombatPlanFitness(selectedPlan, combatRuns, online);
+  const otherPlanFitness = useCombatPlanFitness(
+    performancePlan?.id === selectedPlan?.id ? undefined : performancePlan,
+    combatRuns,
+    online,
+  );
+  const performancePlanFitness = performancePlanId === selectedPlan?.id ? selectedPlanFitness : otherPlanFitness;
+  const historyIds = new Set<string>();
+  for (let run: Run | undefined = selected; run && !historyIds.has(run.id);) {
+    historyIds.add(run.id);
+    const { combatResume, combatTransfer, combatRebatch }: Run["spec"] = run.spec;
+    if (!combatResume || combatTransfer || combatRebatch || run.spec.component !== "pipeline") break;
+    run = combatRuns.find((candidate) => candidate.id === combatResume);
+  }
+  const historyKey = [...historyIds].reverse().join(",");
+  const selectedHistory = history?.key === historyKey ? history : undefined;
+  const { trials, evolutions, episodes: episodesHistory } = selectedHistory ?? emptyHistory;
+  const lastTimedTrial = trials.findLast((row) => row.timing);
+  const combatTiming = lastTimedTrial?.timing;
+  const stageFitness = performanceStage === undefined ? undefined : performancePlanFitness?.stages[performanceStage];
+  const averageFitness = performancePlanId
+    ? (stageFitness?.points ?? []).map(({ stageGeneration, meanFitness }) => ({ stageGeneration, fitness: meanFitness }))
+    : selectedHistory?.averageFitness ?? [];
+  const compatibleBatch = Number.isInteger(agents) && agents >= 1 && agents <= maxAgents &&
+    Number.isInteger(population) && population >= Math.max(8, agents) && population <= MAX_COMBAT_POPULATION;
+  const trialPlan = compatibleBatch ? combatTrialPlan(1, agents, population) : undefined;
+  const episodes = generations * (trialPlan?.episodesPerEvolution ?? 0);
+  const activeTrial = current?.spec.component === "pipeline" && current.episode > 0
+    ? combatTrialPlan(current.episode, current.spec.agents, current.spec.combatPopulation)
+    : undefined;
+  const evaluationTrials = selected?.spec.component === "evaluation" ? trials.filter((row) => row.evaluation) : [];
+  const evaluationWins = evaluationTrials.reduce((sum, row) => sum + row.wins, 0);
+  const evaluationCount = evaluationTrials.reduce((sum, row) => sum + row.trials, 0);
+  const evaluationDeaths = evaluationTrials.reduce((sum, row) => sum + (row.deaths ?? 0), 0);
+  const combatRunKey = combatRuns.map((run) => `${run.id}:${run.status}`).join("|");
+  const currentId = current?.id;
+  const resumedFrom = current?.spec.component === "pipeline" &&
+    !current.spec.combatTransfer && !current.spec.combatRebatch
+    ? current.spec.combatResume
+    : undefined;
+  useEffect(() => {
+    if (currentId && resumedFrom)
+      setSelectedRunId((id) => id === resumedFrom ? currentId : id);
+  }, [currentId, resumedFrom]);
   useEffect(() => {
     if (!online) return;
     let timer: ReturnType<typeof setTimeout>;
     const controller = new AbortController();
+    async function poll() {
+      try {
+        const response = await fetch("/api/control/phase3d/full-runs", {
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (response.ok) setPlans(await response.json());
+      } catch {}
+      if (!controller.signal.aborted) timer = setTimeout(poll, 3000);
+    }
+    void poll();
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [online]);
+  useEffect(() => {
+    if (!online) return;
+    const controller = new AbortController();
+    fetch("/api/control/phase3d/saved-models", { cache: "no-store", signal: controller.signal })
+      .then(async (response) => {
+        if (response.ok) setCheckpointRunIds((await response.json()).checkpointRunIds);
+      }).catch(() => {});
+    return () => controller.abort();
+  }, [online, combatRunKey]);
+  useEffect(() => {
+    if (!online) return;
+    let timer: ReturnType<typeof setTimeout>;
+    const controller = new AbortController();
+    const runIds = historyKey ? historyKey.split(",") : [];
+    const archived = new Map<string, CombatHistory>();
     async function poll() {
       try {
         const response = await fetch("/api/control/phase3d/world", {
@@ -131,38 +224,24 @@ export function CombatTraining({
           signal: controller.signal,
         });
         if (response.ok) setWorld(await response.json());
-        if (selected) {
-          const base = `/api/control/runs/${selected.id}/artifacts/`;
-          const [trialsResponse, evolutionResponse, episodesResponse] =
-            await Promise.all([
-              fetch(base + "combat-trials.jsonl", {
-                cache: "no-store",
-                signal: controller.signal,
-              }),
-              fetch(base + "evolution.jsonl", {
-                cache: "no-store",
-                signal: controller.signal,
-              }),
-              fetch(base + "episodes.jsonl", {
-                cache: "no-store",
-                signal: controller.signal,
-              }),
-            ]);
-          if (trialsResponse.ok) setTrials(jsonl(await trialsResponse.text()));
-          if (evolutionResponse.ok)
-            setEvolutions(jsonl(await evolutionResponse.text()));
-          if (episodesResponse.ok)
-            setEpisodesHistory(
-              jsonl<{
-                episode: number;
-                agents: Array<{ reward: number }>;
-              }>(await episodesResponse.text()).map((row) => ({
-                episode: row.episode,
-                reward:
-                  row.agents.reduce((sum, agent) => sum + agent.reward, 0) /
-                  Math.max(1, row.agents.length),
-              })),
-            );
+        if (runIds.length) {
+          const segments = await Promise.all(runIds.map(async (id) => {
+            const segment = archived.get(id) ?? await readCombatHistory(id, controller.signal);
+            if (id !== runIds.at(-1)) archived.set(id, segment);
+            return segment;
+          }));
+          if (!controller.signal.aborted) setHistory({
+            key: historyKey,
+            trials: mergeHistoryRows(segments.flatMap((row) => row.trials), (row) => row.episode),
+            evolutions: mergeHistoryRows(segments.flatMap((row) => row.evolutions), (row) => row.generation),
+            episodes: mergeHistoryRows(segments.flatMap((row) => row.episodes), (row) => row.episode),
+            averageFitness: summarizeCombatFitness(segments.flatMap((segment, index) => {
+              const run = combatRuns.find((candidate) => candidate.id === runIds[index]);
+              return run?.spec.component === "pipeline" && !run.spec.combatFullRunId
+                ? [{ ...segment, runId: run.id, agents: run.spec.agents, population: run.spec.combatPopulation }]
+                : [];
+            })).map(({ stageGeneration, meanFitness }) => ({ stageGeneration, fitness: meanFitness })),
+          });
         }
       } catch {}
       if (!controller.signal.aborted) timer = setTimeout(poll, 3000);
@@ -172,15 +251,26 @@ export function CombatTraining({
       controller.abort();
       clearTimeout(timer);
     };
-  }, [online, selected?.id]);
+  }, [online, historyKey]);
   const eligibleSources = combatRuns.filter(
     (run) =>
-      run.status === "completed" &&
-      run.spec.agents === agents &&
-      run.spec.seed === seed,
+      run.status === "completed" && run.spec.component === "pipeline" &&
+      combatTrialPlan(1, run.spec.agents, run.spec.combatPopulation).population === population &&
+      run.spec.seed === seed &&
+      (!checkpointRunIds || checkpointRunIds.includes(run.id)),
   );
   const source = eligibleSources.find((run) => run.id === sourceRunId);
-  const resumable = combatRuns.filter((run) => terminal.has(run.status));
+  const resumable = combatRuns.filter((run) => {
+    if (!terminal.has(run.status) || run.spec.component !== "pipeline") return false;
+    if (!checkpointRunIds || checkpointRunIds.includes(run.id)) return true;
+    if (!run.spec.combatFullRunId || run.episode !== 0 ||
+      !["failed", "cancelled"].includes(run.status)) return false;
+    const stageIndex = run.spec.combatFullRunStage ?? 0;
+    return stageIndex === 0 || combatRuns.some((candidate) =>
+      candidate.spec.combatFullRunId === run.spec.combatFullRunId &&
+      candidate.spec.combatFullRunStage === stageIndex - 1 &&
+      checkpointRunIds.includes(candidate.id));
+  });
   const resume =
     resumable.find((run) => run.id === resumeRunId) ?? resumable[0];
   const retryFullRun = !!resume?.spec.combatFullRunId &&
@@ -189,6 +279,23 @@ export function CombatTraining({
     setBusy(true);
     try {
       await act(path, body);
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function clearSavedModels() {
+    setBusy(true);
+    try {
+      const result = await act("phase3d/saved-models/clear", {
+        confirm: "CLEAR COMBAT CHECKPOINTS",
+      }) as { runs: number; removedFiles: number } | undefined;
+      if (result) {
+        setClearResult(`Removed ${result.removedFiles} saved files across ${result.runs} combat runs.`);
+        setCheckpointRunIds([]);
+        setSourceRunId("");
+        setResumeRunId("");
+        setClearArmed(false);
+      }
     } finally {
       setBusy(false);
     }
@@ -208,6 +315,24 @@ export function CombatTraining({
           cooldown, pose and local geometry. <strong>Actions:</strong> movement,
           aim, melee attack, shield block and item use.
         </p>
+        <div className="combat-clear-control">
+          {!clearArmed ? (
+            <button type="button" disabled={!online || busy || !!current}
+              onClick={() => { setClearResult(""); setClearArmed(true); }}>
+              Clear saved combat models/checkpoints
+            </button>
+          ) : (
+            <div className="combat-clear-confirm">
+              <p>This permanently removes local combat population checkpoints and model snapshots from all saved combat runs. Training history and graphs remain. Old runs cannot be continued afterward.</p>
+              <div className="input-actions">
+                <button type="button" disabled={busy || !online || !!current}
+                  onClick={() => void clearSavedModels()}>Confirm clear</button>
+                <button type="button" disabled={busy} onClick={() => setClearArmed(false)}>Cancel</button>
+              </div>
+            </div>
+          )}
+          {clearResult && <small role="status">{clearResult}</small>}
+        </div>
         <button
           type="button"
           disabled={
@@ -230,11 +355,15 @@ export function CombatTraining({
           </p>
         )}
       </div>
+      <CombatArchitectures runs={combatRuns} online={online} currentRunId={current?.id} />
       <div className="panel">
         <h3>Training settings</h3>
+        {activeTrial && current && <p role="status">
+          {activeTrial.population} genomes · {current.spec.agents} agents per batch · Generation {activeTrial.evolution + 1}, scenario {activeTrial.scenario + 1}, batch {activeTrial.batch + 1} of {activeTrial.batches}
+        </p>}
         <div className="input-limit-grid">
           <label>
-            <span>Agents</span>
+            <span>Agents per batch</span>
             <input
               type="number"
               min={1}
@@ -244,13 +373,18 @@ export function CombatTraining({
             />
           </label>
           <label>
-            <span>Trial episodes</span>
+            <span>Population size</span>
+            <input type="number" min={Math.max(8, agents)} max={MAX_COMBAT_POPULATION}
+              value={population} onChange={(event) => setPopulation(Number(event.target.value))} />
+          </label>
+          <label>
+            <span>Generations</span>
             <input
               type="number"
               min={1}
-              max={100000}
-              value={episodes}
-              onChange={(event) => setEpisodes(Number(event.target.value))}
+              max={Math.floor(100000 / (trialPlan?.episodesPerEvolution ?? 1))}
+              value={generations}
+              onChange={(event) => setGenerations(Number(event.target.value))}
             />
           </label>
           <label>
@@ -300,6 +434,7 @@ export function CombatTraining({
             </select>
           </label>
         </div>
+        {trialPlan && <p>{trialPlan.batches} batches per scenario, {trialPlan.episodesPerEvolution} trial episodes per generation.</p>}
         {source && (
           <p>
             All genomes, species and network structure carry forward from{" "}
@@ -312,8 +447,15 @@ export function CombatTraining({
         online={online}
         act={act}
         agents={agents}
+        population={population}
+        validBatch={compatibleBatch}
         seed={seed}
         tickMs={tickMs}
+        checkpointRunIds={checkpointRunIds}
+        plans={plans}
+        selected={selectedPlan}
+        selectPlan={setSelectedPlanId}
+        fitness={selectedPlanFitness}
       />
       <div className="panel">
         <h3>Continue from checkpoint</h3>
@@ -329,7 +471,7 @@ export function CombatTraining({
               )}
               {resumable.map((run) => (
                 <option key={run.id} value={run.id}>
-                  {run.spec.combat} · {run.id.slice(0, 8)} · {run.status}
+                  {run.spec.combat}{run.spec.combatDuel ? " duel" : ""} · {run.id.slice(0, 8)} · {run.status}
                 </option>
               ))}
             </select>
@@ -370,7 +512,7 @@ export function CombatTraining({
             >
               {combatRuns.map((run) => (
                 <option key={run.id} value={run.id}>
-                  {run.spec.combat} · {run.id.slice(0, 8)} · {run.status}
+                  {run.spec.combat}{run.spec.combatDuel ? " duel" : ""} · {run.id.slice(0, 8)} · {run.status}
                 </option>
               ))}
             </select>
@@ -379,56 +521,99 @@ export function CombatTraining({
             These graphs use completed trial results, including trials saved
             before reopening the dashboard.
           </p>
-          <div className="stage-grid">
-            <div>
-              <h4>Trial win rate</h4>
-              <CombatChart
-                rows={trials}
-                field="winRate"
-                label="Win rate"
-                color="#72e0ac"
-              />
-            </div>
-            <div>
-              <h4>Population reward</h4>
-              <CombatChart
-                rows={episodesHistory}
-                field="reward"
-                label="Reward"
-                color="#e8b875"
-              />
-            </div>
-            <div>
-              <h4>Best verified wins per generation</h4>
-              <CombatChart
-                rows={evolutions.filter((row) => row.generationBestWins !== undefined)}
-                field="generationBestWins"
-                label="Training wins"
-                color="#72e0ac"
-              />
-            </div>
-            <div>
-              <h4>Best fitness</h4>
-              <CombatChart
-                rows={evolutions}
-                field="bestFitness"
-                label="Best fitness"
-                color="#b4a0f5"
-              />
-            </div>
-            <div>
-              <h4>Species</h4>
-              <CombatChart
-                rows={evolutions}
-                field="species"
-                label="Species"
-                color="#79c9ef"
-              />
-            </div>
-          </div>
+          {combatTiming && lastTimedTrial && (
+            <details className="panel combat-timing-panel" open>
+              <summary>Server-tick timing · batch {lastTimedTrial.episode.toLocaleString()}</summary>
+              <p>
+                {combatTiming.simulationTicks} Minecraft ticks · {combatTiming.decisions} policy decisions ·{" "}
+                {combatTiming.lateSteps} late score deadlines
+              </p>
+              <dl className="combat-architecture-stats">
+                {[
+                  ["Server ticks per decision", combatTiming.stepTicks, " ticks"],
+                  ["Snapshot to action dispatch", combatTiming.observationToActionMs, " ms"],
+                  ["Action dispatch spread", combatTiming.dispatchSpreadMs, " ms"],
+                  ["Client physics frame age", combatTiming.observationFrameAgeMs, " ms"],
+                  ["Wait for server score", combatTiming.scoreWaitMs ?? combatTiming.scoreRoundTripMs, " ms"],
+                ].map(([label, values, unit]) => values && typeof values === "object" && (
+                  <div key={String(label)}>
+                    <dt>{String(label)}</dt>
+                    <dd>{values.p50.toFixed(1)}{String(unit)}<small>p95 {values.p95.toFixed(1)}{String(unit)}</small></dd>
+                  </div>
+                ))}
+              </dl>
+            </details>
+          )}
+          {selected && (selected.spec.component === "pipeline" || performanceStage !== undefined) && (
+            <NeatStageFitnessChart
+              label="Average fitness"
+              showBestFit
+              height={300}
+              points={averageFitness}
+              loading={online && (performancePlanId ? !performancePlanFitness : !selectedHistory)}
+              complete={performancePlan
+                ? performanceStage !== undefined && (performanceStage < performancePlan.stageIndex || performancePlan.status === "completed")
+                : terminal.has(selected.status)}
+            />
+          )}
+          <NeatTrainingCharts
+            outcome={{ name: "win", description: "Agents that won in each trial episode",
+              series: neatChartSeries(trials, "Trial", (row) => row.episode, (row) => row.winRate * 100) }}
+            reward={neatChartSeries(episodesHistory, "Trial", (row) => row.episode, (row) => row.reward)}
+            fitness={neatChartSeries(evolutions, "Generation", (row) => row.generation,
+              (row) => row.generationBestFitness ?? row.bestFitness)}
+            species={neatChartSeries(evolutions, "Generation", (row) => row.generation, (row) => row.species)}
+            extras={[{
+              title: "Best verified wins per generation", description: "Training wins of the best genome",
+              label: "Training wins", color: "#72e0ac",
+              series: neatChartSeries(evolutions.filter((row) => row.generationBestWins !== undefined),
+                "Generation", (row) => row.generation, (row) => row.generationBestWins),
+            }]}
+          />
         </div>
       )}
-      <div className="stage-grid">
+      <section className="panel">
+        <h3>Frozen combat evaluation</h3>
+        {evaluationCount > 0 && selected && (
+          <p>
+            {selected.spec.combatBaseline ? "Scripted baseline" : `Champion ${selected.spec.combatSource?.slice(0, 8) ?? ""}`}
+            {" · "}{selected.spec.combat} · {evaluationWins}/{evaluationCount} wins · {evaluationCount - evaluationDeaths}/{evaluationCount} survived
+            {" · "}{evaluationTrials.length} scenarios
+          </p>
+        )}
+        <div className="input-actions">
+          <label>Objective
+            <select value={combatObjective} onChange={(event) => setCombatObjective(event.target.value as typeof combatObjective)}>
+              <option value="defeat">Defeat the opponents</option>
+              <option value="defend">Survive with at least half health</option>
+              <option value="retreat">Reach the retreat point</option>
+            </select>
+          </label>
+          <label>Controller
+            <select value={evaluationSource} onChange={(event) => setEvaluationSource(event.target.value)}>
+              <option value="baseline">Scripted baseline</option>
+              {combatRuns.filter((run) => run.spec.component === "pipeline" && checkpointRunIds?.includes(run.id)).map((run) => (
+                <option value={run.id} key={run.id}>{run.spec.combat} ? {run.id.slice(0, 8)}</option>
+              ))}
+            </select>
+          </label>
+          <label>Encounter
+            <select value={evaluationSession} onChange={(event) => setEvaluationSession(event.target.value as CombatSession)}>
+              {combatSessions.map((session) => <option value={session.id} key={session.id}>{session.id} ? {session.name}</option>)}
+            </select>
+          </label>
+          <button disabled={!online || busy || !!current || otherMinecraftActive}
+            onClick={() => perform("phase3d/evaluate", {
+              session: evaluationSession, episodes: 8, agents: Math.min(8, agents), ticksPerEpisode, tickMs, seed, objective: combatObjective,
+              ...(evaluationSource === "baseline" ? { baseline: true } : { sourceRunId: evaluationSource }),
+            })}>
+            Run evaluation
+          </button>
+        </div>
+      </section>
+      <details className="panel combat-session-section">
+        <summary>Individual combat sessions <span>{combatSessions.length} stages{current ? ` · ${current.spec.combat} ${current.status}` : ""}</span></summary>
+        <div className="stage-grid combat-session-grid">
         {combatSessions.map((session) => {
           const active =
             current?.spec.combat === session.id ? current : undefined;
@@ -441,7 +626,7 @@ export function CombatTraining({
             )
             .join(", ");
           return (
-            <section className="stage-card" key={session.id}>
+            <section className="stage-card combat-session-card" key={session.id}>
               <div className="stage-top">
                 <span className="stage-number">{session.id}</span>
                 <span>{active?.status ?? latest?.status ?? "Ready"}</span>
@@ -488,13 +673,15 @@ export function CombatTraining({
                     busy ||
                     !!current ||
                     otherMinecraftActive ||
-                    agents < 1 ||
-                    agents > maxAgents
+                    !compatibleBatch || !Number.isInteger(generations) || episodes < 1 || episodes > 100000 ||
+                    agents * (("count" in session ? session.count : 1) + ("secondMob" in session ? 1 : 0)) > 128
                   }
                   onClick={() =>
                     perform("phase3d/sessions", {
                       session: session.id,
+                      objective: combatObjective,
                       agents,
+                      population,
                       episodes,
                       ticksPerEpisode,
                       tickMs,
@@ -509,7 +696,8 @@ export function CombatTraining({
             </section>
           );
         })}
-      </div>
+        </div>
+      </details>
     </section>
   );
 }

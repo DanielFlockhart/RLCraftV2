@@ -4,6 +4,8 @@ dist/
 /data/
 /runtime/
 deploy/cloud.state/
+deploy/cloud.env
+deploy/backups/
 .env
 *.tsbuildinfo
 *.log

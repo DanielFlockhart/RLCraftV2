@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily MLCraft backup (briefly stops training and Minecraft)
+
+[Timer]
+OnCalendar=*-*-* 04:00:00
+RandomizedDelaySec=10m
+Persistent=true
+Unit=mlcraft-backup.service
+
+[Install]
+WantedBy=timers.target

@@ -53,6 +53,7 @@ export interface PolicyObservation {
   tick: number;
   inputs: AgentInputFrame;
   motor?: { targetDx: number; targetDy: number; targetDz: number };
+  interaction?: { targetTier: number; weakToolTier: number; strongToolTier: number; tools: string[] };
   combat?: {
     health: number;
     food: number;
@@ -97,6 +98,15 @@ export interface PolicyObservation {
     targetHealthKnown?: number;
     armorMaterial?: string;
     shieldRaised?: number;
+    objective?: "defeat" | "defend" | "retreat";
+    retreatDx?: number;
+    retreatDz?: number;
+    targetSight?: import("./index.js").CombatTargetSight;
+    cues?: import("./index.js").CombatCues;
+    lastSeenDx?: number;
+    lastSeenDy?: number;
+    lastSeenDz?: number;
+    projectileIntercept?: { ticks: number; miss: number };
   };
 }
 export interface CaptureFrame {

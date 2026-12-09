@@ -62,6 +62,7 @@ export async function artifactFiles(root: string, runId: string) {
             "episodes.jsonl",
             "evolution.jsonl",
             "motor-trials.jsonl",
+            "locomotion-trials.jsonl",
             "controls.jsonl",
             "checkpoint.json",
             "models.json",

@@ -64,7 +64,7 @@ public final class ViewerGuard extends JavaPlugin implements Listener {
             viewers.add(name.toLowerCase(Locale.ROOT));
         }
         Bukkit.getPluginManager().registerEvents(this, this);
-        for (World world : Bukkit.getWorlds()) protectWorld(world);
+        for (World world : Bukkit.getWorlds()) configureWorld(world);
         enforceOnlineViewers();
         rules = new TrainingRules(this);
         getLogger().info("Training rules protocol 1 ready");
@@ -86,10 +86,11 @@ public final class ViewerGuard extends JavaPlugin implements Listener {
             && viewers.contains(((Player) entity).getName().toLowerCase(Locale.ROOT));
     }
 
-    private void protectWorld(World world) {
+    private void configureWorld(World world) {
         // Spectators receive existing terrain without generating/activating new terrain.
         // This spectator-only rule leaves normal training players unchanged.
         world.setGameRule(GameRule.SPECTATORS_GENERATE_CHUNKS, false);
+        world.setGameRule(GameRule.DO_MOB_SPAWNING, getConfig().getBoolean("natural-mob-spawning", false));
     }
 
     private void protect(Player viewer) {
@@ -151,7 +152,7 @@ public final class ViewerGuard extends JavaPlugin implements Listener {
     }
 
     @EventHandler
-    public void onWorldLoad(WorldLoadEvent event) { protectWorld(event.getWorld()); }
+    public void onWorldLoad(WorldLoadEvent event) { configureWorld(event.getWorld()); }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onTarget(EntityTargetLivingEntityEvent event) {

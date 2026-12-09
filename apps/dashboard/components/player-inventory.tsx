@@ -3,12 +3,14 @@ import { useState } from "react";
 import type { GoalSelectionExample } from "@mlcraft/core";
 import fontData from "../public/minecraft/inventory/font.json";
 import itemData from "../public/minecraft/inventory/items.json";
+import { inventoryDisplaySlots } from "../lib/inventory-layout";
 
 const glyphs = fontData as Record<
   string,
   { x: number; y: number; advance: number }
 >;
 const items = itemData as Record<string, { name: string; icon: string }>;
+export const itemIcon = (id: string) => items[id]?.icon;
 export const itemName = (id: string) =>
   items[id]?.name ??
   id
@@ -34,7 +36,7 @@ export function inventorySlotPosition(slot: number) {
     empty,
   };
 }
-function PixelText({
+export function PixelText({
   text,
   x,
   y,
@@ -83,12 +85,14 @@ function PixelText({
 export function PlayerInventory({
   value,
   onSelect,
+  organized = false,
 }: {
   value: GoalSelectionExample["inventory"];
   onSelect?: (slot: number) => void;
+  organized?: boolean;
 }) {
   const [hovered, setHovered] = useState<number>();
-  const stacks = new Map(value.slots.map((stack) => [stack.slot, stack]));
+  const stacks = inventoryDisplaySlots(value.slots, organized, true);
   const hoveredStack = hovered === undefined ? undefined : stacks.get(hovered);
   const tooltipPosition =
     hovered === undefined ? undefined : inventorySlotPosition(hovered);
@@ -132,7 +136,8 @@ export function PlayerInventory({
           {Array.from({ length: 41 }, (_, slot) => {
             const position = inventorySlotPosition(slot);
             const stack = stacks.get(slot);
-            const label = `${position.label} · slot ${slot}${stack ? ` · ${itemName(stack.item)} × ${stack.count}` : " · empty"}`;
+            const label = `${position.label} · ${organized ? "display slot" : "slot"} ${slot}${stack ? ` · ${itemName(stack.item)} × ${stack.count}${organized ? ` · original dataset slot ${stack.slot}` : ""}` : " · empty"}`;
+            const inspectable = !organized || !!stack;
             const count = String(stack?.count ?? "");
             const countWidth = [...count].reduce(
               (sum, char) => sum + glyphs[char].advance,
@@ -141,17 +146,17 @@ export function PlayerInventory({
             return (
               <g
                 key={slot}
-                role="button"
-                tabIndex={0}
+                role={inspectable ? "button" : undefined}
+                tabIndex={inspectable ? 0 : undefined}
                 aria-label={label}
                 onMouseEnter={() => setHovered(slot)}
                 onFocus={() => setHovered(slot)}
                 onBlur={() => setHovered(undefined)}
-                onClick={() => onSelect?.(slot)}
+                onClick={() => inspectable && onSelect?.(stack?.slot ?? slot)}
                 onKeyDown={(event) => {
                   if (event.key === "Enter" || event.key === " ") {
                     event.preventDefault();
-                    onSelect?.(slot);
+                    if (inspectable) onSelect?.(stack?.slot ?? slot);
                   }
                 }}
               >
@@ -214,15 +219,19 @@ export function PlayerInventory({
             <strong>{itemName(hoveredStack.item)}</strong>
             <span>{hoveredStack.item}</span>
             <span>
-              {hoveredStack.count} items · slot {hoveredStack.slot}
+              {hoveredStack.count} items · {organized ? "original dataset" : ""}{" "}
+              slot {hoveredStack.slot}
             </span>
           </div>
         )}
       </div>
       <p className="world-help">
-        Selected hotbar slot: {value.selected_hotbar_slot} ·{" "}
+        {organized
+          ? "Organised view · "
+          : `Selected hotbar slot: ${value.selected_hotbar_slot} · `}
         {value.slots.length} occupied slots. Hover for item details; click a
         slot to inspect its data.
+        {organized && " Inspection shows original dataset slot numbers."}
       </p>
     </div>
   );

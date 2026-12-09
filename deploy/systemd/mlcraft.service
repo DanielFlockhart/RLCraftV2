@@ -1,0 +1,17 @@
+[Unit]
+Description=MLCraft cloud runtime
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/opt/mlcraft
+ExecStart=/usr/bin/node --import tsx scripts/cloud.ts start
+ExecStop=/usr/bin/node --import tsx scripts/cloud.ts stop
+TimeoutStartSec=300
+TimeoutStopSec=180
+
+[Install]
+WantedBy=multi-user.target

@@ -297,14 +297,15 @@ test("NEAT evaluates a population and evolves after all candidates receive rewar
   const checkpoint = await trainer.checkpoint();
   assert.equal(checkpoint.kind, "neat-rl");
   assert.equal(checkpoint.generation, 1);
-  assert.equal(checkpoint.bestFitness, 16);
+  assert.equal(checkpoint.bestFitness, 12);
+  assert.equal(checkpoint.heldoutPopulationMeanReward, 20.5);
   assert.equal(checkpoint.speciesHistory.length, 1);
   assert.equal(checkpoint.speciesHistory[0].generation, 1);
   await policy.reset(25);
   assert.equal(population.inspect("policy", 0).status, "ready");
 });
 
-test("speciation allocates offspring by shared fitness and keeps evolving with eight species", () => {
+test("speciation allocates offspring by rank and keeps evolving with eight species", () => {
   const spec: RunSpec = {
     stage: "motor",
     motor: "M0",
@@ -360,6 +361,76 @@ test("speciation allocates offspring by shared fitness and keeps evolving with e
       nextHistory[0].species.some((previous) => previous.id === species.id),
     ),
   );
+});
+
+test("motor NEAT selects verified successes and holds out the third trial", () => {
+  const spec: RunSpec = { stage: "motor", motor: "M3", mode: "minecraft",
+    component: "pipeline", agents: 8, episodes: 3, ticksPerEpisode: 1,
+    tickMs: 100, seed: 42 };
+  const population = new MotorNeat(spec);
+  for (let episode = 0; episode < 3; episode++) {
+    for (let index = 0; index < 8; index++) {
+      population.assign(index);
+      population.observe(index, episode === 2 ? 1000 : index === 0 ? -100 : 100,
+        index === 0 && episode !== 2);
+    }
+    population.endEpisode();
+  }
+  const checkpoint = population.checkpoint();
+  assert.equal(checkpoint.champion.wins, 2);
+  assert.equal(checkpoint.champion.fitness, -100);
+  assert.equal(checkpoint.generationBestWins, 2);
+  assert.equal(checkpoint.heldoutPopulationMeanReward, 1000);
+});
+
+test("motor evolution carries 20 species and all 64 genomes into the next stage", () => {
+  const root = mkdtempSync(join(tmpdir(), "motor-stage-diversity-"));
+  try {
+    const sourceId = "00000000-0000-4000-8000-000000000123";
+    const spec: RunSpec = { stage: "motor", motor: "M3", mode: "minecraft",
+      component: "pipeline", agents: 64, episodes: 3, ticksPerEpisode: 1,
+      tickMs: 100, seed: 42 };
+    const initial = new MotorNeat(spec, root).checkpoint();
+    const population = Array.from({ length: 64 }, (_, index) => {
+      const genome = structuredClone(initial.population[0]);
+      for (const connection of genome.connections)
+        connection.weight = (index % 20) * 0.25;
+      return genome;
+    });
+    mkdirSync(join(root, sourceId));
+    writeFileSync(join(root, sourceId, "checkpoint.json"), JSON.stringify({
+      ...initial, seed: 42, population,
+      resumeState: { ...initial.resumeState, compatibilityThreshold: 0.03 },
+    }));
+    const neat = new MotorNeat({ ...spec, motorResume: sourceId }, root);
+    for (let episode = 0; episode < 3; episode++) {
+      for (let index = 0; index < 64; index++) {
+        neat.assign(index);
+        neat.observe(index, 64 - index);
+      }
+      neat.endEpisode();
+    }
+    const evolved = neat.checkpoint();
+    assert.equal(evolved.speciesHistory.at(-1)?.species.length, 20);
+    assert.equal(evolved.population.length, 64);
+    assert.equal(evolved.species, 20);
+    assert.equal(evolved.resumeState.compatibilityThreshold, 0.03);
+    for (let group = 0; group < 20; group++)
+      assert.ok(evolved.population.some((genome) =>
+        genome.connections[0].weight === group * 0.25));
+    writeFileSync(join(root, sourceId, "checkpoint.json"),
+      JSON.stringify({ ...evolved, seed: 42 }));
+    const transferred = new MotorNeat({ ...spec, motor: "M4", seed: 43,
+      motorResume: sourceId, motorTransfer: true }, root).checkpoint();
+    assert.equal(transferred.population.length, 64);
+    assert.equal(transferred.species, 20);
+    assert.deepEqual(transferred.population.map((genome) => genome.connections),
+      evolved.population.map((genome) => genome.connections));
+    assert.ok(transferred.population.every((genome) =>
+      genome.fitness === 0 && genome.wins === 0));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("transferred motor populations retain multiple species and fresh explorers", () => {
@@ -502,13 +573,13 @@ test("motor checkpoints with earlier input and output layouts migrate the full p
         node === newInputs ? oldInputs :
         node < newInputs + 1 + oldOutputs ? oldInputs + 1 + node - newInputs - 1 :
         node < newHiddenStart ? undefined : node - shift;
-      const graph = (genome: any) => ({
+      const graph = (genome: typeof current.champion) => ({
         ...genome,
-        nodes: genome.nodes.filter((node: any) => mapId(node.id) !== undefined)
-          .map((node: any) => ({ ...node, id: mapId(node.id) })),
-        connections: genome.connections.filter((edge: any) =>
+        nodes: genome.nodes.filter((node) => mapId(node.id) !== undefined)
+          .map((node) => ({ ...node, id: mapId(node.id) })),
+        connections: genome.connections.filter((edge) =>
           mapId(edge.from) !== undefined && mapId(edge.to) !== undefined)
-          .map((edge: any) => ({ ...edge, from: mapId(edge.from), to: mapId(edge.to) })),
+          .map((edge) => ({ ...edge, from: mapId(edge.from), to: mapId(edge.to) })),
       });
       const oldResumeState: any = structuredClone(current.resumeState);
       delete oldResumeState.evolutionVersion;
@@ -522,6 +593,7 @@ test("motor checkpoints with earlier input and output layouts migrate the full p
         resumeState: {
           ...oldResumeState,
           nextNode: current.resumeState.nextNode - shift,
+          splitNodes: current.resumeState.splitNodes.map(([innovation, node]) => [innovation, node - shift]),
           innovations: current.resumeState.innovations.flatMap(([key, innovation]: [string, number]) => {
             const [from, to] = key.split(":").map(Number);
             const mappedFrom = mapId(from), mappedTo = mapId(to);
@@ -538,12 +610,10 @@ test("motor checkpoints with earlier input and output layouts migrate the full p
       assert.deepEqual(saved.inputs, current.inputs);
       assert.deepEqual(saved.outputs, current.outputs);
       assert.equal(saved.population.length, 8);
-      assert.ok(saved.population.every((genome: any) =>
-        genome.nodes.length === current.inputs.length + current.outputs.length + 1));
-      assert.ok(saved.population.every((genome: any) =>
-        genome.connections.every((edge: any) =>
-          genome.nodes.some((node: any) => node.id === edge.from) &&
-          genome.nodes.some((node: any) => node.id === edge.to))));
+      assert.deepEqual(saved.population.map(graph), old.population);
+      assert.deepEqual(saved.resumeState.splitNodes, current.resumeState.splitNodes);
+      assert.ok(saved.population.every((genome, index) =>
+        genome.nodes.length === current.population[index].nodes.length));
       restored.assign(0);
       restored.observe(0, 1);
       restored.endEpisode();
@@ -599,7 +669,7 @@ test("legacy checkpoint forks its full population at a clean evolution boundary"
   }
 });
 
-test("motor genomes start sparse and the inspector reports each assigned graph", async () => {
+test("motor genomes start with varied topologies and the inspector reports each assigned graph", async () => {
   const spec: RunSpec = {
     stage: "motor",
     motor: "M0",
@@ -613,7 +683,10 @@ test("motor genomes start sparse and the inspector reports each assigned graph",
   };
   const population = new MotorNeat(spec);
   const initial = population.checkpoint().population;
-  assert.ok(initial[0].connections.length < 104);
+  const hiddenCounts = new Set(initial.map((genome) =>
+    genome.nodes.filter(({ depth }) => depth > 0 && depth < 1).length));
+  assert.ok(hiddenCounts.size > 15);
+  assert.ok([...hiddenCounts].every((count) => count <= 32));
   const policies = Array.from({ length: 64 }, (_, index) => {
     population.assign(index);
     return {
@@ -637,7 +710,8 @@ test("motor genomes start sparse and the inspector reports each assigned graph",
     new MotorTrainer(population),
   );
   assert.ok(variants.length > 1);
-  assert.ok(Buffer.byteLength(JSON.stringify(variants)) < 1_000_000);
+  assert.equal(variants.reduce((count, variant) => count + variant.agents.length, 0), 64);
+  assert.ok(variants.every((variant) => variant.inspection.status === "ready"));
   for (let episode = 0; episode < 3; episode++) {
     for (let index = 0; index < 64; index++) {
       population.assign(index);

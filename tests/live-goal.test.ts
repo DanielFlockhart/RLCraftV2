@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { AgentInputFrame, AgentState } from "@mlcraft/core";
-import { liveGoalInput } from "../apps/dashboard/lib/live-goal.js";
+import {
+  liveGoalInput,
+  progressionWorldContext,
+} from "../apps/dashboard/lib/live-goal.js";
 
 test("live goal input maps player slots, retains unknown items in the display, and uses observed context", () => {
   const agent: AgentState = {
@@ -69,4 +72,50 @@ test("live goal input maps player slots, retains unknown items in the display, a
   assert.equal(value.input.context.iron_known, true);
   assert.equal(value.input.context.health, 17);
   assert.equal(value.input.context.daytime, false);
+});
+
+test("world input uses observed dimensions, portals and hazards while preserving unknown accessibility and global counts", () => {
+  const sample = (data: unknown) => ({
+    status: "ready",
+    sampledAt: 1,
+    source: "client",
+    data,
+  });
+  const frame = {
+    channels: {
+      "world.game": sample({ dimension: "minecraft:overworld" }),
+      "world.blocks": sample({
+        blocks: [{ name: "nether_portal" }, { name: "end_portal_frame" }],
+      }),
+      "self.physics": sample({ isInWater: true }),
+      "self.vitals": sample({ oxygen: 25 }),
+      "self.effects": sample({ metadata: [1] }),
+      "self.inventory": sample({
+        slots: [{ slot: 8, item: { name: "golden_boots" } }],
+      }),
+    },
+  } as unknown as AgentInputFrame;
+  const context = progressionWorldContext(frame);
+  assert.equal(context.dimension_overworld, true);
+  assert.equal(context.dimension_end, false);
+  assert.equal(context.nether_portal_active, true);
+  assert.equal(context.nether_portal_accessible, undefined);
+  assert.equal(context.end_portal_frames_remaining, undefined);
+  assert.equal(context.end_portal_active, undefined);
+  assert.equal(context.on_fire, true);
+  assert.equal(context.air, 25);
+  assert.equal(context.gold_armor_equipped, true);
+  frame.channels["world.blocks"] = sample({
+    blocks: [],
+  }) as AgentInputFrame["channels"][string];
+  assert.equal(progressionWorldContext(frame).nether_portal_active, undefined);
+  frame.channels["world.game"] = sample({
+    dimension: "the_end",
+  }) as AgentInputFrame["channels"][string];
+  frame.channels["world.blocks"] = sample({
+    blocks: [{ name: "end_portal" }],
+  }) as AgentInputFrame["channels"][string];
+  const end = progressionWorldContext(frame);
+  assert.equal(end.end_exit_portal_active, true);
+  assert.equal(end.end_portal_active, undefined);
 });

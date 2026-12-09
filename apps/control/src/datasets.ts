@@ -24,6 +24,50 @@ import type {
 // Only trusted, repository-owned scripts are executable. Add future generators here.
 export const datasetRegistry: (DatasetGenerator & { script: string })[] = [
   {
+    id: "progression",
+    name: "Phase 1A - Full progression and storage",
+    version: "1.3.0",
+    description:
+      "All 75 milestones with realistic inventories across nine survival stages, weighted common resources, rare distractors, known storage and world state. Retains all 1,100 Minecraft 1.18.1 items through a small catalog coverage sweep. Streams up to ten million unique rows per job.",
+    script: "scripts/datasets/progression.py",
+    supportsExpansion: false,
+    artifacts: [
+      "train.jsonl",
+      "validation.jsonl",
+      "test.jsonl",
+      "ood_test.jsonl",
+      "metadata.json",
+      "catalog.json",
+    ],
+    parameters: [
+      {
+        key: "seed",
+        label: "Random seed",
+        flag: "--seed",
+        default: 42,
+        min: 0,
+        max: 2147483647,
+        integer: true,
+      },
+      ...(
+        [
+          ["trainSize", "Training rows", "--train-size", 1000000],
+          ["validationSize", "Validation rows", "--validation-size", 25000],
+          ["testSize", "Test rows", "--test-size", 25000],
+          ["oodSize", "OOD test rows", "--ood-size", 25000],
+        ] as const
+      ).map(([key, label, flag, value]) => ({
+        key,
+        label,
+        flag,
+        default: value,
+        min: 0,
+        max: 10000000,
+        integer: true,
+      })),
+    ],
+  },
+  {
     id: "phase1a",
     name: "Phase 1A · Goal selection",
     version: "2.2.0",
@@ -221,6 +265,15 @@ export class DatasetManager {
       if (total < 1 || total > 2000000)
         throw new Error("Request 1..2,000,000 total new rows");
     }
+    if (generator.id === "progression") {
+      const total =
+        parameters.trainSize +
+        parameters.validationSize +
+        parameters.testSize +
+        parameters.oodSize;
+      if (total < 1 || total > 10000000)
+        throw new Error("Request 1..10,000,000 total rows");
+    }
     const script = resolve(this.root, generator.script);
     const sourceHash = createHash("sha256")
       .update(readFileSync(script))
@@ -335,10 +388,11 @@ export class DatasetManager {
       this.active = undefined;
       finish();
     });
+    const generationHours = generator.id === "progression" ? 6 : 1;
     const timeout = setTimeout(() => {
-      job.error = "Generator exceeded the one-hour time limit";
+      job.error = `Generator exceeded the ${generationHours}-hour time limit`;
       child.kill("SIGKILL");
-    }, 3600000);
+    }, generationHours * 3600000);
     return job;
   }
   rerun(id: string) {
@@ -382,7 +436,7 @@ export class DatasetManager {
     const { split, offset, limit } = datasetExamplesQuery.parse(query);
     const job = this.get(id);
     if (
-      job.generatorId !== "phase1a" ||
+      !["phase1a", "progression"].includes(job.generatorId) ||
       !job.artifacts.includes(`${split}.jsonl`)
     )
       throw new Error(
@@ -426,7 +480,7 @@ export class DatasetManager {
       for await (const line of lines) {
         if (row >= offset) {
           const data = JSON.parse(line) as GoalSelectionExample;
-          if (data.schema_version !== 2)
+          if (data.schema_version !== 2 && data.schema_version !== 3)
             throw new Error("Unsupported inventory example schema");
           result.examples.push({ index: row, data });
           if (result.examples.length >= limit) break;

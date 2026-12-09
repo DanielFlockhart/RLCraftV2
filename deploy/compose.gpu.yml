@@ -1,0 +1,13 @@
+# CUDA learner access. Fabric still uses Xvfb/Mesa; this does not promise
+# accelerated OpenGL rendering. Requires NVIDIA drivers + Container Toolkit.
+services:
+  control:
+    environment:
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]

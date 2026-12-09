@@ -4,6 +4,187 @@
 
 The first migration target is **one larger Linux VM**. Its control runtime owns Minecraft, training subprocesses and SQLite. The dashboard can run there or remain on your PC and connect remotely. A bigger VM provides more CPU/RAM within configured admission limits. Multi-machine training is a later step.
 
+## Recommended deployment: cloud runtime and dashboard, private access
+
+Run the dashboard, control service, Minecraft and training workers on the same
+Linux x86-64 VM. Your PC only needs a browser, Minecraft 1.18.1 and Tailscale.
+Closing your browser, disconnecting Minecraft or turning off your PC does not
+stop training. ChilledVibe keeps the existing spectator guard, HUD, dashboard
+Watch action and `/spectate <agent>` commands.
+
+Start with an 8-vCPU / 32-GB machine and SSD storage, then measure actual Paper
+TPS, memory, steps/second and CPU before raising agent counts. This is an initial
+budget, not a guarantee of 16 or 64 simultaneous agents. Prefer persistent compute
+for the managed world; preemptible workers need more recovery infrastructure.
+
+Install Node 24+, Docker Engine with Compose, and Tailscale on the destination.
+Transfer the current project source (including your uncommitted changes if you
+have not committed them) to `/opt/mlcraft`, keeping secrets and runtime state out
+of the source repository. Then:
+
+```sh
+cd /opt/mlcraft
+npm ci
+npm run cloud -- init
+# Edit deploy/cloud.env for the destination's CPU/RAM budget and storage paths.
+npm run cloud -- config
+npm run cloud -- build
+```
+
+`init` creates `deploy/cloud.env`, persistent state directories and a private
+control token without replacing existing files. Cloud settings are independent
+of the local `.env`. Process environment variables override `deploy/cloud.env`.
+Use `CLOUD_ENV_FILE=/absolute/path/cloud.env` for a separate config file. Relative
+state and backup paths resolve against the project's `deploy` directory.
+
+For an existing world/history, follow **Move an existing runtime** below. For a
+fresh server, copy your compatible Paper 1.18.1 jar to
+`deploy/cloud.state/server/server.jar`, then run:
+
+```sh
+npm run cloud -- prepare
+# Read the Minecraft EULA; set eula=true in deploy/cloud.state/server/eula.txt
+# only if you agree. Never copy a Windows .env or Windows Fabric toolchain.
+npm run cloud -- doctor
+npm run cloud -- up
+npm run cloud -- verify
+npm run cloud -- status
+```
+
+`doctor` validates Docker, the private token, Minecraft bindings/EULA and the
+image's PyTorch installation; GPU mode also checks CUDA availability. `up` builds
+and starts containers; `start` reuses built images. `verify` creates a short
+simulator run through the production dashboard proxy and downloads its artifacts.
+It does not measure Minecraft performance. `status` reports container health,
+background Minecraft startup and each interrupted run's recovery outcome. A
+healthy control API can report that Minecraft is still starting or needs attention.
+
+Authenticate Tailscale on both your PC and the VM. On the VM:
+
+```sh
+npm run cloud -- access
+```
+
+This configures persistent **private** Tailscale Serve forwarding: HTTPS to the
+loopback dashboard, and TCP on the configured Minecraft port to the loopback
+server. It does not enable public Funnel access. It uses HTTPS port 443 and the
+configured Minecraft port; check for existing services on those ports first.
+Enable HTTPS in your Tailscale admin settings if Serve asks for it. Restrict the
+VM's dashboard/Minecraft access to your own user/devices with the tailnet policy.
+See [Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve).
+
+Set `DASHBOARD_PUBLIC_ORIGIN` in `deploy/cloud.env` to the exact private HTTPS
+origin printed by Serve, without a trailing slash, then run `npm run cloud --
+start` to apply it. This preserves the dashboard's Origin protection when the
+gateway changes Host. Open that HTTPS URL in your browser. In Minecraft, join the
+same Tailscale hostname using `CLOUD_MC_PORT` (default 25565), as ChilledVibe.
+The control API stays internal to Docker. Keep public dashboard/Minecraft ports
+closed: the dashboard has no account login and the bots use offline authentication.
+The SSH forwarding example below remains an alternative to Tailscale.
+
+## Restart and checkpoint recovery
+
+The generated cloud profile enables `MC_AUTOSTART=true` and
+`RUN_RECOVERY=checkpoint`; local `.env` defaults stay false/manual. After a cloud
+restart, control starts the prepared Minecraft server in the background, waits
+for Paper readiness, validates queued work against its backend/world, and attempts
+to continue interrupted **motor, locomotion, interaction and combat pipeline** runs
+from their most recent complete NEAT episode checkpoint. Workers wait for the
+managed server's setup/rules/arena protocols. Simulator jobs can still run when
+Minecraft is unavailable.
+
+Recovery creates a new run, preserves the interrupted record, links the continuation
+to its curriculum/terrain plan, restores acknowledged playback settings and keeps
+previously paused runs paused. Recovery intent is durable and retries do not admit
+the same continuation twice. A graceful cloud stop preserves recovery intent;
+explicit cancellation remains cancellation. The last unfinished episode is lost.
+This restores learner state and resets agents through the existing training plugin;
+it is not an exact rollback of Minecraft terrain to the checkpoint's timestamp.
+
+Missing/incompatible checkpoints, changed worlds/backends, completed checkpoints
+and unsupported stages remain flagged for attention. Inspect `cloud status` and
+the dashboard's recovery logs, fix the cause, then use `npm run cloud -- recover`
+to retry pending/blocked recovery. Legacy placeholder/evaluation runs, dataset jobs
+and Python goal-model jobs do not auto-resume; use their existing rerun controls.
+Python jobs retain any checkpoint files in persistent storage, but their complete
+restart continuation is not implemented. Backups defer while a dataset or Python
+goal-model job is running; an explicit `cloud backup --interrupt-jobs` overrides
+that guard. A host failure can still interrupt those jobs.
+
+Docker restart policies restart containers after a host reboot unless explicitly
+stopped. To bring back explicitly stopped containers at boot too, the optional
+`deploy/systemd/mlcraft.service` runs `cloud start`. Install only after building
+images and checking the configured paths:
+
+```sh
+sudo cp deploy/systemd/mlcraft.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now mlcraft.service
+```
+
+The templates assume `/opt/mlcraft` and `/usr/bin/node`; adjust both if necessary.
+Run lifecycle commands and timers under the same OS user so their operation lock
+is shared. Mutating cloud commands refuse overlapping operations. After an abruptly
+terminated CLI, inspect the PID in `CLOUD_STATE_DIR/.cloud-operation.lock` and remove
+that file only after confirming no cloud operation is still running.
+
+## Full backups and restore
+
+```sh
+npm run cloud -- backup
+npm run cloud -- restore /absolute/path/mlcraft-TIMESTAMP-ID.tar.gz /srv/mlcraft-restored
+```
+
+Completed dashboard dataset-analysis reports persist under `data/dashboard` and
+are included in backups. An in-progress analysis can be restarted from the dashboard.
+
+Backup stops the services that are currently running so Minecraft saves and SQLite
+closes. It archives data (including goal models and Fabric assets), run artifacts,
+worlds/plugins and the control token, plus a copy of the deployment configuration.
+It then restarts exactly the services that were running, even if the backup fails.
+Expect a disconnect and a training interruption; supported NEAT jobs recover as above.
+The archive and SHA-256 sidecar are written to `CLOUD_BACKUP_DIR`, outside runtime
+state. Copy both files to separate persistent/offsite storage. Backups contain the
+control secret; keep them private. There is no automatic pruning or offsite upload.
+
+Restore verifies the checksum and archive paths/links and refuses an existing
+destination. It never replaces live state. Inspect the restored directory, stop
+the old runtime, set `CLOUD_STATE_DIR` in `deploy/cloud.env` to the restored path,
+then start and verify it. `cloud.env.backup` is a reference copy; it is not applied
+automatically. Restoring on a different OS requires preparing Fabric assets again.
+
+Optional daily backups run at 04:00 in the VM's timezone with up to ten minutes of
+jitter. Install the templates only if the brief stop fits your workload:
+
+```sh
+sudo cp deploy/systemd/mlcraft-backup.service deploy/systemd/mlcraft-backup.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now mlcraft-backup.timer
+systemctl list-timers mlcraft-backup.timer
+```
+
+## Rendered clients and CUDA
+
+Set `CLOUD_MODE=render` to build the `control-render` target with Xvfb/Mesa. Prepare
+Fabric clients from the dashboard **on Linux** and start with one client. Its
+assets live under the backed-up `data/fabric` directory. This uses software OpenGL;
+it does not promise hardware-accelerated Minecraft rendering.
+
+For CUDA goal-model training, install the host's NVIDIA driver and
+[NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html),
+set `CLOUD_MODE=gpu`, and explicitly set `TORCH_INDEX_URL` to an official CUDA wheel
+index that publishes the repository's pinned PyTorch version and matches your
+driver, using the [PyTorch installation selector](https://pytorch.org/get-started/locally/).
+The wrapper adds GPU device reservation and builds a distinct CUDA-enabled control
+image with the same virtual display. Run `cloud up`, then `cloud doctor` to verify
+CUDA inside that image. Select CUDA in the goal-model training form. NEAT's current
+TypeScript learning code remains CPU-based. Accelerated OpenGL for a large Fabric
+fleet still needs a provider-specific display/driver setup and benchmarking.
+
+The low-level Compose commands below keep their original conservative defaults.
+For the managed deployment, use `npm run cloud -- ...` consistently so every command
+loads the same environment file, mode, paths and image selection.
+
 ## Connections and storage
 
 | Setting                             | Local default              | Purpose                                        |

@@ -34,6 +34,11 @@ export interface GoalSplitEvaluation {
   blocked_precision: number | null;
   blocked_recall: number | null;
   per_goal?: Record<string, { rows: number; accuracy: number | null }>;
+  per_objective?: Record<string, { rows: number; accuracy: number | null }>;
+  per_world_scenario?: Record<
+    string,
+    { rows: number; accuracy: number | null }
+  >;
   per_family?: Record<
     string,
     {

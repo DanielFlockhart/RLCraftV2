@@ -14,12 +14,16 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm test
+      - run: python -m unittest discover -s tests -p cloud_backup_test.py
       - run: npm run build
   containers:
     runs-on: ubuntu-latest
     env:
       CLOUD_DASHBOARD_PORT: 3100
       CLOUD_MC_PORT: 25575
+      CONTROL_CPUS: 2
+      CONTROL_MEMORY: 5g
+      MC_AUTOSTART: "false"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -28,8 +32,14 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run cloud:init
-      - run: docker compose -f deploy/compose.yml up --build --detach --wait --wait-timeout 180
+      - run: npm run cloud -- up
       - run: npm run cloud:verify
+      - run: npm run cloud -- config
+      - run: npm run cloud -- backup
+      - run: |
+          archive=$(find deploy/backups -name 'mlcraft-*.tar.gz' -print -quit)
+          npm run cloud -- restore "$archive" "$RUNNER_TEMP/mlcraft-restored"
+          test -f "$RUNNER_TEMP/mlcraft-restored/data/control.sqlite"
       - if: always()
         run: docker compose -f deploy/compose.yml logs --no-color --tail 100
       - if: always()

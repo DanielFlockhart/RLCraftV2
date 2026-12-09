@@ -1,0 +1,287 @@
+"""Streaming full-progression training with objective and separate storage features."""
+import argparse
+from collections import Counter
+import hashlib
+import json
+import math
+from pathlib import Path
+import random
+import shutil
+import time
+
+import numpy as np
+import torch
+from phase1a import GoalMLP, digest, emit, load_teacher, objective_loss, write_json
+
+TEACHER = Path(__file__).resolve().parents[2] / "scripts/datasets/progression.py"
+VERSION = "progression-1.3.0"
+SPLITS = ("train", "validation", "test", "ood_test")
+
+
+class Encoder:
+    def __init__(self, teacher):
+        self.teacher = teacher
+        self.world_fields = getattr(teacher, "WORLD_FIELDS", {})
+        self.item_indexes = {item: index for index, item in enumerate(teacher.ITEMS)}
+        self.size = len(teacher.OBJECTIVES) + len(teacher.ITEMS) * 9 + len(teacher.CONTEXT_KEYS) + len(self.world_fields)
+
+    def features(self, example):
+        objective, carried, known, accessible, context = self.teacher.state(example)
+        result = [float(o == objective) for o in self.teacher.OBJECTIVES]
+        inventories = [0.0] * (len(self.teacher.ITEMS) * 9)
+        for group, inventory in enumerate((carried, known, accessible)):
+            for item, count in inventory.items():
+                index = self.item_indexes.get(item)
+                if index is not None and count:
+                    offset = group * len(self.teacher.ITEMS) * 3 + index * 3
+                    inventories[offset:offset + 3] = (1.0, count / 64, math.log1p(count) / 9)
+        result.extend(inventories)
+        for key in self.teacher.CONTEXT_KEYS:
+            value = context.get(key, 20 if key in ("health", "hunger") else 0)
+            scale = self.world_fields[key].get("max", 1) if key in self.world_fields else 20 if key in ("health", "hunger") else 24000 if key == "time" else 1
+            result.append(float(value) / scale)
+        result.extend(float(key in context) for key in self.world_fields)
+        return result
+
+
+def batches(directory, split, encoder, batch_size, shuffle_seed=None):
+    """At most 8 batches of examples/features in RAM; all splits stream from disk."""
+    path = Path(directory) / (split + ".jsonl")
+    rng = random.Random(shuffle_seed)
+    buffer = []
+    def pack(rows):
+        x, labels, soft, masks, objectives, scenarios = [], [], [], [], [], []
+        for example in rows:
+            target = encoder.teacher.teach(example)
+            if target != example["target"]:
+                raise ValueError("Dataset label does not match the frozen teacher")
+            x.append(encoder.features(example))
+            labels.append(target["goal_id"] if target["goal_id"] is not None else -1)
+            soft.append([target["probabilities"].get(g, 0) for g in encoder.teacher.GOALS])
+            masks.append([target["valid_goals"].get(g, False) for g in encoder.teacher.GOALS])
+            objectives.append(example["objective"])
+            scenarios.append(example["diagnostics"].get("world_scenario", "legacy"))
+        return (torch.tensor(x, dtype=torch.float32), torch.tensor(labels),
+                torch.tensor(soft, dtype=torch.float32), torch.tensor(masks), objectives, scenarios)
+    with path.open(encoding="utf8") as handle:
+        for line in handle:
+            example = json.loads(line)
+            if example.get("schema_version") != 3:
+                raise ValueError("Expected full-progression inventory schema 3")
+            buffer.append(example)
+            if len(buffer) >= batch_size * 8:
+                if shuffle_seed is not None:
+                    rng.shuffle(buffer)
+                for start in range(0, len(buffer), batch_size):
+                    yield pack(buffer[start:start + batch_size])
+                buffer.clear()
+        if shuffle_seed is not None:
+            rng.shuffle(buffer)
+        for start in range(0, len(buffer), batch_size):
+            yield pack(buffer[start:start + batch_size])
+
+
+def evaluate(model, directory, split, encoder, args, device):
+    model.eval()
+    totals = Counter()
+    per_goal, per_objective, per_world = {}, {}, {}
+    for x, labels, soft, masks, objectives, scenarios in batches(directory, split, encoder, args.batch_size):
+        with torch.inference_mode():
+            logits, blocked = model(x.to(device))
+            loss = objective_loss(logits, blocked, labels.to(device), soft.to(device), args.hard_weight)
+            logits, blocked = logits.cpu(), blocked.sigmoid().cpu() >= .5
+            raw = logits.argmax(-1)
+            order = logits.masked_fill(~masks, -torch.inf).argsort(-1, descending=True)
+            pred = order[:, 0].clone()
+            pred[~masks.any(-1)] = -1
+        active = labels >= 0
+        actual_blocked = ~active
+        correct = pred == labels
+        totals.update(rows=len(labels), active=int(active.sum()), blocked=int(actual_blocked.sum()),
+                      loss=float(loss) * len(labels), correct=int((correct & active).sum()),
+                      raw_correct=int(((raw == labels) & active).sum()),
+                      top3=int(((order[:, :3] == labels[:, None]).any(-1) & active).sum()),
+                      invalid=int((~masks.gather(1, raw[:, None]).squeeze(1) & active).sum()),
+                      blocked_correct=int((blocked == actual_blocked).sum()),
+                      predicted_blocked=int(blocked.sum()), tp=int((blocked & actual_blocked).sum()))
+        for label, ok, objective, scenario in zip(labels.tolist(), correct.tolist(), objectives, scenarios):
+            goal = encoder.teacher.GOALS[label] if label >= 0 else "BLOCKED"
+            for key, mapping in [(goal, per_goal), (objective, per_objective), (scenario, per_world)]:
+                entry = mapping.setdefault(key, {"rows": 0, "correct": 0})
+                entry["rows"] += 1
+                entry["correct"] += ok
+    def ratio(n, d):
+        return totals[n] / totals[d] if totals[d] else None
+    return {"rows": totals["rows"], "actionable_rows": totals["active"], "blocked_rows": totals["blocked"],
+            "loss": ratio("loss", "rows"), "top1": ratio("correct", "active"), "top3": ratio("top3", "active"),
+            "raw_top1": ratio("raw_correct", "active"), "raw_invalid_rate": ratio("invalid", "active"),
+            "masked_invalid_rate": 0 if totals["active"] else None,
+            "blocked_accuracy": ratio("blocked_correct", "rows"), "blocked_precision": ratio("tp", "predicted_blocked"),
+            "blocked_recall": ratio("tp", "blocked"),
+            "per_goal": {k: {"rows": v["rows"], "accuracy": v["correct"] / v["rows"]} for k, v in per_goal.items()},
+            "per_objective": {k: {"rows": v["rows"], "accuracy": v["correct"] / v["rows"]} for k, v in per_objective.items()},
+            "per_world_scenario": {k: {"rows": v["rows"], "accuracy": v["correct"] / v["rows"]} for k, v in per_world.items()}}
+
+
+class GoalPredictor:
+    def __init__(self, model_dir):
+        directory = Path(model_dir)
+        self.config = json.loads((directory / "config.json").read_text())
+        if self.config["model_version"] not in ("progression-1.0.0", "progression-1.1.0", "progression-1.2.0", VERSION) or digest(directory / "teacher.py") != self.config["teacher_hash"]:
+            raise ValueError("Incompatible progression model or teacher")
+        self.teacher = load_teacher(directory / "teacher.py")
+        self.encoder = Encoder(self.teacher)
+        self.model = GoalMLP(self.encoder.size, len(self.teacher.GOALS), **self.config["architecture"])
+        self.model.load_state_dict(torch.load(directory / "checkpoint.pt", map_location="cpu", weights_only=True))
+        self.model.eval()
+
+    def predict(self, example):
+        start = time.perf_counter()
+        target = self.teacher.teach(example)
+        names = self.teacher.GOALS
+        valid = torch.tensor([target["valid_goals"].get(g, False) for g in names])
+        with torch.inference_mode():
+            logits, blocked = self.model(torch.tensor([self.encoder.features(example)], dtype=torch.float32))
+            raw = logits[0].softmax(-1)
+            probs = logits[0].masked_fill(~valid, -torch.inf).softmax(-1) if valid.any() else torch.zeros(len(names))
+        ranked = [{"goal": names[i], "goal_id": i, "probability": float(probs[i])} for i in probs.argsort(descending=True).tolist() if valid[i]]
+        goal = ranked[0]["goal"] if ranked else None
+        return {"model_version": self.config["model_version"], "objective": example["objective"], "goal": goal,
+                "goal_id": ranked[0]["goal_id"] if ranked else None,
+                "status": "blocked" if not goal else "complete" if goal == "COMPLETE" else "actionable",
+                "blocked_probability": float(blocked.sigmoid()[0]),
+                "probabilities": dict(zip(names, probs.tolist())), "raw_probabilities": dict(zip(names, raw.tolist())),
+                "valid_goals": dict(zip(names, valid.tolist())), "ranked_goals": ranked,
+                "latency_ms": (time.perf_counter() - start) * 1000}
+
+
+def train(args):
+    start = time.perf_counter()
+    torch.set_num_threads(args.threads)
+    random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    directory, output = Path(args.dataset_dir), Path(args.output_dir)
+    metadata = json.loads((directory / "metadata.json").read_text())
+    if metadata["generator"] != "progression" or metadata["source_hash"] != digest(TEACHER):
+        raise ValueError("Generate a dataset with the current progression teacher")
+    if not metadata["split_sizes"]["train"] or not metadata["split_sizes"]["validation"]:
+        raise ValueError("Training and validation splits must be nonempty")
+    # Verify saved split bytes before fitting; data integrity is checked without holding rows in RAM.
+    for split in SPLITS:
+        emit("loading", split=split)
+        hasher = hashlib.sha256()
+        with (directory / (split + ".jsonl")).open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                hasher.update(chunk)
+        if hasher.hexdigest() != metadata["split_hashes"][split]:
+            raise ValueError("Dataset split hash mismatch")
+    output.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(TEACHER, output / "teacher.py")
+    teacher = load_teacher(output / "teacher.py")
+    encoder = Encoder(teacher)
+    architecture = {"width": args.width, "layers": args.layers, "dropout": args.dropout}
+    device = torch.device(args.device)
+    model = GoalMLP(encoder.size, len(teacher.GOALS), **architecture).to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
+    start_epoch = 0
+    if args.parent_dir:
+        parent = Path(args.parent_dir)
+        config = json.loads((parent / "config.json").read_text())
+        if config["teacher_hash"] != digest(TEACHER) or config["architecture"] != architecture:
+            raise ValueError("Parent model architecture and teacher must match")
+        model.load_state_dict(torch.load(parent / "checkpoint.pt", map_location=device, weights_only=True))
+        if args.continue_training:
+            parent_data = json.loads((parent / "dataset.json").read_text())
+            if parent_data["split_hashes"] != metadata["split_hashes"]:
+                raise ValueError("Continue training requires unchanged dataset splits")
+            for key in ("batch_size", "learning_rate", "hard_weight", "seed"):
+                if config["parameters"][key] != getattr(args, key):
+                    raise ValueError("Continue training requires unchanged optimizer settings")
+            saved = torch.load(parent / "training-state.pt", map_location=device, weights_only=True)
+            optimizer.load_state_dict(saved["optimizer"])
+            torch.set_rng_state(saved["rng"].cpu())
+            start_epoch = saved["epoch"]
+    write_json(output / "config.json", {"model_version": VERSION, "teacher_hash": digest(TEACHER),
+               "architecture": architecture, "features": {"objective": "explicit", "storage": "known and accessible encoded separately", "world": "separate observed value and known/unknown feature per field", "input_size": encoder.size},
+               "goals": teacher.GOALS, "objectives": teacher.OBJECTIVES, "parameters": vars(args)})
+    write_json(output / "dataset.json", metadata)
+    baseline = evaluate(model, directory, "validation", encoder, args, device)
+    emit("baseline", validation=baseline)
+    best, stale, best_epoch = float("inf"), 0, 0
+    history = []
+    for epoch in range(1, args.epochs + 1):
+        model.train()
+        total_loss, rows = 0, 0
+        for x, labels, soft, masks, objectives, scenarios in batches(directory, "train", encoder, args.batch_size, args.seed + start_epoch + epoch):
+            optimizer.zero_grad(set_to_none=True)
+            logits, blocked = model(x.to(device))
+            loss = objective_loss(logits, blocked, labels.to(device), soft.to(device), args.hard_weight)
+            if not torch.isfinite(loss):
+                raise ValueError("Nonfinite training loss")
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 5)
+            optimizer.step()
+            rows += len(labels)
+            total_loss += float(loss.detach()) * len(labels)
+            if rows % (args.batch_size * 100) == 0:
+                emit("training_progress", epoch=epoch, rows=rows, total=metadata["split_sizes"]["train"])
+        validation = evaluate(model, directory, "validation", encoder, args, device)
+        metric = {"epoch": epoch, "train_loss": total_loss / rows, "validation_loss": validation["loss"],
+                  "validation_top1": validation["top1"], "validation_top3": validation["top3"],
+                  "validation_blocked_accuracy": validation["blocked_accuracy"], "elapsed_seconds": time.perf_counter() - start}
+        history.append(metric)
+        with (output / "history.jsonl").open("a") as handle:
+            handle.write(json.dumps(metric) + "\n")
+        if validation["loss"] < best - 1e-6:
+            best, stale, best_epoch = validation["loss"], 0, epoch
+            torch.save({k: v.detach().cpu() for k, v in model.state_dict().items()}, output / "checkpoint.pt")
+            torch.save({"optimizer": optimizer.state_dict(), "rng": torch.get_rng_state(), "epoch": start_epoch + epoch}, output / "training-state.pt")
+        else:
+            stale += 1
+        emit("epoch", **metric, best_epoch=best_epoch)
+        if stale >= args.patience:
+            break
+    model.load_state_dict(torch.load(output / "checkpoint.pt", map_location=device, weights_only=True))
+    reports = {s: evaluate(model, directory, s, encoder, args, device) for s in SPLITS}
+    predictor = GoalPredictor(output)
+    with (directory / "validation.jsonl").open() as handle:
+        example = json.loads(handle.readline())
+    predictor.predict(example)
+    latencies = [predictor.predict(example)["latency_ms"] for _ in range(20)]
+    reordered = json.loads(json.dumps(example))
+    reordered["inventory"]["slots"].reverse()
+    reordered["storage_inventories"].reverse()
+    write_json(output / "evaluation.json", {"best_epoch": best_epoch, "epochs_completed": len(history),
+               "parameter_count": sum(p.numel() for p in model.parameters()), "training_seconds": time.perf_counter() - start,
+               "baseline_validation": baseline, "splits": reports,
+               "input_overlap": {"all_splits": 0}, "overlap_method": "disk-backed global semantic uniqueness at generation; split byte hashes verified before training",
+               "slot_order_invariant": predictor.predict(example)["probabilities"] == predictor.predict(reordered)["probabilities"],
+               "latency": {"device": "cpu", "samples": 20, "median_ms": float(np.median(latencies)),
+                           "p95_ms": float(np.percentile(latencies, 95)), "includes": "features + model + teacher validity; warm process"}})
+    emit("completed", best_epoch=best_epoch)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=["train"])
+    for flag in ("dataset-dir", "output-dir"):
+        parser.add_argument("--" + flag, required=True)
+    parser.add_argument("--dataset-id", default="manual")
+    parser.add_argument("--parent-dir")
+    parser.add_argument("--parent-id")
+    parser.add_argument("--continue-training", action="store_true")
+    for flag, default in [("epochs", 30), ("batch-size", 256), ("width", 128), ("layers", 3), ("patience", 5), ("seed", 42), ("threads", 2)]:
+        parser.add_argument("--" + flag, type=int, default=default)
+    for flag, default in [("learning-rate", .001), ("dropout", .1), ("hard-weight", .5)]:
+        parser.add_argument("--" + flag, type=float, default=default)
+    parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
+    args = parser.parse_args()
+    bounds = {"epochs": (1,1000), "batch_size": (8,8192), "width": (16,1024), "layers": (1,8), "patience": (1,100), "seed": (0,2147483647), "threads": (1,16), "learning_rate": (1e-6,.1), "dropout": (0,.8), "hard_weight": (0,1)}
+    for key, (low, high) in bounds.items():
+        if not low <= getattr(args, key) <= high:
+            parser.error(f"{key} must be in {low}..{high}")
+    train(args)
+
+
+if __name__ == "__main__":
+    main()

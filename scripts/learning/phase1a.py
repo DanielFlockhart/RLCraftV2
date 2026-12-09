@@ -428,13 +428,19 @@ def train(args):
 def serve():
     torch.set_num_threads(1)
     cache = OrderedDict()
+    def predictor(directory):
+        config = json.loads((Path(directory) / "config.json").read_text(encoding="utf8"))
+        if config.get("model_version", "").startswith("progression-"):
+            from progression import GoalPredictor as ProgressionPredictor
+            return ProgressionPredictor(directory)
+        return GoalPredictor(directory)
     for line in sys.stdin:
         request = {}
         try:
             request = json.loads(line)
             key = request["model_dir"]
             if request.get("reload"):
-                replacement = GoalPredictor(key)
+                replacement = predictor(key)
                 cache[key] = replacement
                 cache.move_to_end(key)
                 if len(cache) > 2:
@@ -442,7 +448,7 @@ def serve():
                 emit("prediction", id=request["id"], result={"loaded": True})
                 continue
             if key not in cache:
-                cache[key] = GoalPredictor(key)
+                cache[key] = predictor(key)
                 if len(cache) > 2:
                     cache.popitem(last=False)
             cache.move_to_end(key)

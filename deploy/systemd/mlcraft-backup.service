@@ -1,0 +1,11 @@
+[Unit]
+Description=Consistent offline MLCraft backup
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/mlcraft
+ExecStart=/usr/bin/node --import tsx scripts/cloud.ts backup
+TimeoutStartSec=infinity
+UMask=0077

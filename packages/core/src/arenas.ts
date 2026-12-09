@@ -1,7 +1,10 @@
 import type { ArenaSpec, ArenaPoint } from "./index.js";
 export const ARENA_BLOCK_BUDGET = 524_288;
+export function arenaCellCount(arena: ArenaSpec, agents: number) {
+  return arena.layout === "shared" ? 1 : arena.layout === "paired" ? Math.ceil(agents / 2) : agents;
+}
 export function arenaBlockCount(arena: ArenaSpec, agents: number) {
-  const cells = arena.layout === "shared" ? 1 : agents;
+  const cells = arenaCellCount(arena, agents);
   return (
     (arena.blueprint.width + 2) *
     (arena.blueprint.depth + 2) *
@@ -10,7 +13,7 @@ export function arenaBlockCount(arena: ArenaSpec, agents: number) {
   );
 }
 export function arenaCellOrigin(arena: ArenaSpec, index: number): ArenaPoint {
-  const cell = arena.layout === "shared" ? 0 : index;
+  const cell = arena.layout === "shared" ? 0 : arena.layout === "paired" ? Math.floor(index / 2) : index;
   return {
     x:
       arena.origin.x +
@@ -27,11 +30,12 @@ export function arenaSpawn(arena: ArenaSpec, index: number): ArenaPoint {
   return {
     x: origin.x + 1 + arena.blueprint.spawn.x + 0.5,
     y: origin.y + 1 + arena.blueprint.spawn.y,
-    z: origin.z + 1 + arena.blueprint.spawn.z + 0.5,
+    z: origin.z + 1 + (arena.layout === "paired" && index % 2 === 1
+      ? arena.blueprint.depth - 1 - arena.blueprint.spawn.z : arena.blueprint.spawn.z) + 0.5,
   };
 }
 export function arenaBounds(arena: ArenaSpec, agents: number) {
-  const cells = arena.layout === "shared" ? 1 : agents;
+  const cells = arenaCellCount(arena, agents);
   const columns = Math.min(cells, arena.columns);
   const rows = Math.ceil(cells / arena.columns);
   return {

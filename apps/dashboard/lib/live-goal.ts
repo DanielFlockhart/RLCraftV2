@@ -114,3 +114,88 @@ export function liveGoalInput(
       : "Nearby blocks unavailable; resource flags default to false",
   };
 }
+
+/** Preserve unknown facts: a nearby block scan cannot establish path accessibility. */
+export function progressionWorldContext(
+  frame: AgentInputFrame,
+): Record<string, number | boolean> {
+  const context: Record<string, number | boolean> = {};
+  const data = (channel: string) =>
+    frame.channels[channel]?.status === "ready"
+      ? object(frame.channels[channel]?.data)
+      : undefined;
+  const game = data("world.game");
+  const dimension = nameOf(game?.dimension);
+  const dimensionName =
+    dimension === "the_nether"
+      ? "nether"
+      : dimension === "the_end"
+        ? "end"
+        : dimension === "overworld"
+          ? "overworld"
+          : undefined;
+  if (dimensionName)
+    for (const name of ["overworld", "nether", "end"])
+      context[`dimension_${name}`] = name === dimensionName;
+  const physics = data("self.physics");
+  if (typeof physics?.isInWater === "boolean")
+    context.in_water = physics.isInWater;
+  const vitals = data("self.vitals");
+  if (
+    typeof vitals?.oxygen === "number" &&
+    Number.isInteger(vitals.oxygen) &&
+    vitals.oxygen >= 0 &&
+    vitals.oxygen <= 300
+  )
+    context.air = vitals.oxygen;
+  const effects = data("self.effects");
+  const flags =
+    object(effects?.metadata)?.["0"] ??
+    (Array.isArray(effects?.metadata) ? effects.metadata[0] : undefined);
+  if (typeof flags === "number") context.on_fire = (flags & 1) !== 0;
+  const inventory = data("self.inventory");
+  if (Array.isArray(inventory?.slots)) {
+    context.gold_armor_equipped = inventory.slots.some((entry) => {
+      const wrapper = object(entry);
+      const slot = number(wrapper?.slot, -1);
+      return (
+        slot >= 5 &&
+        slot <= 8 &&
+        nameOf(object(wrapper?.item)?.name).startsWith("golden_")
+      );
+    });
+  }
+  const blocks = data("world.blocks");
+  const seen = new Set(
+    Array.isArray(blocks?.blocks)
+      ? blocks.blocks.map((block) => nameOf(object(block)?.name))
+      : [],
+  );
+  if (seen.has("nether_portal"))
+    Object.assign(context, {
+      nether_portal_known: true,
+      nether_portal_active: true,
+      nether_portal_nearby: true,
+    });
+  if (seen.has("end_portal_frame"))
+    Object.assign(context, {
+      end_portal_known: true,
+      end_portal_frames_known: true,
+      end_portal_nearby: true,
+    });
+  if (seen.has("end_portal")) {
+    if (dimensionName === "end")
+      Object.assign(context, {
+        end_exit_portal_active: true,
+        end_exit_portal_nearby: true,
+      });
+    else if (dimensionName === "overworld")
+      Object.assign(context, {
+        end_portal_known: true,
+        end_portal_active: true,
+        end_portal_nearby: true,
+      });
+  }
+  // Empty or partial scans establish neither closed portals nor global crystal/frame counts.
+  return context;
+}

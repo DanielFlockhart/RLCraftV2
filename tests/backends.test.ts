@@ -170,6 +170,31 @@ test("common input boundary strips unselected channels/fields and marks missing 
   );
 });
 
+test("common backend boundary preserves Phase 3C target controls", async () => {
+  const request = { skill: "AIM" as const, target: { block: "stone", position: { x: 8, y: -60, z: 8 } } };
+  let prepared = false;
+  const environment: Environment = {
+    async connect() {},
+    async close() {},
+    async apply() {},
+    async observe() { return snapshot(); },
+    async prepareInteraction(received) {
+      assert.deepEqual(received, request);
+      prepared = true;
+    },
+    async inspectInteraction(received) {
+      assert.deepEqual(received, request);
+      return { targetExists: true, aimed: true, distance: 3, aimErrorDegrees: 0 };
+    },
+  };
+  const selected = selectedEnvironment(environment, context().inputs);
+  assert.equal(typeof selected.prepareInteraction, "function");
+  assert.equal(typeof selected.inspectInteraction, "function");
+  await selected.prepareInteraction!(request);
+  assert.equal(prepared, true);
+  assert.equal((await selected.inspectInteraction!(request)).aimed, true);
+});
+
 test("manifest loads working TypeScript and process adapters without exposing transport configuration", async () => {
   const registry = await loadBackendRegistry(
     resolve(root, "examples/backends/backends.example.json"),

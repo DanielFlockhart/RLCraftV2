@@ -15,6 +15,7 @@ import type {
   MotorFullRun,
   MotorTerrainRun,
   CombatFullRun,
+  InteractionFullRun,
   AgentPreset,
   ArenaPreset,
 } from "@mlcraft/core";
@@ -28,6 +29,8 @@ export class Store {
       CREATE TABLE IF NOT EXISTS motor_full_runs(id TEXT PRIMARY KEY, status TEXT NOT NULL, body TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS motor_terrain_runs(id TEXT PRIMARY KEY, status TEXT NOT NULL, body TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS combat_full_runs(id TEXT PRIMARY KEY, status TEXT NOT NULL, body TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS locomotion_full_runs(id TEXT PRIMARY KEY, status TEXT NOT NULL, body TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS interaction_full_runs(id TEXT PRIMARY KEY, status TEXT NOT NULL, body TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS agents(id TEXT PRIMARY KEY, run_id TEXT NOT NULL, body TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS metrics(id INTEGER PRIMARY KEY, run_id TEXT NOT NULL, at INTEGER NOT NULL, body TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS metrics_run_at ON metrics(run_id,at);
@@ -42,6 +45,17 @@ export class Store {
       PRAGMA user_version=1;`);
     this.archive = new ArchiveQueue(this.db);
     this.archive.configure();
+  }
+  saveLocomotionFullRun(plan: import("../../../packages/core/src/locomotion.js").LocomotionFullRun) {
+    this.db.prepare("INSERT INTO locomotion_full_runs VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,body=excluded.body")
+      .run(plan.id, plan.status, JSON.stringify(plan));
+  }
+  locomotionFullRuns(limit = 1000): import("../../../packages/core/src/locomotion.js").LocomotionFullRun[] {
+    return this.db.prepare("SELECT body FROM locomotion_full_runs ORDER BY rowid DESC LIMIT ?")
+      .all(limit).map((row) => JSON.parse(String(row.body)));
+  }
+  locomotionFullRun(id: string) {
+    return this.locomotionFullRuns().find((plan) => plan.id === id);
   }
   saveRun(run: Run) {
     this.db
@@ -87,6 +101,19 @@ export class Store {
   }
   combatFullRuns(limit = 20): CombatFullRun[] {
     return this.db.prepare("SELECT body FROM combat_full_runs ORDER BY rowid DESC LIMIT ?")
+      .all(limit).map((row) => JSON.parse(String(row.body)));
+  }
+  saveInteractionFullRun(plan: InteractionFullRun) {
+    this.db.prepare(
+      "INSERT INTO interaction_full_runs VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,body=excluded.body",
+    ).run(plan.id, plan.status, JSON.stringify(plan));
+  }
+  interactionFullRun(id: string): InteractionFullRun | undefined {
+    const row = this.db.prepare("SELECT body FROM interaction_full_runs WHERE id=?").get(id);
+    return row ? JSON.parse(String(row.body)) : undefined;
+  }
+  interactionFullRuns(limit = 20): InteractionFullRun[] {
+    return this.db.prepare("SELECT body FROM interaction_full_runs ORDER BY rowid DESC LIMIT ?")
       .all(limit).map((row) => JSON.parse(String(row.body)));
   }
   saveProgress(record: ProgressRecord) {
@@ -318,6 +345,7 @@ export class Store {
       )
       .all()) {
       const run = JSON.parse(row.body as string) as Run;
+      run.recovery = { status: "pending", wasPaused: run.status !== "running" };
       run.status = "interrupted";
       run.error = run.spec.stage === "motor"
         ? "Control service restarted; continue from a compatible full-state checkpoint in Phase 3A if available."
@@ -329,6 +357,20 @@ export class Store {
       );
       this.archive.artifacts(run.id);
     }
+  }
+  recoveryRuns(): Run[] {
+    return this.db.prepare("SELECT body FROM runs WHERE status='interrupted' ORDER BY rowid")
+      .all().map((row) => JSON.parse(String(row.body)) as Run)
+      .filter((run) => run.recovery !== undefined);
+  }
+  continuationOf(id: string): Run | undefined {
+    const row = this.db.prepare(`SELECT body FROM runs WHERE id != ?
+      AND COALESCE(json_extract(body, '$.error'), '') NOT LIKE 'Recovery admission rolled back:%' AND (
+      json_extract(body, '$.spec.motorResume') = ? OR
+      json_extract(body, '$.spec.combatResume') = ? OR
+      json_extract(body, '$.spec.interactionResume') = ?
+    ) ORDER BY rowid DESC LIMIT 1`).get(id, id, id, id);
+    return row ? JSON.parse(String(row.body)) as Run : undefined;
   }
   prune() {
     this.db.exec(`DELETE FROM logs WHERE id < (SELECT MAX(id)-100000 FROM logs);

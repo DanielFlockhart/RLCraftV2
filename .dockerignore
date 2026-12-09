@@ -9,6 +9,8 @@
 data
 runtime
 deploy/cloud.state
+deploy/cloud.env
+deploy/backups
 coverage
 **/.gradle
 clients/fabric-agent/build

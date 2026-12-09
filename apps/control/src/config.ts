@@ -15,6 +15,11 @@ const env = z
   .object({
     CONTROL_HOST: z.string().min(1).default("127.0.0.1"),
     CONTROL_PORT: z.coerce.number().int().min(1024).max(65535).default(4100),
+    MC_AUTOSTART: z
+      .enum(["true", "false"])
+      .default("false")
+      .transform((v) => v === "true"),
+    RUN_RECOVERY: z.enum(["manual", "checkpoint"]).default("manual"),
     MAX_CONCURRENT_RUNS: z.coerce.number().int().min(1).max(8).default(2),
     MAX_AGENTS: z.coerce.number().int().min(1).max(128).default(64),
     MAX_RENDER_CLIENTS: z.coerce.number().int().min(1).max(128).default(2),

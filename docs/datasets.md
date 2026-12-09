@@ -1,5 +1,27 @@
 # Dataset generators
 
+Every dataset in **Datasets → Dataset history** has an **Analyse** link. For a
+completed dataset, choose **Run full analysis** to scan every JSONL row in the
+background. You can leave the page and return; completed reports are cached
+under `DATA_DIR/dataset-analytics`, keyed by dataset identity, source and split
+hashes. One analysis runs at a time, in a separate worker from training.
+
+The analysis compares goal proportions across splits and shows inventory
+profiles, progression stages, sampling families, label status, slot occupancy,
+known/accessible container counts, objectives and world scenarios. The item
+explorer separates carried, all known storage and accessible storage, counts
+presence once per example, preserves stack/quantity totals, searches the full
+catalog and links to original examples. Select a goal to explore conditional
+item prevalence. World variables include mean, standard deviation, range,
+integer-bucket histograms and separate true/false/unknown/missing counts.
+
+Quality checks compare recorded SHA-256 hashes and declared row counts and
+report malformed records, inconsistent slots/counts and invalid teacher labels.
+They do not perform duplicate-state or split-leakage audits. Export the full
+report as JSON or the filtered item statistics as CSV for further analysis.
+Failed, cancelled and unfinished datasets retain their Analyse links and explain
+why a complete analysis cannot yet run.
+
 Open **Datasets** in the dashboard to configure and run Phase 1A. It uses Python
 3.10 or newer and the standard library. Python runs on the **control host**; set
 `PYTHON_PATH` in `.env` if its executable is not on PATH. The control Docker image
@@ -164,3 +186,7 @@ generator-specific validation. Increment versions when changing data contracts.
 
 `npm test` runs the dataset lifecycle and data-property checks when Python is
 available. `python tests/datasets_test.py` runs standalone data checks.
+
+## Full-progression datasets
+
+For all 75 progression milestones, separate known storage inventories and million-row streaming jobs, use the **Full progression and storage** generator. See [full-progression goal training](progression-goal-training.md). The existing Phase 1A generator documented in this guide remains the focused iron-pickaxe curriculum.

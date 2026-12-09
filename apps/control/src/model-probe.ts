@@ -5,7 +5,10 @@ import { stages, type StageId, type ModelSnapshot, type RunSpec } from "@mlcraft
 const stage = process.argv[2] as StageId;
 if (!stages.some((item) => item.id === stage)) throw new Error("Unknown stage");
 const plugin = trainingPlugins[stage];
-const spec: RunSpec = { stage, ...(stage === "motor" ? { motor: "M0" as const } : {}), mode: "simulator", component: "pipeline", agents: 1, episodes: 1, ticksPerEpisode: 1, tickMs: 100, seed: 42 };
+const spec: RunSpec = { stage, ...(stage === "motor" ? { motor: "M0" as const } : {}),
+  ...(stage === "interaction" ? { interaction: "A0" as const } : {}),
+  mode: "simulator", component: "pipeline", agents: 1, episodes: 1,
+  ticksPerEpisode: 1, tickMs: 100, seed: 42 };
 const trainer = plugin.createTrainer(spec);
 const policy = plugin.createPolicy("rl_preview_0", spec);
 try {

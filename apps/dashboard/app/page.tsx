@@ -46,7 +46,9 @@ import { defaultInputs } from "@mlcraft/core";
 import { MinecraftIcon } from "../components/minecraft-icon";
 import { AgentDetails } from "../components/agent-details";
 import { AgentMinimap } from "../components/agent-minimap";
+import { LocomotionTraining } from "../components/locomotion-training";
 import { MotorTraining } from "../components/motor-training";
+import { SegmentationTraining } from "../components/segmentation-training";
 import { CombatTraining } from "../components/combat-training";
 import { InteractionTraining } from "../components/interaction-training";
 import { trainingPhases } from "../lib/training-stages";
@@ -918,6 +920,7 @@ export default function Dashboard() {
                 />
               )}
               {phaseGoalStage && <GoalModels online={online} />}
+              {trainingStage === "phase2b" && <SegmentationTraining online={online} />}
               {trainingStage === "phase3a" && (
                 <MotorTraining
                   runs={runs}
@@ -926,6 +929,7 @@ export default function Dashboard() {
                   maxAgents={data?.capacity.maxAgents ?? 64}
                 />
               )}
+              {trainingStage === "phase3b" && <LocomotionTraining runs={runs} online={online} act={act} maxAgents={data?.capacity.maxAgents ?? 64} />}
               {trainingStage === "phase3d" && (
                 <CombatTraining runs={runs} online={online} act={act}
                   maxAgents={data?.capacity.maxAgents ?? 64} />
@@ -1038,7 +1042,10 @@ export default function Dashboard() {
               {trainingStage &&
                 !phaseGoalStage &&
                 trainingStage !== "phase0" &&
+                trainingStage !== "phase2b" &&
                 trainingStage !== "phase3a" &&
+                trainingStage !== "phase3b" &&
+                trainingStage !== "phase3c" &&
                 trainingStage !== "phase3d" && (
                   <PlannedTrainingStage id={trainingStage} />
                 )}

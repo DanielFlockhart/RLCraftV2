@@ -3,6 +3,9 @@ package dev.rlcraft.viewer;
 import java.util.*;
 import java.util.function.Predicate;
 import java.nio.charset.StandardCharsets;
+import java.net.InetSocketAddress;
+import java.nio.channels.DatagramChannel;
+import java.io.IOException;
 import org.bukkit.*;
 import org.bukkit.block.Container;
 import org.bukkit.command.*;
@@ -13,9 +16,15 @@ import org.bukkit.event.*;
 import org.bukkit.event.player.PlayerMoveEvent;
 import org.bukkit.event.player.PlayerTeleportEvent;
 import org.bukkit.event.entity.EntityDeathEvent;
+import org.bukkit.event.entity.PlayerDeathEvent;
+import org.bukkit.event.entity.EntityDamageByEntityEvent;
+import org.bukkit.event.entity.CreatureSpawnEvent;
+import org.bukkit.event.block.BlockBreakEvent;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.scheduler.BukkitTask;
+import org.bukkit.util.RayTraceResult;
+import com.destroystokyo.paper.event.server.ServerTickEndEvent;
 
 /** Console-only, bounded arena preparation. All block/entity mutations stay on the main thread. */
 final class TrainingArenas implements Listener {
@@ -25,6 +34,11 @@ final class TrainingArenas implements Listener {
     private final Map<String, Plan> ready = new HashMap<>();
     private final Map<String, Integer> tickets = new HashMap<>();
     private final Map<UUID, String> trackedMobs = new HashMap<>();
+    private final Map<String, CombatStep> combatSteps = new HashMap<>();
+    private record CombatStep(Plan plan, String request, int targetTick) {}
+    private final Map<String, CombatStream> combatStreams = new HashMap<>();
+    private DatagramChannel combatChannel;
+    private record CombatStream(Plan plan, InetSocketAddress address, String token) {}
     private static final Set<String> MOB_TYPES = Set.of("cow", "pig", "sheep", "chicken", "rabbit", "wolf", "zombie", "skeleton", "spider", "husk", "drowned", "stray", "cave_spider", "creeper", "witch", "pillager", "vindicator", "ravager", "slime", "magma_cube", "blaze", "wither_skeleton", "zombified_piglin", "zoglin", "polar_bear", "llama");
     TrainingArenas(JavaPlugin plugin, Predicate<Player> viewer) {
         this.plugin = plugin; this.viewer = viewer;
@@ -52,11 +66,15 @@ final class TrainingArenas implements Listener {
         final String run; final World world; final int agents, width, height, depth; final Material floor, walls, roof;
         final Point spawn; final List<Point> cells = new ArrayList<>();
         final List<Set<UUID>> mobIds = new ArrayList<>(); final int[] kills;
+        final double[] damage;
+        final boolean combat, paired;
+        boolean released;
         final List<Region> regions = new ArrayList<>(); final List<Stock> stocks = new ArrayList<>(); final List<Mob> mobs = new ArrayList<>();
         Plan(String run, YamlConfiguration payload) {
             this.run = run;
             this.world = Bukkit.getWorlds().stream().filter(w -> w.getEnvironment() == World.Environment.NORMAL).findFirst().orElseThrow();
             agents = integer(payload.get("agents"), 1, 128);
+            combat = payload.getBoolean("combat");
             ConfigurationSection spec = Objects.requireNonNull(payload.getConfigurationSection("arena"));
             ConfigurationSection blueprint = Objects.requireNonNull(spec.getConfigurationSection("blueprint"));
             width = integer(blueprint.get("width"), 3, 32); depth = integer(blueprint.get("depth"), 3, 32); height = integer(blueprint.get("height"), 3, 16);
@@ -98,8 +116,11 @@ final class TrainingArenas implements Listener {
                 mobs.add(new Mob(p, EntityType.valueOf(type.toUpperCase(Locale.ROOT)), count));
             }
             String layout = spec.getString("layout");
-            if (!Set.of("shared", "individual").contains(layout)) throw new IllegalArgumentException("Invalid layout");
-            int count = layout.equals("shared") ? 1 : agents;
+            if (!Set.of("shared", "individual", "paired").contains(layout)) throw new IllegalArgumentException("Invalid layout");
+            paired = layout.equals("paired");
+            if (paired && (!combat || agents % 2 != 0 || mobCount != 0))
+                throw new IllegalArgumentException("Paired arenas require an even combat batch and no mobs");
+            int count = layout.equals("shared") ? 1 : paired ? agents / 2 : agents;
             if ((long)(width+2)*(depth+2)*(height+2)*count > 524288 || mobCount > 16 || mobCount*count > 128) throw new IllegalArgumentException("Arena block/mob budget exceeded");
             int columns = integer(spec.get("columns"), 1, 16), gap = integer(spec.get("gap"), 2, 32);
             ConfigurationSection origin = Objects.requireNonNull(spec.getConfigurationSection("origin"));
@@ -110,7 +131,8 @@ final class TrainingArenas implements Listener {
                 cells.add(cell);
                 mobIds.add(new HashSet<>());
             }
-            kills = new int[count];
+            kills = new int[paired ? agents : count];
+            damage = new double[kills.length];
         }
         void check(Point p) { if (p.x >= width || p.y >= height || p.z >= depth) throw new IllegalArgumentException("Contents outside cell"); }
         Material at(Point p) {
@@ -136,12 +158,38 @@ final class TrainingArenas implements Listener {
             try { int index = Integer.parseInt(player.getName().substring(prefix.length())); return index >= 0 && index < agents && player.getName().equals(prefix+index); } catch (Exception ignored) { return false; }
         }
         Location position(Point cell, Point local) { return new Location(world, cell.x+1+local.x+0.5, cell.y+1+local.y, cell.z+1+local.z+0.5); }
-        Location spawn(int agent) { return position(cells.get(cells.size()==1 ? 0 : agent), spawn); }
+        int cellIndex(int agent) { return paired ? agent / 2 : cells.size()==1 ? 0 : agent; }
+        int agentIndex(Player player) { return Integer.parseInt(player.getName().substring(player.getName().lastIndexOf('_') + 1)); }
+        Player agent(int index) { return Bukkit.getPlayerExact("rl_" + run.substring(0, 6) + "_" + index); }
+        Location spawn(int agent) {
+            Point local = paired && agent % 2 == 1 ? new Point(spawn.x, spawn.y, depth - 1 - spawn.z) : spawn;
+            return position(cells.get(cellIndex(agent)), local);
+        }
+        boolean pairedAttack(Player attacker, Player victim) {
+            if (!released || attacker == null || !owned(attacker) || !owned(victim)) return false;
+            int index = agentIndex(attacker);
+            return (index ^ 1) == agentIndex(victim) &&
+                containsCell(cellIndex(index), attacker.getLocation()) &&
+                containsCell(cellIndex(index), victim.getLocation());
+        }
         void checkPlayers() { for (Player player : world.getPlayers()) if (contains(player.getLocation()) && !viewer.test(player) && !owned(player)) throw new IllegalArgumentException("Another player occupies the arena bounds"); }
     }
     private void result(String request, String error) {
         if (error == null) plugin.getLogger().info("RLCRAFT_ARENA_OK " + request);
         else plugin.getLogger().warning("RLCRAFT_ARENA_ERROR " + request + " " + error.replace('\n',' ').replace('\r',' '));
+    }
+    private void syncRegionBlocks(Plan plan, Point cell, Player player, boolean restore) {
+        int sent = 0;
+        for (Region region : plan.regions) {
+            for (int y=region.from.y; y<=region.to.y && sent<512; y++)
+                for (int z=region.from.z; z<=region.to.z && sent<512; z++)
+                    for (int x=region.from.x; x<=region.to.x && sent<512; x++) {
+                        org.bukkit.block.Block block = plan.world.getBlockAt(cell.x+1+x, cell.y+1+y, cell.z+1+z);
+                        if (restore && block.getType()!=region.block) block.setType(region.block,false);
+                        player.sendBlockChange(block.getLocation(),block.getBlockData());
+                        sent++;
+                    }
+        }
     }
     boolean command(CommandSender sender, String[] args) {
         if (!(sender instanceof ConsoleCommandSender)) { sender.sendMessage("Training arenas are console-only."); return true; }
@@ -167,28 +215,219 @@ final class TrainingArenas implements Listener {
             if (plan == null || index >= plan.agents || player == null || viewer.test(player) || !player.getName().equals("rl_"+plan.run.substring(0,6)+"_"+index)) throw new IllegalArgumentException("Unowned agent or arena not ready");
             Location spawn = plan.spawn(index);
             if (!plan.world.getBlockAt(spawn).isPassable() || !plan.world.getBlockAt(spawn.clone().add(0,1,0)).isPassable()) throw new IllegalArgumentException("Arena spawn is now obstructed");
+            Point cell = plan.cells.get(plan.cellIndex(index));
+            // A late dig packet from the previous trial can remove a target
+            // after the arena build acknowledged completion. Restore this
+            // agent's region blocks at the final spawn boundary as well.
+            syncRegionBlocks(plan,cell,player,true);
             player.setFallDistance(0);
             if (!player.teleport(spawn)) throw new IllegalArgumentException("Arena teleport rejected");
+            // A rebuild can leave an already-loaded client chunk showing the
+            // previous trial's mined blocks. Explicitly resync the small arena
+            // regions after teleport, when the client has its destination chunk.
+            Bukkit.getScheduler().runTaskLater(plugin, () -> {
+                if (!player.isOnline() || !plan.owned(player) || !plan.containsCell(plan.cellIndex(index), player.getLocation())) return;
+                syncRegionBlocks(plan,cell,player,false);
+            }, 2L);
             result(args[0], null);
         } catch (Exception error) { result(args[0], String.valueOf(error.getMessage())); }
         return true;
     }
     boolean status(CommandSender sender, String[] args) {
         if (!(sender instanceof ConsoleCommandSender)) return true;
-        if (args.length != 2 || !args[0].matches("[a-f0-9-]{36}") || !args[1].matches("[a-f0-9-]{36}")) return false;
+        if ((args.length != 2 && args.length != 3) || !args[0].matches("[a-f0-9-]{36}") || !args[1].matches("[a-f0-9-]{36}")) return false;
         Plan plan = ready.get(args[1]);
         if (plan == null) { plugin.getLogger().warning("RLCRAFT_ARENA_STATUS_ERROR " + args[0] + " Arena not ready"); return true; }
-        StringJoiner rows = new StringJoiner(";");
-        for (int i=0; i<plan.cells.size(); i++) {
-            int alive=0;
-            for (UUID id : plan.mobIds.get(i)) {
-                Entity entity = Bukkit.getEntity(id);
-                if (entity != null && entity.isValid() && !entity.isDead()) alive++;
+        if (args.length == 3 && args[2].startsWith("stream:")) {
+            try {
+                if (!plan.combat || !plan.released || !args[2].matches("stream:[0-9]{4,5}:[a-f0-9]{32}"))
+                    throw new IllegalArgumentException("Combat tick stream is unavailable");
+                String[] fields = args[2].split(":");
+                int port = integer(Integer.valueOf(fields[1]), 1024, 65535);
+                if (combatChannel == null) {
+                    combatChannel = DatagramChannel.open();
+                    combatChannel.bind(new InetSocketAddress("127.0.0.1", 0));
+                    combatChannel.configureBlocking(false);
+                }
+                combatStreams.put(args[1], new CombatStream(plan, new InetSocketAddress("127.0.0.1", port), fields[2]));
+                publishCombatStatus(plan, args[0], Bukkit.getCurrentTick());
+            } catch (IOException | IllegalArgumentException error) {
+                plugin.getLogger().warning("RLCRAFT_ARENA_STATUS_ERROR " + args[0] + " " + error.getMessage());
             }
-            rows.add(alive + "," + plan.kills[i]);
+            return true;
         }
-        plugin.getLogger().info("RLCRAFT_ARENA_STATUS_OK " + args[0] + " " + rows);
+        if (args.length == 3 && args[2].startsWith("tick:")) {
+            try {
+                if (!plan.combat || !plan.released || combatSteps.containsKey(args[1]))
+                    throw new IllegalArgumentException("Combat step is unavailable");
+                int now = Bukkit.getCurrentTick();
+                int requested = Integer.parseInt(args[2].substring(5));
+                if (requested < 0 || requested > now + 400)
+                    throw new IllegalArgumentException("Combat tick is out of bounds");
+                combatSteps.put(args[1], new CombatStep(plan, args[0], Math.max(now + 1, requested)));
+            } catch (IllegalArgumentException error) {
+                plugin.getLogger().warning("RLCRAFT_ARENA_STATUS_ERROR " + args[0] + " " + error.getMessage());
+            }
+            return true;
+        }
+        if (args.length == 3) {
+            if (!plan.combat || plan.released) {
+                plugin.getLogger().warning("RLCRAFT_ARENA_STATUS_ERROR " + args[0] + " No combat trial is awaiting release");
+                return true;
+            }
+            if (args[2].equals("release")) {
+                for (Set<UUID> cell : plan.mobIds) for (UUID id : cell) {
+                    if (Bukkit.getEntity(id) instanceof LivingEntity mob) {
+                        mob.setInvulnerable(false);
+                        mob.setAI(true);
+                    }
+                }
+                plan.released = true;
+            } else {
+                try {
+                    if (plan.paired) throw new IllegalArgumentException("Paired combat has no mobs to respawn");
+                    int index = integer(Integer.valueOf(args[2]), 0, plan.cells.size()-1);
+                    for (UUID id : plan.mobIds.get(index)) {
+                        trackedMobs.remove(id);
+                        Entity entity = Bukkit.getEntity(id);
+                        if (entity != null) entity.remove();
+                    }
+                    plan.mobIds.get(index).clear();
+                    spawnMobs(plan, index);
+                } catch (Exception error) {
+                    plugin.getLogger().warning("RLCRAFT_ARENA_STATUS_ERROR " + args[0] + " " + error.getMessage());
+                    return true;
+                }
+            }
+        }
+        publishCombatStatus(plan, args[0], Bukkit.getCurrentTick());
         return true;
+    }
+    @EventHandler(priority=EventPriority.MONITOR)
+    public void resolveCombatSteps(ServerTickEndEvent event) {
+        if (combatSteps.isEmpty() && combatStreams.isEmpty()) return;
+        int tick = Bukkit.getCurrentTick();
+        Iterator<Map.Entry<String, CombatStep>> iterator = combatSteps.entrySet().iterator();
+        while (iterator.hasNext()) {
+            Map.Entry<String, CombatStep> entry = iterator.next();
+            CombatStep step = entry.getValue();
+            if (ready.get(entry.getKey()) != step.plan()) {
+                plugin.getLogger().warning("RLCRAFT_ARENA_STATUS_ERROR " + step.request() + " Combat arena was replaced");
+                iterator.remove();
+            } else if (tick >= step.targetTick()) {
+                publishCombatStatus(step.plan(), step.request(), tick);
+                iterator.remove();
+            }
+        }
+        Iterator<Map.Entry<String, CombatStream>> streams = combatStreams.entrySet().iterator();
+        while (streams.hasNext()) {
+            Map.Entry<String, CombatStream> entry = streams.next();
+            CombatStream stream = entry.getValue();
+            if (ready.get(entry.getKey()) != stream.plan()) {
+                streams.remove();
+                continue;
+            }
+            try {
+                combatChannel.send(StandardCharsets.UTF_8.encode(stream.token() + " " +
+                    combatStatusPayload(stream.plan(), tick)), stream.address());
+            } catch (IOException error) {
+                streams.remove();
+                plugin.getLogger().warning("Combat tick stream closed: " + error.getMessage());
+            }
+        }
+    }
+    private String combatStatusPayload(Plan plan, int tick) {
+        StringJoiner rows = new StringJoiner(";");
+        for (int i=0; i<plan.kills.length; i++) {
+            int alive=0;
+            if (plan.paired) {
+                Player opponent = plan.agent(i ^ 1);
+                if (opponent != null && !opponent.isDead() && opponent.getHealth() > 0) alive = 1;
+            } else {
+                for (UUID id : plan.mobIds.get(i)) {
+                    Entity entity = Bukkit.getEntity(id);
+                    if (entity != null && entity.isValid() && !entity.isDead()) alive++;
+                }
+            }
+            rows.add(alive + "," + plan.kills[i] + "," + plan.damage[i]);
+        }
+        return "tick=" + tick + " " + rows;
+    }
+    private void publishCombatStatus(Plan plan, String request, int tick) {
+        plugin.getLogger().info("RLCRAFT_ARENA_STATUS_OK " + request + " " + combatStatusPayload(plan, tick));
+    }
+    private void spawnMobs(Plan plan, int index) {
+        for (Mob mob : plan.mobs) for (int i=0; i<mob.count; i++) {
+            Entity entity = plan.world.spawnEntity(plan.position(plan.cells.get(index), mob.position), mob.type);
+            entity.addScoreboardTag("rlcraft.arena."+plan.run);
+            if (plan.combat && entity instanceof LivingEntity living) {
+                living.setRemoveWhenFarAway(false);
+                living.setAI(false);
+                living.setInvulnerable(true);
+            }
+            plan.mobIds.get(index).add(entity.getUniqueId());
+            trackedMobs.put(entity.getUniqueId(), plan.run);
+        }
+    }
+    private Player damagePlayer(Entity source) {
+        if (source instanceof Projectile projectile && projectile.getShooter() instanceof Player shooter) return shooter;
+        return source instanceof Player player ? player : null;
+    }
+    @EventHandler(priority=EventPriority.HIGHEST, ignoreCancelled=true)
+    public void protectDuel(EntityDamageByEntityEvent event) {
+        Player attacker = damagePlayer(event.getDamager());
+        Player victim = event.getEntity() instanceof Player player ? player : null;
+        for (Plan plan : ready.values()) {
+            if (!plan.paired || !((attacker != null && plan.owned(attacker)) ||
+                (victim != null && plan.owned(victim)))) continue;
+            if (victim == null || !plan.pairedAttack(attacker, victim)) event.setCancelled(true);
+            return;
+        }
+    }
+    @EventHandler(priority=EventPriority.MONITOR)
+    public void onDuelDeath(PlayerDeathEvent event) {
+        Player victim = event.getEntity();
+        Player killer = victim.getKiller();
+        for (Plan plan : ready.values()) {
+            if (plan.paired && plan.pairedAttack(killer, victim)) {
+                plan.kills[plan.agentIndex(killer)]++;
+                return;
+            }
+        }
+    }
+    @EventHandler(priority=EventPriority.MONITOR, ignoreCancelled=true)
+    public void onCombatDamage(EntityDamageByEntityEvent event) {
+        if (!(event.getEntity() instanceof LivingEntity target)) return;
+        Player player = damagePlayer(event.getDamager());
+        if (player == null) return;
+        double amount = Math.max(0, Math.min(event.getFinalDamage(), target.getHealth()));
+        if (target instanceof Player victim) {
+            for (Plan plan : ready.values()) {
+                if (plan.paired && plan.pairedAttack(player, victim)) {
+                    plan.damage[plan.agentIndex(player)] += amount;
+                    return;
+                }
+            }
+            return;
+        }
+        Plan plan = ready.get(trackedMobs.get(target.getUniqueId()));
+        if (plan == null || !plan.combat || !plan.released || !plan.owned(player)) return;
+        int index = plan.agentIndex(player);
+        if (index < plan.mobIds.size() && plan.mobIds.get(index).contains(target.getUniqueId())) plan.damage[index] += amount;
+    }
+    @EventHandler(priority=EventPriority.MONITOR, ignoreCancelled=true)
+    public void onChildMob(CreatureSpawnEvent event) {
+        if (event.getSpawnReason() != CreatureSpawnEvent.SpawnReason.SLIME_SPLIT) return;
+        for (Plan plan : ready.values()) {
+            if (!plan.combat || !plan.released) continue;
+            for (int index=0; index<plan.cells.size(); index++) {
+                if (!plan.containsCell(index, event.getLocation())) continue;
+                event.getEntity().setRemoveWhenFarAway(false);
+                plan.mobIds.get(index).add(event.getEntity().getUniqueId());
+                trackedMobs.put(event.getEntity().getUniqueId(), plan.run);
+                return;
+            }
+        }
     }
     @EventHandler(priority=EventPriority.MONITOR, ignoreCancelled=true)
     public void onMobDeath(EntityDeathEvent event) {
@@ -199,10 +438,36 @@ final class TrainingArenas implements Listener {
         Player killer = event.getEntity().getKiller();
         if (killer == null || !plan.owned(killer)) return;
         int index = Integer.parseInt(killer.getName().substring(killer.getName().lastIndexOf('_')+1));
-        if (index < plan.cells.size() && plan.containsCell(index, event.getEntity().getLocation())) plan.kills[index]++;
+        if (index < plan.cells.size() && plan.mobIds.get(index).contains(event.getEntity().getUniqueId())) plan.kills[index]++;
+    }
+    @EventHandler(priority=EventPriority.HIGHEST, ignoreCancelled=true)
+    public void enforceMiningReach(BlockBreakEvent event) {
+        Player player = event.getPlayer();
+        for (Plan plan : ready.values()) {
+            if (!plan.owned(player) || !plan.contains(event.getBlock().getLocation())) continue;
+            // Use the server's current eye position, look direction, and block
+            // collision shapes. Survival players can only break what their
+            // crosshair reaches within 4.5 blocks.
+            RayTraceResult hit = player.rayTraceBlocks(4.5);
+            if (hit == null || hit.getHitBlock() == null || !hit.getHitBlock().equals(event.getBlock())) {
+                event.setCancelled(true);
+            } else {
+                org.bukkit.block.Block broken = event.getBlock();
+                Bukkit.getScheduler().runTask(plugin, () -> {
+                    if (player.isOnline() && broken.getType().isAir())
+                        player.sendBlockChange(broken.getLocation(), Material.AIR.createBlockData());
+                });
+            }
+            return;
+        }
     }
     void cancel(String run) { Job job = jobs.get(run); if (job != null) job.finish("Arena operation cancelled"); ready.remove(run); trackedMobs.entrySet().removeIf(entry -> entry.getValue().equals(run)); }
-    void close() { for (String run : new ArrayList<>(jobs.keySet())) cancel(run); ready.clear(); }
+    void close() {
+        for (String run : new ArrayList<>(jobs.keySet())) cancel(run);
+        ready.clear();
+        combatStreams.clear();
+        if (combatChannel != null) try { combatChannel.close(); } catch (IOException ignored) {}
+    }
     @EventHandler(priority=EventPriority.HIGHEST, ignoreCancelled=true)
     public void freeze(PlayerMoveEvent event) {
         if (event instanceof PlayerTeleportEvent) return;
@@ -229,14 +494,16 @@ final class TrainingArenas implements Listener {
             if (index == chunks.size()) {
                 try {
                     plan.checkPlayers();
-                    for (Player player : plan.world.getPlayers()) if (plan.owned(player) && !viewer.test(player)) {
+                    for (Player player : plan.world.getPlayers()) if (plan.owned(player) && !viewer.test(player) && !player.isDead()) {
                         protectedPlayers.put(player.getUniqueId(), player.isInvulnerable()); player.setInvulnerable(true);
                         int agent = Integer.parseInt(player.getName().substring(player.getName().lastIndexOf('_')+1));
                         Location location = plan.spawn(agent);
                         plan.world.getBlockAt(location).setType(Material.AIR, false);
                         plan.world.getBlockAt(location.clone().add(0,1,0)).setType(Material.AIR, false);
                         plan.world.getBlockAt(location.clone().add(0,-1,0)).setType(plan.spawn.y==0 ? plan.floor : plan.at(new Point(plan.spawn.x,plan.spawn.y-1,plan.spawn.z)), false);
-                        if (!player.teleport(location)) throw new IllegalArgumentException("Agent holding teleport rejected");
+                        if (!player.teleport(location) &&
+                            (player.getWorld() != location.getWorld() || player.getLocation().distanceSquared(location) > 0.64))
+                            throw new IllegalArgumentException("Agent holding teleport rejected for " + player.getName());
                     }
                     trackedMobs.entrySet().removeIf(entry -> entry.getValue().equals(plan.run));
                     for (Entity entity : plan.world.getEntities()) if (!(entity instanceof Player) && plan.contains(entity.getLocation())) entity.remove();
@@ -283,12 +550,7 @@ final class TrainingArenas implements Listener {
                             for (Map.Entry<Integer,ItemStack> item : stock.items.entrySet()) container.getSnapshotInventory().setItem(item.getKey(),item.getValue().clone());
                             container.update(true,false);
                         }
-                        for (Mob mob : plan.mobs) for (int i=0;i<mob.count;i++) {
-                            Entity entity=plan.world.spawnEntity(plan.position(c,mob.position),mob.type);
-                            entity.addScoreboardTag("rlcraft.arena."+plan.run);
-                            plan.mobIds.get(cellIndex).add(entity.getUniqueId());
-                            trackedMobs.put(entity.getUniqueId(), plan.run);
-                        }
+                        spawnMobs(plan, cellIndex);
                     }
                     ready.put(plan.run,plan); finish(null);
                 }

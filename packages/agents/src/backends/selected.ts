@@ -27,6 +27,12 @@ export function selectedEnvironment(
     ...(environment.executeSkill
       ? { executeSkill: (request: Parameters<NonNullable<Environment["executeSkill"]>>[0]) => environment.executeSkill!(request) }
       : {}),
+    ...(environment.prepareInteraction
+      ? { prepareInteraction: (request: Parameters<NonNullable<Environment["prepareInteraction"]>>[0]) => environment.prepareInteraction!(request) }
+      : {}),
+    ...(environment.inspectInteraction
+      ? { inspectInteraction: (request: Parameters<NonNullable<Environment["inspectInteraction"]>>[0]) => environment.inspectInteraction!(request) }
+      : {}),
     connect: () => environment.connect(),
     close: () => environment.close(),
     async apply(action) {

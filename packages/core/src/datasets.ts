@@ -42,7 +42,14 @@ export interface InventoryStack {
   count: number;
 }
 export interface GoalSelectionExample {
-  schema_version: 2;
+  schema_version: 2 | 3;
+  objective?: string;
+  storage_inventories?: {
+    id: string;
+    accessible: boolean;
+    size: number;
+    slots: InventoryStack[];
+  }[];
   inventory: {
     size: 41;
     selected_hotbar_slot: number;
@@ -61,6 +68,9 @@ export interface GoalSelectionExample {
     sampling_family?: string;
     inventory_layout?: string;
     coverage_case?: string;
+    world_scenario?: string;
+    inventory_profile?: string;
+    catalog_coverage?: boolean;
   };
 }
 export interface DatasetCoverage {

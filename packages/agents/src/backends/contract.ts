@@ -22,6 +22,7 @@ export interface BackendContext {
   render?: import("@mlcraft/core").RenderSettings;
   assetDirectory: string;
   combatBounds?: { minX: number; maxX: number; minZ: number; maxZ: number };
+  combatOpponent?: string;
   managed: {
     applySetup(setup: AgentSetup): Promise<void>;
     moveToArena(): Promise<void>;

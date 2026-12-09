@@ -170,6 +170,7 @@ try {
   assert.ok(generator.settings.structures.structures["minecraft:village"]);
   assert.equal(flat.WorldGenSettings.seed.toString(), "42");
   assert.equal(flat.GameRules.spectatorsGenerateChunks, "false");
+  assert.equal(flat.GameRules.doMobSpawning, "false");
   console.log(
     "PASS: exact custom superflat layers, village configuration, seed and viewer gamerule in Paper level.dat",
   );
@@ -179,7 +180,9 @@ try {
   await boot();
   await blockAtOrigin("grass_block");
   await stop();
-  assert.equal((await saved(second)).WorldGenSettings.seed.toString(), "42");
+  const fresh = await saved(second);
+  assert.equal(fresh.WorldGenSettings.seed.toString(), "42");
+  assert.equal(fresh.GameRules.doMobSpawning, "false");
   await worlds.activate(profile.id, first.id);
   await boot();
   await blockAtOrigin("gold_block");

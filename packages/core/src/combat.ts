@@ -1,4 +1,33 @@
-import type { Action, AgentSetup, ArenaSpec, Observation } from "./index.js";
+import type { Action, AgentSetup, ArenaSpec, CombatFullRunStage, Observation } from "./index.js";
+import { motorTrialPlan } from "./motor.ts";
+
+export const MAX_COMBAT_POPULATION = 512;
+export const DEFAULT_DUEL_GENERATIONS = 3;
+export const COMBAT_CATALOG_MIN_WIN_RATE = 0.5;
+export const COMBAT_DAMAGE_REWARD = 0.6;
+export const COMBAT_DEFEAT_TRAINING_DAMAGE_REWARD = 1;
+export const COMBAT_DEFEAT_TRAINING_ZERO_DAMAGE_TIMEOUT_PENALTY = 2;
+
+export function combatTrialPlan(episode: number, agents: number, population?: number) {
+  return motorTrialPlan(episode, agents, population);
+}
+
+export function combatRebatchEpisode(
+  episode: number, generation: number, oldAgents: number, agents: number, population: number, requireGenerationBoundary = false,
+) {
+  const previous = combatTrialPlan(1, oldAgents, population);
+  const next = combatTrialPlan(1, agents, population);
+  const partial = episode - generation * previous.episodesPerEvolution;
+  if (!Number.isSafeInteger(partial) || partial < 0 || partial >= previous.episodesPerEvolution)
+    throw new Error("Combat checkpoint is outside its recorded generation");
+  if (requireGenerationBoundary && partial)
+    throw new Error("Change duel or mixed-combat batch size after the current generation completes");
+  const scenarios = Math.floor(partial / previous.batches);
+  const genomes = (partial % previous.batches) * oldAgents;
+  if (genomes % agents !== 0)
+    throw new Error("Wait until the scored genomes in the current scenario fill a whole new batch");
+  return generation * next.episodesPerEvolution + scenarios * next.batches + genomes / agents;
+}
 
 export const combatSessions = [
   {
@@ -393,6 +422,22 @@ export const combatSessions = [
   },
 ] as const;
 
+// Keep projectile, spell, thrown-weapon and skeleton encounters out of the
+// temporary melee curriculum. The complete catalog remains available for later.
+const rangedCombatMobs = new Set([
+  "skeleton", "stray", "wither_skeleton", "pillager", "witch", "blaze",
+  "llama", "drowned",
+]);
+const rangedCombatWeapons = new Set(["bow", "crossbow", "trident"]);
+export const combatMeleeSessions = combatSessions.filter((session) =>
+  !rangedCombatMobs.has(session.mob) &&
+  !("secondMob" in session && rangedCombatMobs.has(session.secondMob)) &&
+  !("weapon" in session && session.weapon && rangedCombatWeapons.has(session.weapon)),
+);
+export const combatMeleeContinuationSessions = combatMeleeSessions.filter((session) =>
+  Number(session.id.slice(1)) > 4,
+);
+
 export const combatMobTypes = [
   ...new Set(
     combatSessions.flatMap((session) => [
@@ -437,14 +482,20 @@ export type CombatSession = (typeof combatSessions)[number]["id"];
 export const combatSession = (id: CombatSession) =>
   combatSessions.find((entry) => entry.id === id)!;
 
+export function combatCatalogAfter(session?: CombatSession) {
+  const index = combatSessions.findIndex((entry) => entry.id === session);
+  return combatSessions.slice(index + 1);
+}
+
 /** Stage duration is anchored to its first episode, even after retries. */
 export function combatFullRunTargetEpisodes(
   stageEpisodes: number,
   checkpointEpisode: number,
   stageStartEpisode: number,
+  maximum = 100_000,
 ) {
   const target = stageStartEpisode + stageEpisodes;
-  if (!Number.isSafeInteger(stageStartEpisode) || stageStartEpisode < 0 || !Number.isSafeInteger(target) || target <= checkpointEpisode || target > 100000)
+  if (!Number.isSafeInteger(stageStartEpisode) || stageStartEpisode < 0 || !Number.isSafeInteger(target) || target <= checkpointEpisode || target > maximum)
     throw new Error("Combat Full Run episode limit reached or checkpoint already reached the stage target");
   return target;
 }
@@ -523,11 +574,112 @@ export function combatArena(id: CombatSession, seed: number): ArenaSpec {
   };
 }
 
+export function combatDuelArena(id: CombatSession, seed: number, heldOut = false): ArenaSpec {
+  const arena = combatArena(id, seed);
+  const variant = Math.abs(seed) % 6;
+  arena.layout = "paired";
+  arena.blueprint.entities = [];
+  arena.blueprint.spawn = { x: 7 + variant % 4, y: 0, z: heldOut ? 15 + variant % 2 : 12 + variant % 3 };
+  // Leave the centre open and provide the same cover on both sides.
+  arena.blueprint.regions = Number(id.slice(1)) >= 10 && variant % 2 === 0 ? [
+    { from: { x: 4, y: 0, z: 7 }, to: { x: 4, y: 1, z: 10 }, block: "minecraft:stone" },
+    { from: { x: 13, y: 0, z: 7 }, to: { x: 13, y: 1, z: 10 }, block: "minecraft:stone" },
+  ] : [];
+  return arena;
+}
+
+export function insertCombatDuels(stages: CombatFullRunStage[], fromIndex: number, generations: number) {
+  return stages.flatMap((stage, index) => {
+    const next = stages[index + 1];
+    if (index < fromIndex || !next || stage.duel || next.duel || stage.continuous || next.continuous)
+      return [stage];
+    const trial = combatTrialPlan(1, stage.agents, stage.population);
+    if (stage.agents < 2 || stage.agents % 2 || trial.population % stage.agents)
+      throw new Error("Duels need an even agent batch size that divides the full population");
+    return [stage, {
+      session: stage.session, duel: true, agents: stage.agents, population: stage.population,
+      episodes: generations * trial.episodesPerEvolution,
+      ticksPerEpisode: stage.ticksPerEpisode, tickMs: stage.tickMs, seed: stage.seed, runIds: [],
+    }];
+  });
+}
+
+/** Legacy seating for a scenario that began before population-wide matchmaking. */
+export function combatDuelGenomeSlot(slot: number, agents: number, scenario: number, evolution: number) {
+  const side = (slot % 2 + evolution + scenario) % 2;
+  const seat = Math.floor(slot / 2);
+  const index = side === 0 ? seat : agents - 1 - seat;
+  return index === 0 ? 0 : 1 + (index - 1 + evolution * 3 + scenario) % (agents - 1);
+}
+
+function shuffleDuelOrder(length: number, seed: number) {
+  let state = seed >>> 0;
+  const order = Array.from({ length }, (_, index) => index);
+  for (let i = order.length - 1; i > 0; i--) {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    const j = Math.floor(state / 4294967296 * (i + 1));
+    [order[i], order[j]] = [order[j], order[i]];
+  }
+  return order;
+}
+
+/** Adjacent entries are opponents. Batch boundaries only divide complete pairs. */
+export function combatDuelPopulationOrder(population: number, scenario: number, evolution: number, seed: number) {
+  if (!Number.isSafeInteger(population) || population < 2 || population % 2 !== 0)
+    throw new Error("Duel matchmaking requires an even population");
+  const generationSeed = seed ^ Math.imul(evolution + 1, 0x9e3779b9);
+  const genomes = shuffleDuelOrder(population, generationSeed);
+  const pairs = population / 2;
+  // Rotate one half for distinct opponents in each scenario, then shuffle
+  // complete pairs so their batches change between scenarios.
+  const order = shuffleDuelOrder(pairs, generationSeed ^ Math.imul(scenario + 1, 0x85ebca6b));
+  return order.flatMap((index) => {
+    const first = genomes[index];
+    const second = genomes[pairs + (index + scenario) % pairs];
+    return (evolution + scenario) % 2 === 0 ? [first, second] : [second, first];
+  });
+}
+
+/** Final curriculum samples the full opponent and equipment catalog, then
+ * varies group size, floor, cover and placement for each trial. */
+export function combatContinuousScenario(episode: number, agents: number, seed: number, population?: number) {
+  const trial = combatTrialPlan(episode, agents, population);
+  let state = (seed ^ Math.imul(trial.evolution + 1, 0x9e3779b9) ^
+    Math.imul(trial.scenario + 1, 0x85ebca6b)) >>> 0;
+  const next = () => (state = (Math.imul(state, 1664525) + 1013904223) >>> 0) / 4294967296;
+  const selected = combatSessions[Math.floor(next() * combatSessions.length)];
+  const scenarioSeed = Math.floor(next() * 2147483647);
+  const arena = combatArena(selected.id, scenarioSeed);
+  arena.blueprint.floor = ["minecraft:stone", "minecraft:grass_block", "minecraft:sand"][
+    Math.floor(next() * 3)];
+  const otherMobs = arena.blueprint.entities.slice(1).reduce((sum, entity) => sum + entity.count, 0);
+  const available = Math.max(1, Math.min(3, Math.floor(128 / agents) - otherMobs));
+  arena.blueprint.entities[0].count = 1 + Math.floor(next() * available);
+  if (next() < 0.55) {
+    const x = 4 + Math.floor(next() * 10);
+    arena.blueprint.regions.push({ from: { x, y: 0, z: 9 },
+      to: { x, y: 1, z: 10 }, block: "minecraft:stone" });
+  }
+  return { session: selected.id, scenarioSeed, arena, setup: combatSetup(selected.id) };
+}
+
+export function combatValidationArena(id: CombatSession, seed: number, frozen = false): ArenaSpec {
+  const arena = combatArena(id, seed);
+  const { blueprint } = arena;
+  // Training spawns never use row 16. Rotate the encounter laterally across
+  // this row so validation cannot repeat a training spawn layout.
+  blueprint.spawn = { x: 4 + Math.abs(seed) % 10, y: 0, z: frozen ? 17 : 16 };
+  return arena;
+}
+
 export function combatReward(
   before: Observation,
   after: Observation,
   action: Action,
   verifiedKills = 0,
+  verifiedDamage?: number,
+  duel = false,
+  damageReward = COMBAT_DAMAGE_REWARD,
 ) {
   const prior = before.combat?.targets ?? [];
   const next = after.combat?.targets ?? [];
@@ -565,8 +717,10 @@ export function combatReward(
   );
   return (
     kills * 20 +
-    (damage > 0 ? damage * 0.6 : confirmedHits * 2) -
-    healthLoss * 1.5 +
+    (verifiedDamage === undefined
+      ? damage > 0 ? damage * damageReward : confirmedHits * 2
+      : verifiedDamage * damageReward) -
+    healthLoss * (duel ? 0.6 : 1.5) +
     approach -
     (action.attack && !target ? 0.03 : 0) -
     0.002

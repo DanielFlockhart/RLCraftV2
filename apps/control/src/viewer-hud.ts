@@ -45,7 +45,7 @@ export function viewerHudRuns(
         ? run.playback.generationSeconds
         : run.spec.generationSeconds;
       const motorMarkers =
-        run.spec.stage === "motor" &&
+        run.spec.stage === "motor" && !run.spec.locomotion &&
         run.spec.motor &&
         run.spec.arena &&
         run.episode > 0 &&
@@ -62,7 +62,7 @@ export function viewerHudRuns(
                 run.spec.agents,
               ),
             }))
-          : run.spec.motorTerrain &&
+          : (run.spec.motorTerrain || run.spec.locomotion) &&
               ["running", "paused", "pausing"].includes(run.status)
             ? agentsForRun(run.id).flatMap((agent) =>
                 agent.motorSpawn && agent.motorTarget
@@ -77,7 +77,7 @@ export function viewerHudRuns(
       return {
         id: run.id,
         stage: run.spec.stage,
-        motor: run.spec.motor ?? "",
+        motor: run.spec.locomotion ?? run.spec.motor ?? "",
         motorMarkers,
         component: run.spec.component,
         status: run.status,

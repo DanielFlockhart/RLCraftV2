@@ -38,7 +38,9 @@ export const goalTrainingParameters = z
 const requestSchema = z
   .object({
     datasetId: z.uuid(),
-    parameters: goalTrainingParameters.partial().default({}),
+    // Merge only explicitly supplied overrides before applying defaults. Zod's
+    // partial defaulted fields otherwise overwrite a parent's architecture.
+    parameters: z.record(z.string(), z.unknown()).default({}),
     parentId: z.uuid().optional(),
     trainingMode: z.enum(["fine_tune", "continue"]).optional(),
   })
@@ -55,6 +57,26 @@ const artifacts = [
 const predictionSchema = z
   .object({
     example: z.object({
+      objective: z.string().min(1).max(128).optional(),
+      storage_inventories: z
+        .array(
+          z.object({
+            id: z.string().min(1).max(128),
+            accessible: z.boolean(),
+            size: z.number().int().min(1).max(256),
+            slots: z
+              .array(
+                z.object({
+                  slot: z.number().int().min(0).max(255),
+                  item: z.string().min(1).max(128),
+                  count: z.number().int().min(1).max(64),
+                }),
+              )
+              .max(256),
+          }),
+        )
+        .max(32)
+        .optional(),
       inventory: z.object({
         size: z.literal(41),
         selected_hotbar_slot: z.number().int().min(0).max(8),
@@ -189,7 +211,7 @@ export class GoalModelManager {
     }
     if (
       dataset.status !== "completed" ||
-      dataset.generatorId !== "phase1a" ||
+      !["phase1a", "progression"].includes(dataset.generatorId) ||
       !dataset.artifacts.includes("train.jsonl")
     )
       throw new Error("Choose a completed Phase 1A JSONL dataset");
@@ -199,7 +221,10 @@ export class GoalModelManager {
       metadata.split_sizes?.train > 0 && metadata.split_sizes?.validation > 0
     ))
       throw new Error("Dataset needs non-empty train and validation splits");
-    const teacher = join(this.root, "scripts/datasets/phase1a.py");
+    const teacher = join(
+      this.root,
+      `scripts/datasets/${dataset.generatorId}.py`,
+    );
     const teacherHash = createHash("sha256")
       .update(readFileSync(teacher))
       .digest("hex");
@@ -226,12 +251,16 @@ export class GoalModelManager {
     }
     for (const split of ["train", "validation", "test", "ood_test"])
       this.datasets.artifact(dataset.id, `${split}.jsonl`);
-    const script = join(this.root, "scripts/learning/phase1a.py");
+    const script = join(
+      this.root,
+      `scripts/learning/${dataset.generatorId}.py`,
+    );
     const job: GoalModelJob = {
       id: randomUUID(),
-      stageId: dataset.generatorId,
+      stageId: "phase1a",
       datasetId: dataset.id,
-      modelVersion: "1.0.0",
+      modelVersion:
+        dataset.generatorId === "progression" ? "progression-1.3.0" : "1.0.0",
       sourceHash: createHash("sha256")
         .update(readFileSync(script))
         .digest("hex"),
@@ -291,6 +320,8 @@ export class GoalModelManager {
         const event = JSON.parse(line);
         if (event.event === "loading") job.phase = `Loading ${event.split}`;
         if (event.event === "baseline") job.phase = "Training";
+        if (event.event === "training_progress")
+          job.phase = `Epoch ${event.epoch}: ${Number(event.rows).toLocaleString()} / ${Number(event.total).toLocaleString()} rows`;
         if (event.event === "epoch") {
           const { event: _, best_epoch: __, ...metric } = event;
           job.metrics.push(metric as GoalEpochMetric);

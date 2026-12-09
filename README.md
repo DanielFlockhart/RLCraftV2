@@ -88,6 +88,9 @@ npm.cmd run train -- movement --simulator
 
 ## Add your AI
 
+For the Phase 2B0 mob-segmentation dataset and baseline trainer, see
+[semantic perception](docs/semantic-perception.md).
+
 Select **Fabric RGB** in a new run to use an actual Minecraft client and first-person
 camera. Prepare from the dashboard or `npm run clients:prepare`, then use **View agent
 feed** in Agents. See [Fabric client setup](docs/fabric-clients.md) for resource limits,
@@ -142,6 +145,36 @@ See [model inspection](docs/model-inspection.md) for the runtime inspection API.
 
 The runner supplies a run seed and deterministic policy reset seeds. World randomness is not controlled until your environment setup implements seeding/reset. Policy and trainer hooks have deadlines so a stuck component fails its run. Keep CPU-heavy inference in the run worker or a dedicated external model service.
 
+## Locomotion training
+
+Open **Training → Phase 3B · Locomotion** to train coordinate travel, waypoint routes, obstacle handling, elevation, gaps, water and exploration through L0–L10. Train individual substages or a Full Run with held-out success gates, population transfer from Phase 3A, checkpoint recovery, frozen evaluation and continuous mixed training. See [locomotion training](docs/locomotion-training.md) and `npm run locomotion:verify` for isolated Minecraft verification.
+
+## Combat training
+
+Open **Training → Phase 3D · Combat** to train a fresh NEAT population or
+continue a saved one. Set population size independently of agents per batch.
+For example, 256 genomes with 32 connected agents run eight batches per scenario
+and 24 trial episodes per generation. Individual sessions support defeating opponents,
+surviving with at least half health, and reaching a retreat point. The Full Run
+starts with the melee curriculum and advances when a frozen champion meets
+the stage win-rate threshold. Extend a stage to train longer or advance it
+manually. The final mixed phase samples the full encounter catalog. Choose
+**All numbered stages in order** to require a 50% win rate from the frozen
+champion after each mob stage's initial training budget. A stage that misses the
+gate trains through the next generation and evaluates the updated champion.
+After the last gate, the same population keeps training on mixed encounters.
+The ordered plan retries interrupted workers and evaluations from saved progress.
+Select a completed checkpoint to resume at the following stage with the same population.
+Add **agent duels between stages** to pair genomes in isolated arenas. Both
+players receive the stage loadout and switch opponents between scenarios. Duel
+stages advance when their training budget ends.
+The entire population continues between mob and duel stages.
+
+Use **Frozen combat evaluation** to run the same scenarios with a saved
+champion or the scripted baseline. The dashboard reports wins and survival
+across those scenarios. The population validation trial uses its own spawn
+layouts and does not contribute to fitness.
+
 ## Dataset generation
 
 Use **Datasets** in the dashboard to run the Phase 1A synthetic goal-selection generator with configurable split sizes, seed and sampling settings. Jobs support progress/logs, cancellation, downloads, reproducible reruns and expansion into new versions. Python 3.10+ must be installed on the control host; set `PYTHON_PATH` if needed. See [dataset generators](docs/datasets.md) for CLI usage, output details and registration of future scripts.
@@ -173,6 +206,23 @@ See [architecture](docs/architecture.md) for scaling boundaries and [operations]
 
 ## Future cloud deployment
 
+For a managed private cloud runtime, run `npm run cloud -- init`, edit
+`deploy/cloud.env`, and follow [the cloud deployment guide](docs/cloud.md).
+The cloud command supports CPU/render/CUDA profiles, private Tailscale access,
+Minecraft autostart, compatible NEAT checkpoint recovery, complete offline
+backups and verified restore into a new directory. Your browser and Minecraft
+spectator connect remotely while training continues on the VM.
+
 An optional Firebase archive stores experiment metadata, batched logs/graph samples and run/model artifacts in Firestore and Cloud Storage. Local storage stays the default, and the live scheduler/dashboard still use SQLite. The dashboard shows archive backlog/status and can request a sync. No Firebase project or credentials are required until you enable it. See [Firebase setup](docs/firebase.md) for settings, the container secret overlay and remaining cloud-history work.
 
 Local startup remains the default. The dashboard and CLI can connect to another runtime with `CONTROL_URL` and a server-side shared secret. Configurable data, artifact and Minecraft directories, separate container images, Java 17, persistent storage, health checks and graceful shutdown are provided for a larger Linux VM. `npm run cloud:init` prepares optional deployment state without starting services. See [cloud setup and migration](docs/cloud.md) for commands and the remaining steps before distributed training.
+
+## Full-progression goal datasets
+
+Phase 1A supports all 75 progression milestones, recipe and retrieval subgoals, separate known storage inventories, and streaming million-row datasets. See [the full-progression training guide](docs/progression-goal-training.md). The default full-progression job generates 1,075,000 examples; jobs support up to ten million rows.
+
+
+https://huggingface.co/datasets/OlleOltorp/minecraft-mobs
+
+
+upload dataset to huggingface

@@ -41,8 +41,8 @@ const systems: { name: string; description: string; stages: string[] }[] = [
   {
     name: "Skills",
     description:
-      "Execute movement, interaction and combat through player actions.",
-    stages: ["phase3a", "phase3b", "phase3c", "phase3d"],
+      "Execute movement, combat, crafting and world interactions through player actions.",
+    stages: ["phase3a", "phase3b", "phase3c", "phase3d", "phase3e", "phase3f", "phase3g"],
   },
   {
     name: "Integration",
@@ -119,7 +119,7 @@ export function ArchitectureExplorer({
   );
   const selectedJob = jobs.find((job) => job.id === modelId) ?? jobs[0];
   const motorRuns = runs.filter((run) =>
-    stageId === "phase3a" ? run.spec.stage === "motor" : stageId === "phase3d" ? run.spec.stage === "pvp" : false,
+    stageId === "phase3a" ? run.spec.stage === "motor" && !run.spec.locomotion : stageId === "phase3b" ? !!run.spec.locomotion : stageId === "phase3c" ? run.spec.stage === "interaction" : stageId === "phase3d" ? run.spec.stage === "pvp" : false,
   );
   const selectedRun = motorRuns.find((run) => run.id === runId) ?? motorRuns[0];
   const runMetrics = selectedRun
@@ -198,8 +198,8 @@ export function ArchitectureExplorer({
   const modelCount = (id: string) =>
     (models?.jobs.filter((job) => (job.stageId ?? "phase1a") === id).length ??
       0) +
-    (id === "phase3a" || id === "phase3d"
-      ? runs.filter((run) => run.spec.stage === (id === "phase3a" ? "motor" : "pvp")).length
+    (id === "phase3a" || id === "phase3b" || id === "phase3c" || id === "phase3d"
+      ? runs.filter((run) => id === "phase3b" ? !!run.spec.locomotion : id === "phase3a" ? run.spec.stage === "motor" && !run.spec.locomotion : run.spec.stage === (id === "phase3c" ? "interaction" : "pvp")).length
       : 0);
 
   return (
@@ -374,7 +374,7 @@ export function ArchitectureExplorer({
                       onClick={() => setRunId(run.id)}
                     >
                       <strong>
-                        {run.spec.motor ?? run.spec.combat} · {run.id.slice(0, 8)}
+                        {run.spec.locomotion ?? run.spec.interaction ?? run.spec.motor ?? run.spec.combat} · {run.id.slice(0, 8)}
                       </strong>
                       <small>
                         {run.status} ·{" "}
@@ -386,7 +386,7 @@ export function ArchitectureExplorer({
                 {selectedRun && (
                   <div className="arch-record-detail">
                     <h4>
-                      {selectedRun.spec.motor ?? selectedRun.spec.combat} · {selectedRun.status}
+                      {selectedRun.spec.locomotion ?? selectedRun.spec.interaction ?? selectedRun.spec.motor ?? selectedRun.spec.combat} · {selectedRun.status}
                     </h4>
                     <p>
                       Trial episode {selectedRun.episode} ·{" "}
@@ -538,9 +538,11 @@ export function ArchitectureExplorer({
                     detail={selectedRun.spec.stage === "pvp" ? "Server verified kills and wins" : "Agents reaching their target"}
                   />
                   {selectedRun.spec.stage === "pvp" && <MetricCard
-                    label="Held-out win rate"
+                    label={selectedRun.spec.component === "evaluation" ? "Frozen evaluation win rate" : "Held-out population win rate"}
                     value={latestHeldOut ? pct(latestHeldOut.winRate) : "No sample"}
-                    detail="Third scenario; excluded from fitness"
+                    detail={selectedRun.spec.component === "evaluation"
+                      ? selectedRun.spec.combatBaseline ? "Scripted baseline, latest scenario" : `Champion ${selectedRun.spec.combatSource?.slice(0, 8) ?? ""}, latest scenario`
+                      : "Latest validation scenario, excluded from fitness"}
                   />}
                 </div>
                 {!latestRunMetric && (

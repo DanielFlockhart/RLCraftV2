@@ -1,65 +1,57 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import type { CombatFullRun, CombatFullRunStage, Run } from "@mlcraft/core";
-import { combatSessions } from "../../../packages/core/src/combat";
+import { combatSessions, combatMeleeSessions, combatMeleeContinuationSessions, combatCatalogAfter, combatTrialPlan, COMBAT_CATALOG_MIN_WIN_RATE, DEFAULT_DUEL_GENERATIONS } from "../../../packages/core/src/combat";
+import { NeatStageFitnessChart } from "./neat-stage-fitness";
 
-type Conditions = Pick<
-  CombatFullRunStage,
-  "episodes" | "ticksPerEpisode"
->;
+type Conditions = Pick<CombatFullRunStage, "ticksPerEpisode"> & { generations: number };
+export type CombatPlanFitness = {
+  id: string;
+  stages: Array<{ points: Array<{ stageGeneration: number; meanFitness: number }> }>;
+};
+
 export function CombatFullRunPanel({
   runs,
   online,
   act,
   agents,
+  population,
+  validBatch,
   seed,
   tickMs,
+  checkpointRunIds,
+  plans,
+  selected,
+  selectPlan,
+  fitness,
 }: {
   runs: Run[];
   online: boolean;
   act: (path: string, body?: unknown) => Promise<unknown>;
   agents: number;
+  population: number;
+  validBatch: boolean;
   seed: number;
   tickMs: number;
+  checkpointRunIds?: string[];
+  plans: CombatFullRun[];
+  selected?: CombatFullRun;
+  selectPlan: (id: string) => void;
+  fitness?: CombatPlanFitness;
 }) {
-  const [plans, setPlans] = useState<CombatFullRun[]>([]);
-  const [availableSessions, setAvailableSessions] = useState(0);
+  const [draftCurriculum, setDraftCurriculum] = useState<"melee" | "catalog">("melee");
+  const [catalogSourceId, setCatalogSourceId] = useState("");
   const [conditions, setConditions] = useState<Conditions[]>(
     combatSessions.map(() => ({
-      episodes: 64,
+      generations: 20,
       ticksPerEpisode: 120,
     })),
   );
   const [busy, setBusy] = useState(false);
+  const [bulkGenerations, setBulkGenerations] = useState(20);
   const [extraEpisodes, setExtraEpisodes] = useState(64);
-  useEffect(() => {
-    if (!online) return;
-    let timer: ReturnType<typeof setTimeout>;
-    const controller = new AbortController();
-    async function poll() {
-      try {
-        const [response, sessionsResponse] = await Promise.all([
-          fetch("/api/control/phase3d/full-runs", {
-            cache: "no-store",
-            signal: controller.signal,
-          }),
-          fetch("/api/control/phase3d/sessions", {
-            cache: "no-store",
-            signal: controller.signal,
-          }),
-        ]);
-        if (response.ok) setPlans(await response.json());
-        if (sessionsResponse.ok)
-          setAvailableSessions((await sessionsResponse.json()).length);
-      } catch {}
-      if (!controller.signal.aborted) timer = setTimeout(poll, 3000);
-    }
-    void poll();
-    return () => {
-      controller.abort();
-      clearTimeout(timer);
-    };
-  }, [online]);
+  const [duelGenerations, setDuelGenerations] = useState(DEFAULT_DUEL_GENERATIONS);
+  const [includeDuels, setIncludeDuels] = useState(false);
   const active = plans.find((plan) =>
     ["running", "paused"].includes(plan.status),
   );
@@ -69,17 +61,33 @@ export function CombatFullRunPanel({
       ["running", "paused", "pausing", "queued"].includes(run.status),
   );
   const otherMinecraftActive = !!blockingRun;
-  const selected = active ?? plans[0];
-  const missingSessions = selected
-    ? combatSessions.slice(selected.stages.length)
-    : [];
-  const live =
-    selected && selected.stageIndex < selected.stages.length
-      ? runs.find(
-          (run) =>
-            run.id === selected.stages[selected.stageIndex].runIds.at(-1),
-        )
-      : undefined;
+  const c4Source = runs.find((run) => run.spec.combat === "C4" && run.spec.component === "pipeline" &&
+    run.status === "completed" && checkpointRunIds?.includes(run.id) && run.spec.seed === seed &&
+    combatTrialPlan(1, run.spec.agents, run.spec.combatPopulation).population === population);
+  const catalogSources = runs.filter((run) => {
+    if (!run.spec.combat || !combatCatalogAfter(run.spec.combat).length ||
+      run.spec.component !== "pipeline" || run.status !== "completed" ||
+      !checkpointRunIds?.includes(run.id) || run.spec.seed !== seed) return false;
+    const trial = combatTrialPlan(1, run.spec.agents, run.spec.combatPopulation);
+    return trial.population === population && run.episode === run.spec.episodes &&
+      run.spec.episodes % trial.episodesPerEvolution === 0;
+  });
+  const draftSource = draftCurriculum === "catalog"
+    ? catalogSources.find((run) => run.id === catalogSourceId) : c4Source;
+  const episodesPerEvolution = validBatch ? combatTrialPlan(1, agents, population).episodesPerEvolution : 1;
+  const draftSessions = draftCurriculum === "catalog"
+    ? combatCatalogAfter(draftSource?.spec.combat)
+    : c4Source ? combatMeleeContinuationSessions : combatMeleeSessions;
+  const displaySessions = selected
+    ? selected.stages.map((stage) => combatSessions.find((session) => session.id === stage.session)!)
+    : draftSessions;
+  const excludedSessions = combatSessions.filter((session) => !combatMeleeSessions.includes(session));
+  const currentStage = selected?.stages[selected.stageIndex];
+  const live = runs.find((run) => run.id === currentStage?.runIds.at(-1));
+  const selectedCanResume = !selected || !checkpointRunIds || selected.stageIndex === 0 ||
+    live?.status === "paused" ||
+    [selected.stages[selected.stageIndex], selected.stages[selected.stageIndex - 1]]
+      .some((stage) => stage?.runIds.some((id) => checkpointRunIds.includes(id)));
   function update(index: number, field: keyof Conditions, value: number) {
     setConditions((current) =>
       current.map((row, i) => (i === index ? { ...row, [field]: value } : row)),
@@ -95,12 +103,82 @@ export function CombatFullRunPanel({
   }
   return (
     <div className="panel combat-full-run">
-      <h3>Full Run · C0–C{combatSessions.length - 1}</h3>
-      <p>
-        Train each combat session in order. The complete NEAT population
-        transfers to the next session after its trial episodes finish. Win
-        rates are shown for review and do not block progression.
-      </p>
+      <h3>Combat Full Run</h3>
+      {!selected && <div className="input-actions">
+        <label>Curriculum
+          <select value={draftCurriculum} onChange={(event) => setDraftCurriculum(event.target.value as typeof draftCurriculum)}>
+            <option value="melee">Melee with win-rate gates</option>
+            <option value="catalog">All numbered stages in order</option>
+          </select>
+        </label>
+        {draftCurriculum === "catalog" && (
+          <label>Start from
+            <select value={draftSource?.id ?? ""} onChange={(event) => setCatalogSourceId(event.target.value)}>
+              <option value="">Fresh population at C0</option>
+              {catalogSources.map((run) => (
+                <option key={run.id} value={run.id}>Completed {run.spec.combat} · {run.id.slice(0, 8)}</option>
+              ))}
+            </select>
+          </label>
+        )}
+      </div>}
+      {(!selected && draftCurriculum === "catalog" || selected?.curriculum === "catalog" && selected.status === "paused") && (
+        <div className="input-actions">
+          {!selected && <label>
+            <input type="checkbox" checked={includeDuels} onChange={(event) => setIncludeDuels(event.target.checked)} />
+            Add agent duels between stages
+          </label>}
+          {(selected || includeDuels) && <label>Generations per duel stage
+            <input type="number" min={1} max={40} value={duelGenerations}
+              onChange={(event) => setDuelGenerations(Number(event.target.value))} />
+          </label>}
+          {selected && selected.stages.slice(selected.stageIndex, -1).some((stage, index) =>
+            !stage.duel && !stage.continuous && !selected.stages[selected.stageIndex + index + 1].duel &&
+            !selected.stages[selected.stageIndex + index + 1].continuous) && (
+            <button type="button" disabled={busy || !Number.isInteger(duelGenerations) || duelGenerations < 1 || duelGenerations > 40}
+              onClick={() => perform(`phase3d/full-runs/${selected.id}/add-duels`, { generations: duelGenerations })}>
+              Add duels to remaining stages
+            </button>
+          )}
+        </div>
+      )}
+      <p>{(selected ? selected.curriculum === "catalog" : draftCurriculum === "catalog")
+        ? `Mob stages train and retest until the frozen champion wins at least ${Math.round((selected?.catalogMinWinRate ?? COMBAT_CATALOG_MIN_WIN_RATE) * 100)}% of evaluation trials. Duels advance on budget, and mixed combat continues after the final numbered stage.`
+        : "The population transfers after the frozen champion meets the stage win-rate gate. The final mixed phase includes ranged encounters."}</p>
+      {!selected && draftSource && <p role="status">
+        Carry {population} genomes from {draftSource.spec.combat} run {draftSource.id.slice(0, 8)} into {draftSessions[0].id}.
+      </p>}
+      {!selected && draftCurriculum === "melee" && <small className="combat-excluded-stages">
+        Melee curriculum excludes {excludedSessions.map((session) => session.id).join(", ")}.
+      </small>}
+      {!selected && <div className="combat-bulk-episodes">
+        <label>
+          <span>Generations for all stages</span>
+          <input type="number" min={1} max={Math.floor(100000 / episodesPerEvolution)} value={bulkGenerations}
+            onChange={(event) => setBulkGenerations(Number(event.target.value))} />
+        </label>
+        <button type="button"
+          disabled={!Number.isInteger(bulkGenerations) || bulkGenerations < 1 || bulkGenerations * episodesPerEvolution > 100000}
+          onClick={() => setConditions((current) => current.map((row) => ({
+            ...row, generations: bulkGenerations,
+          })))}>
+          Apply to all stages
+        </button>
+        <small>Sets the draft for the next Full Run. You can adjust individual stages afterward.</small>
+      </div>}
+      {plans.length > 0 && (
+        <label className="combat-full-run-selector">
+          View
+          <select value={selected?.id ?? ""} onChange={(event) => selectPlan(event.target.value)}>
+            <option value="">New Combat Full Run</option>
+            {plans.map((plan) => (
+              <option key={plan.id} value={plan.id}>
+                {plan.id.slice(0, 8)} · {plan.status} · {plan.stages[Math.min(plan.stageIndex, plan.stages.length - 1)]?.session}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
       {otherMinecraftActive && !active && (
         <p role="status">
           {blockingRun?.spec.motorTerrain
@@ -113,13 +191,25 @@ export function CombatFullRunPanel({
           {selected.status} ·{" "}
           {selected.stageIndex >= selected.stages.length
             ? "All stages complete"
-            : `Stage ${selected.stages[selected.stageIndex].session}`}
+            : selected.stages[selected.stageIndex].duel ? `Duel after ${selected.stages[selected.stageIndex].session}`
+            : selected.stages[selected.stageIndex].continuous ? "Mixed combat · ongoing" : `Stage ${selected.stages[selected.stageIndex].session}`}
+          {selected.pendingStageIndex !== undefined
+            ? ` · switching to ${selected.stages[selected.pendingStageIndex].session}`
+            : ""}
           {live
             ? ` · run ${live.id.slice(0, 8)} ${live.status} · trial ${live.episode}`
             : ""}
           {selected.error ? ` · ${selected.error}` : ""}
         </p>
       )}
+      {selected && ["running", "paused", "completed", "failed"].includes(selected.status) &&
+        <div className="input-actions">
+          <button type="button" disabled={busy || selected.pendingStageIndex !== undefined || selected.stageIndex === 0}
+            onClick={() => perform(`phase3d/full-runs/${selected.id}/previous-stage`, {})}>Previous stage</button>
+          <button type="button" disabled={busy || selected.pendingStageIndex !== undefined || selected.stageIndex >= selected.stages.length - 1}
+            onClick={() => perform(`phase3d/full-runs/${selected.id}/next-stage`, {})}>Next stage</button>
+          <small>Stage changes use the latest completed NEAT generation; earlier runs stay in the history.</small>
+        </div>}
       {selected &&
         ["running", "paused", "failed"].includes(selected.status) && (
           <div className="input-actions">
@@ -134,7 +224,7 @@ export function CombatFullRunPanel({
               </button>
             ) : (
               <button
-                disabled={busy}
+                disabled={busy || !selectedCanResume}
                 onClick={() =>
                   perform(`phase3d/full-runs/${selected.id}/resume`, {})
                 }
@@ -142,6 +232,7 @@ export function CombatFullRunPanel({
                 Resume Full Run
               </button>
             )}
+            {!selectedCanResume && <small>Population checkpoint cleared; this Full Run cannot resume.</small>}
             {selected.status !== "failed" && (
               <button
                 disabled={busy}
@@ -154,7 +245,7 @@ export function CombatFullRunPanel({
             )}
           </div>
         )}
-      {selected?.status === "paused" && live && ["cancelled", "failed", "interrupted"].includes(live.status) && (
+      {selected?.status === "paused" && live && ["completed", "cancelled", "failed", "interrupted"].includes(live.status) && (
         <div className="input-actions">
           <label>
             <span>Extra trials for {selected.stages[selected.stageIndex].session}</span>
@@ -167,63 +258,37 @@ export function CombatFullRunPanel({
           <small>Current stage target: {selected.stages[selected.stageIndex].episodes} trial episodes.</small>
         </div>
       )}
-      {!!missingSessions.length &&
-        selected &&
-        ["running", "paused", "completed"].includes(selected.status) && (
-          <div>
-            <p role="status">
-              This run contains C0–C{selected.stages.length - 1}. Add C
-              {selected.stages.length}–C{combatSessions.length - 1}
-              to continue training the same population.
-            </p>
-            <button
-              type="button"
-              disabled={busy || availableSessions < combatSessions.length}
-              onClick={() =>
-                perform(`phase3d/full-runs/${selected.id}/extend`, {
-                  stages: missingSessions.map((session, offset) => ({
-                    session: session.id,
-                    agents: selected.stages[0].agents,
-                    seed: selected.stages[0].seed,
-                    tickMs: selected.stages[0].tickMs,
-                    ...conditions[selected.stages.length + offset],
-                  })),
-                })
-              }
-            >
-              Add C{selected.stages.length}–C{combatSessions.length - 1} to this
-              Full Run
-            </button>
-            {availableSessions < combatSessions.length && (
-              <small>
-                The updated control service will load these stages after the
-                current run ends and services restart.
-              </small>
-            )}
-          </div>
-        )}
       <div className="stage-grid">
-        {combatSessions.map((session, index) => (
-          <div className="stage-card combat-full-run-card" key={session.id}>
+        {displaySessions.map((session, index) => (
+          <div className="stage-card combat-full-run-card" key={`${session.id}-${index}`}>
             <div className="stage-top">
-              <span className="stage-number">{session.id}</span>
+              <span className="stage-number">{selected?.stages[index]?.continuous ? "∞" : session.id}</span>
               <span>
                 {selected?.stages[index]?.lastWinRate === undefined
                   ? ""
-                  : `${Math.round(selected.stages[index].lastWinRate! * 100)}% wins`}
+                  : `${Math.round(selected.stages[index].lastWinRate! * 100)}% training wins`}
               </span>
             </div>
-            <h4>{session.name}</h4>
-            <div className="combat-condition-fields">
+            {selected?.stages[index]?.evaluationWinRate !== undefined && (
+              <small>Frozen champion {Math.round(selected.stages[index].evaluationWinRate! * 100)}% wins</small>
+            )}
+            <h4>{selected?.stages[index]?.duel ? `Agent duel · ${session.name} loadout` : selected?.stages[index]?.continuous ? "Mixed combat · ongoing" : session.name}</h4>
+            <small>{selected?.stages[index]?.continuous ? "Changing opponents, equipment and arenas until stopped" : selected
+              ? `${selected.stages[index].episodes / combatTrialPlan(1, selected.stages[index].agents, selected.stages[index].population).episodesPerEvolution} generations`
+              : `${conditions[Number(session.id.slice(1))].generations} generations · ${conditions[Number(session.id.slice(1))].generations * episodesPerEvolution} trial episodes`}</small>
+            {!selected?.stages[index]?.continuous && <details className="combat-stage-settings">
+              <summary>Training conditions</summary>
+              <div className="combat-condition-fields">
               <label>
-                <span>Trial episodes</span>
+                <span>Generations</span>
                 <input
                   type="number"
                   min={1}
-                  max={100000}
-                  value={conditions[index].episodes}
+                  max={Math.floor(100000 / episodesPerEvolution)}
+                  value={selected ? selected.stages[index].episodes / combatTrialPlan(1, selected.stages[index].agents, selected.stages[index].population).episodesPerEvolution : conditions[Number(session.id.slice(1))].generations}
+                  disabled={!!selected}
                   onChange={(event) =>
-                    update(index, "episodes", Number(event.target.value))
+                    update(Number(session.id.slice(1)), "generations", Number(event.target.value))
                   }
                 />
               </label>
@@ -233,13 +298,15 @@ export function CombatFullRunPanel({
                   type="number"
                   min={1}
                   max={100000}
-                  value={conditions[index].ticksPerEpisode}
+                  value={selected?.stages[index]?.ticksPerEpisode ?? conditions[Number(session.id.slice(1))].ticksPerEpisode}
+                  disabled={!!selected}
                   onChange={(event) =>
-                    update(index, "ticksPerEpisode", Number(event.target.value))
+                    update(Number(session.id.slice(1)), "ticksPerEpisode", Number(event.target.value))
                   }
                 />
               </label>
-            </div>
+              </div>
+            </details>}
             {!!selected?.stages[index]?.runIds.length && (
               <div className="combat-stage-runs">
                 {selected.stages[index].runIds.map((id) => (
@@ -247,38 +314,62 @@ export function CombatFullRunPanel({
                 ))}
               </div>
             )}
+            {!!selected?.stages[index]?.runIds.length && (
+              <NeatStageFitnessChart
+                label="Average fitness"
+                showBestFit
+                points={(fitness?.id === selected.id ? fitness.stages[index]?.points ?? [] : [])
+                  .map((point) => ({ stageGeneration: point.stageGeneration, fitness: point.meanFitness }))}
+                loading={fitness?.id !== selected.id}
+                complete={index < selected.stageIndex}
+              />
+            )}
           </div>
         ))}
       </div>
-      <button
+      {!selected && <button
         type="button"
         disabled={
           !online ||
           busy ||
           !!active ||
           otherMinecraftActive ||
-          conditions.some(
-            (row) =>
-              !Number.isInteger(row.episodes) ||
-              row.episodes < 1 ||
+          !validBatch ||
+          (draftCurriculum === "catalog" && includeDuels && (agents < 2 || agents % 2 !== 0 || population % agents !== 0 ||
+            !Number.isInteger(duelGenerations) || duelGenerations < 1 || duelGenerations > 40)) ||
+          draftSessions.some(
+            (session) => {
+              const row = conditions[Number(session.id.slice(1))];
+              return (
+              !Number.isInteger(row.generations) ||
+              row.generations < 1 ||
+              row.generations * episodesPerEvolution > 100000 ||
               !Number.isInteger(row.ticksPerEpisode) ||
-              row.ticksPerEpisode < 1,
+              row.ticksPerEpisode < 1
+              );
+            },
           )
         }
         onClick={() =>
           perform("phase3d/full-runs", {
-            stages: combatSessions.map((session, index) => ({
+            ...(draftCurriculum === "catalog" ? { curriculum: "catalog", ...(includeDuels ? { duelGenerations } : {}) } : {}),
+            ...(draftSource ? { sourceRunId: draftSource.id } : {}),
+            stages: draftSessions.map((session) => ({
               session: session.id,
               agents,
+              population,
               seed,
-              tickMs,
-              ...conditions[index],
+              tickMs: draftSource?.spec.tickMs ?? tickMs,
+              ticksPerEpisode: conditions[Number(session.id.slice(1))].ticksPerEpisode,
+              episodes: conditions[Number(session.id.slice(1))].generations * episodesPerEvolution,
             })),
           })
         }
       >
-        Start Full Run
-      </button>
+        {draftCurriculum === "catalog"
+          ? draftSource ? "Train remaining stages" : "Train all numbered stages"
+          : c4Source ? "Continue melee Full Run from C4" : "Start melee Full Run"}
+      </button>}
     </div>
   );
 }

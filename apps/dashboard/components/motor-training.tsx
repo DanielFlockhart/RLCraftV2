@@ -90,7 +90,7 @@ export function MotorTraining({
   }, [online]);
   const current = runs.filter(
     (run) =>
-      run.spec.stage === "motor" &&
+      run.spec.stage === "motor" && !run.spec.locomotion &&
       ["running", "queued", "paused", "pausing"].includes(run.status),
   );
   const fullRunActive = fullRuns.some((plan) => ["running", "paused"].includes(plan.status));
@@ -100,7 +100,7 @@ export function MotorTraining({
   const selectedTerrainSource = completedFullRuns.find((plan) => plan.id === terrainSourceId)
     ?? completedFullRuns[0];
   const resumableRuns = runs.filter((run) =>
-    run.spec.stage === "motor" && run.spec.component === "pipeline" &&
+    run.spec.stage === "motor" && !run.spec.locomotion && run.spec.component === "pipeline" &&
     ["completed", "interrupted", "failed", "cancelled"].includes(run.status),
   );
   const selectedResumeRun = resumableRuns.find((run) => run.id === resumeRunId)
@@ -126,8 +126,9 @@ export function MotorTraining({
         <h3>Motor training · NEAT + reinforcement learning</h3>
         <p>
           Each agent learns from target progress in a separate barrier bounded
-          arena. M0–M7 evaluate each genome on three shared seeded trials before
-          NEAT evolves its graph and weights. M8 evaluates the frozen M7
+          arena. M0–M7 use two training trials and one held-out trial per genome.
+          Completed target reaches rank above shaping reward, and NEAT preserves
+          distinct species as it evolves. M8 evaluates the frozen M7
           champion on a different terrain seed.
         </p>
         <p>
@@ -415,7 +416,7 @@ export function MotorTraining({
           const active = current.find((run) => run.spec.motor === session.id);
           const latest = runs.find(
             (run) =>
-              run.spec.stage === "motor" && run.spec.motor === session.id,
+              run.spec.stage === "motor" && !run.spec.locomotion && run.spec.motor === session.id,
           );
           return (
             <section className="stage-card" key={session.id}>

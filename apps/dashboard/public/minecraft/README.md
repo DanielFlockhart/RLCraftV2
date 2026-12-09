@@ -1,13 +1,20 @@
 # Minecraft dashboard textures
 
 `inventory/` contains the original 1.18.1 player-inventory GUI, ASCII font,
-empty equipment-slot textures, skin and Phase 1A item textures from the prepared
+empty equipment-slot textures, skin and all 1,100 registered item icons from the prepared
 official client JAR. `scripts/prepare-inventory-assets.py` extracts these assets,
 projects block item models using the vanilla GUI transform, and builds the static
 default Steve viewport. The inspector renders the original panel at its 176×166
 logical size, with game slot coordinates and the bitmap font's original advances.
 The player/crafting preview is decorative; the actual inventory data is shown in
 the storage, hotbar, armour and off-hand slots.
+
+The inventory manifest covers the full Minecraft Java 1.18.1 item registry, including
+unrelated inventory distractors as well as progression resources. Preparation resolves
+inherited vanilla models and texture layers; beds, shields, banners, chests, shulker
+boxes and heads use entity textures. Spawn-egg colours are extracted from the official
+1.18.1 client item initializer and pinned in `scripts/minecraft-item-tints.json`.
+These icons are shared by dataset inspection, goal prediction tests and live inventories.
 
 These are the original Minecraft Java Edition 1.18.1 block/item textures, mirrored by [PrismarineJS/minecraft-assets](https://github.com/PrismarineJS/minecraft-assets). Minecraft assets belong to Mojang/Microsoft; this dashboard is an unofficial project.
 

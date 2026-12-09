@@ -4,6 +4,7 @@ import { combatMobTypes } from "../../../packages/core/src/combat.js";
 import {
   ARENA_BLOCK_BUDGET,
   arenaBlockCount,
+  arenaCellCount,
   arenaBounds,
   arenasOverlap,
 } from "../../../packages/core/src/arenas.js";
@@ -206,7 +207,7 @@ export const arenaSpecSchema = z
         z: z.number().int().min(-29999984).max(29999984),
       })
       .strict(),
-    layout: z.enum(["individual", "shared"]),
+    layout: z.enum(["individual", "shared", "paired"]),
     columns: z.number().int().min(1).max(16),
     gap: z.number().int().min(2).max(32),
     resetEachEpisode: z.boolean(),
@@ -220,8 +221,9 @@ export function validateArenaRun(spec: RunSpec) {
     throw new Error(
       "Remove the starting setup's custom spawn: arena layouts control agent spawn positions",
     );
-  const arena = spec.arena,
-    cells = arena.layout === "shared" ? 1 : spec.agents;
+  const arena = spec.arena, cells = arenaCellCount(arena, spec.agents);
+  if (arena.layout === "paired" && (!spec.combatDuel || spec.agents % 2 || arena.blueprint.entities.length))
+    throw new Error("Paired arenas require an even combat batch and no mobs");
   const bounds = arenaBounds(arena, spec.agents);
   if (
     bounds.max.y > 319 ||

@@ -20,13 +20,14 @@ export interface InspectableModule {
   layers?: readonly InspectableModule[];
 }
 const pendingInspections = new WeakSet<Policy | Trainer>();
+export const MAX_INSPECTION_EDGES = 1024;
 function jsonValue(value: unknown, depth = 0): ModelValue {
   if (depth > 8) throw new Error("Model metadata nesting exceeds eight levels");
   if (value === null || typeof value === "boolean" || typeof value === "string")
     return value;
   if (typeof value === "number" && Number.isFinite(value)) return value;
   if (Array.isArray(value)) {
-    if (value.length > 1024)
+    if (value.length > MAX_INSPECTION_EDGES)
       throw new Error("Model metadata array is too large");
     return value.map((item) => jsonValue(item, depth + 1));
   }
@@ -119,7 +120,7 @@ export function validateInspection(value: ModelInspection): ModelInspection {
     !Array.isArray(parsed.nodes) ||
     !Array.isArray(parsed.edges) ||
     parsed.nodes.length > 512 ||
-    parsed.edges.length > 1024 ||
+    parsed.edges.length > MAX_INSPECTION_EDGES ||
     !parsed.hyperparameters ||
     Array.isArray(parsed.hyperparameters) ||
     typeof parsed.hyperparameters !== "object"

@@ -26,7 +26,7 @@ function files(directory: string): string[] {
       : [join(directory, entry.name)],
   );
 }
-export async function buildViewerPlugin() {
+export async function buildViewerPlugin(install = true) {
   const serverJar = resolve(config.serverDir, "server.jar");
   if (!existsSync(serverJar))
     throw new Error("Prepare the Minecraft server jar first.");
@@ -112,18 +112,20 @@ export async function buildViewerPlugin() {
       resolve(root, "plugins/viewer-guard/resources", name),
       resolve(classes, name),
     );
-  const pluginDir = resolve(config.serverDir, "plugins");
-  mkdirSync(pluginDir, { recursive: true });
   const output = resolve(buildDir, "RLCraftViewerGuard.jar");
   run(jar, ["--create", "--file", output, "-C", classes, "."], root);
-  copyFileSync(output, resolve(pluginDir, "RLCraftViewerGuard.jar"));
-  console.log(
-    "Installed RLCraftViewerGuard. Restart Minecraft to load it; ChilledVibe becomes a protected admin spectator.",
-  );
+  if (install) {
+    const pluginDir = resolve(config.serverDir, "plugins");
+    mkdirSync(pluginDir, { recursive: true });
+    copyFileSync(output, resolve(pluginDir, "RLCraftViewerGuard.jar"));
+    console.log("Installed RLCraftViewerGuard. Restart Minecraft to load it; ChilledVibe becomes a protected admin spectator.");
+  } else {
+    console.log(`Built ${output} without replacing the installed plugin.`);
+  }
   return output;
 }
 if (
   process.argv[1] &&
   resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 )
-  await buildViewerPlugin();
+  await buildViewerPlugin(!process.argv.includes("--no-install"));

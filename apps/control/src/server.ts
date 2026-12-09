@@ -11,12 +11,15 @@ import type {
   ArenaSpec,
   ArenaPoint,
   TrainingRules,
+  CombatArenaOperation,
+  CombatArenaSnapshot,
 } from "@mlcraft/core";
 import { config } from "./config.js";
 import { Store } from "./store.js";
 import { receiveServerProgress } from "./progress.js";
 import { ensurePlayerCapacity } from "./server-properties.js";
 import { viewerHudRuns } from "./viewer-hud.js";
+import { parseCombatArenaSnapshot } from "./combat-timing.js";
 export class MinecraftServer {
   state: ServerState = { status: "stopped" };
   private child?: ChildProcess;
@@ -35,7 +38,7 @@ export class MinecraftServer {
     timer: ReturnType<typeof setTimeout>;
   }>();
   private combatStatusRequests = new Map<string, {
-    resolve: (rows: Array<{ alive: number; kills: number }>) => void;
+    resolve: (snapshot: CombatArenaSnapshot) => void;
     reject: (error: Error) => void;
     timer: ReturnType<typeof setTimeout>;
   }>();
@@ -144,12 +147,14 @@ export class MinecraftServer {
               this.combatStatusRequests.delete(combatStatus[2]);
               if (combatStatus[1] === "ERROR") request.reject(new Error(combatStatus[3] || "Arena status unavailable"));
               else {
-                const rows = (combatStatus[3] || "").split(";").map((row) => row.split(",").map(Number));
-                if (rows.length && rows.every((row) => row.length === 2 && row.every(Number.isSafeInteger)))
-                  request.resolve(rows.map(([alive, kills]) => ({ alive, kills })));
-                else request.reject(new Error("Invalid arena status response"));
+                try {
+                  request.resolve(parseCombatArenaSnapshot(combatStatus[3] ?? ""));
+                } catch (error) {
+                  request.reject(error as Error);
+                }
               }
             }
+            if (combatStatus[1] === "OK") continue;
           }
           const surfaceResult = line.match(/RLCRAFT_SURFACE_(OK|ERROR) ([a-f0-9-]{36})(?: (.*))?$/);
           if (surfaceResult) {
@@ -331,8 +336,9 @@ export class MinecraftServer {
     runId: string,
     arena: ArenaSpec,
     agents: number,
+    combat = false,
   ) {
-    const payload = Buffer.from(JSON.stringify({ arena, agents })).toString(
+    const payload = Buffer.from(JSON.stringify({ arena, agents, combat })).toString(
       "base64url",
     );
     if (payload.length > 49152)
@@ -366,18 +372,24 @@ export class MinecraftServer {
       `rlcraftarenaspawn ${requestId} ${runId} ${username} ${index}`,
     );
   }
-  async combatArenaStatus(requestId: string, runId: string) {
+  async combatArenaStatus(requestId: string, runId: string, operation?: CombatArenaOperation) {
     if (this.state.status !== "running" || !this.state.arenaReady || !this.child?.stdin?.writable)
       throw new Error("Combat arena status requires the updated managed server plugin");
     if (!/^[a-f0-9-]{36}$/.test(requestId) || !/^[a-f0-9-]{36}$/.test(runId))
       throw new Error("Invalid combat arena status request");
-    return new Promise<Array<{ alive: number; kills: number }>>((resolve, reject) => {
+    if (operation !== undefined && operation !== "release" &&
+      !(Number.isInteger(operation) && typeof operation === "number" && operation >= 0 && operation < 128) &&
+      !(typeof operation === "string" &&
+        (/^tick:\d{1,10}$/.test(operation) || /^stream:\d{4,5}:[a-f0-9]{32}$/.test(operation))))
+      throw new Error("Invalid combat arena status operation");
+    return new Promise<CombatArenaSnapshot>((resolve, reject) => {
+      const timeout = typeof operation === "string" && operation.startsWith("tick:") ? 60000 : 15000;
       const timer = setTimeout(() => {
         this.combatStatusRequests.delete(requestId);
         reject(new Error("Combat arena status timed out"));
-      }, 15000);
+      }, timeout);
       this.combatStatusRequests.set(requestId, { resolve, reject, timer });
-      this.child!.stdin!.write(`rlcraftarenastatus ${requestId} ${runId}\n`);
+      this.child!.stdin!.write(`rlcraftarenastatus ${requestId} ${runId}${operation === undefined ? "" : ` ${operation}`}\n`);
     });
   }
   cancelArena(runId: string) {

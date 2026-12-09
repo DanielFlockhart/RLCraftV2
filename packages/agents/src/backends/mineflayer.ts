@@ -7,24 +7,46 @@ import type {
   ArenaPoint,
   AgentInputConfig,
   CaptureFrame,
+  CombatCues,
+  CombatSwings,
 } from "@mlcraft/core";
 import { defaultInputs, inputCatalog } from "@mlcraft/core";
 import { combatMobTypes } from "../../../core/src/combat.js";
-import { chooseMiningTool, skillAffordance } from "../../../core/src/interaction.js";
-import type { SkillRequest, SkillResult } from "../../../core/src/interaction.js";
+import { chooseMiningTool, INTERACTION_TARGET_LOAD_TIMEOUT_MS, skillAffordance } from "../../../core/src/interaction.js";
+import type { InteractionTargetState, SkillRequest, SkillResult } from "../../../core/src/interaction.js";
 import { Vec3 } from "vec3";
 import { MinecraftInputs } from "../inputs/minecraft.js";
+import {
+  COMBAT_MEMORY_TICKS, COMBAT_REACH, combatAttackTicks, combatItem,
+  combatSight, combatTargetSight, projectileIntercept,
+} from "../inputs/combat-perception.js";
 import { MinecraftProgress } from "../progression.js";
 import type { ProgressEvidence } from "@mlcraft/core";
 export class MinecraftEnvironment implements Environment {
+  private clientTick = 0;
+  private lastPhysicsAtMs?: number;
+  private lastOpponentUpdates = new Map<number, number>();
+  private lastAttackTick = -Infinity;
+  private lastHitTick = -Infinity;
+  private lastHurtTick = -Infinity;
+  private recentSwing = new Map<number, number>();
+  private lastSeen?: { position: ArenaPoint; tick: number };
+  private lastCombatAction: CombatCues["lastAction"] = {
+    forward: false, sprint: false, attack: false, block: false, use: false,
+  };
+  private combatSwings: CombatSwings = { attempted: 0, executed: 0, cooldown: 0, aim: 0, range: 0 };
+  private itemUseMode?: "ranged" | "main" | "off";
+  private itemUseStartTick = 0;
   private blocking = false;
   private lastAttackAt = 0;
   private lastAttackTarget?: number;
   private lastRangedAttackAt = 0;
+  private lastRangedAttackTick = -Infinity;
   private lastRangedAttackTarget?: number;
   private confirmedHits = 0;
   private recentHurt = new Map<number, number>();
   private usingItemSince = 0;
+  private lastDigTarget?: ArenaPoint;
   private static readonly combatMobs = new Set<string>(combatMobTypes);
   private static readonly projectiles = new Set([
     "arrow",
@@ -67,7 +89,16 @@ export class MinecraftEnvironment implements Environment {
       minZ: number;
       maxZ: number;
     },
+    private combatOpponent?: string,
   ) {}
+  private isCombatTarget(entity: Bot["entity"]) {
+    const bounds = this.combatBounds;
+    return (this.combatOpponent
+      ? entity.username === this.combatOpponent
+      : MinecraftEnvironment.combatMobs.has(entity.name ?? "")) &&
+      (!bounds || (entity.position.x >= bounds.minX && entity.position.x <= bounds.maxX &&
+        entity.position.z >= bounds.minZ && entity.position.z <= bounds.maxZ));
+  }
   async connect() {
     const bot = mineflayer.createBot({
       ...this.config,
@@ -75,15 +106,32 @@ export class MinecraftEnvironment implements Environment {
       respawn: false,
     });
     this.bot = bot;
+    bot.on("physicsTick", () => {
+      this.clientTick++;
+      this.lastPhysicsAtMs = performance.now();
+    });
+    const opponentUpdated = (entity: Bot["entity"]) => {
+      if (this.combatBounds && this.isCombatTarget(entity)) this.lastOpponentUpdates.set(entity.id, performance.now());
+    };
+    bot.on("entityMoved", opponentUpdated);
+    bot.on("entitySpawn", opponentUpdated);
+    bot.on("entitySwingArm", (entity) => {
+      if (this.combatBounds && this.isCombatTarget(entity)) this.recentSwing.set(entity.id, this.clientTick);
+    });
     bot.on("entityHurt", (entity) => {
-      if (entity?.id !== undefined) this.recentHurt.set(entity.id, Date.now());
+      const timedCombat = Boolean(this.combatBounds);
+      const now = timedCombat ? this.clientTick : Date.now();
+      if (entity?.id !== undefined) this.recentHurt.set(entity.id, now);
+      if (entity?.id === bot.entity?.id) this.lastHurtTick = this.clientTick;
       if (
         (entity?.id === this.lastAttackTarget &&
-          Date.now() - this.lastAttackAt < 1200) ||
+          now - (timedCombat ? this.lastAttackTick : this.lastAttackAt) < (timedCombat ? 24 : 1200)) ||
         (entity?.id === this.lastRangedAttackTarget &&
-          Date.now() - this.lastRangedAttackAt < 3000)
-      )
+          now - (timedCombat ? this.lastRangedAttackTick : this.lastRangedAttackAt) < (timedCombat ? 60 : 3000))
+      ) {
         this.confirmedHits++;
+        this.lastHitTick = this.clientTick;
+      }
     });
     this.sensors = new MinecraftInputs(bot, this.inputs, this.assetDirectory);
     if (this.progressListener && this.config.version === "1.18.1")
@@ -141,7 +189,10 @@ export class MinecraftEnvironment implements Environment {
     if (this.failure) throw this.failure;
     if (!this.bot?.entity) throw new Error("Agent is not spawned");
     const b = this.bot;
+    const sampledAtMs = performance.now();
     const p = b.entity.position;
+    const useCombatCues = Boolean(this.combatBounds);
+    const fov = this.inputs.limits.visionFov;
     const inventory: Record<string, number> = {};
     for (const item of b.inventory.slots
       .slice(5)
@@ -150,18 +201,12 @@ export class MinecraftEnvironment implements Environment {
     const targets = Object.values(b.entities)
       .filter(
         (entity) =>
-          MinecraftEnvironment.combatMobs.has(entity.name ?? "") &&
-          entity.position.distanceTo(p) < 32 &&
-          (!this.combatBounds ||
-            (entity.position.x >= this.combatBounds.minX &&
-              entity.position.x <= this.combatBounds.maxX &&
-              entity.position.z >= this.combatBounds.minZ &&
-              entity.position.z <= this.combatBounds.maxZ)),
+          this.isCombatTarget(entity) && entity.position.distanceTo(p) < 32,
       )
       .sort((a, c) => a.position.distanceTo(p) - c.position.distanceTo(p))
       .map((entity) => ({
         id: entity.id,
-        type: entity.name!,
+        type: this.combatOpponent ? "player" : entity.name!,
         position: {
           x: entity.position.x,
           y: entity.position.y,
@@ -173,7 +218,12 @@ export class MinecraftEnvironment implements Environment {
           z: entity.velocity.z,
         },
         onFire: (Number(entity.metadata?.[0] ?? 0) & 1) !== 0,
-        recentlyHurt: Date.now() - (this.recentHurt.get(entity.id) ?? 0) < 700,
+        recentlyHurt: (useCombatCues ? this.clientTick : Date.now()) -
+          (this.recentHurt.get(entity.id) ?? -Infinity) < (useCombatCues ? 14 : 700),
+        ...(useCombatCues ? {
+          sight: combatTargetSight(b, entity, fov,
+            this.clientTick - (this.recentSwing.get(entity.id) ?? -Infinity) <= 6),
+        } : {}),
         ...(entity.name === "creeper"
           ? {
               creeperFuse: Number(entity.metadata?.[16] ?? 0),
@@ -197,8 +247,7 @@ export class MinecraftEnvironment implements Environment {
               entity.position.z >= this.combatBounds.minZ &&
               entity.position.z <= this.combatBounds.maxZ)),
       )
-      .sort((a, c) => a.position.distanceTo(p) - c.position.distanceTo(p))
-      .slice(0, 4)
+      .filter((entity) => !useCombatCues || combatSight(b, entity, fov).visible)
       .map((entity) => ({
         position: {
           x: entity.position.x,
@@ -210,12 +259,58 @@ export class MinecraftEnvironment implements Environment {
           y: entity.velocity.y,
           z: entity.velocity.z,
         },
-      }));
+        ...(useCombatCues ? {
+          intercept: projectileIntercept(entity.position.minus(p.offset(0, 0.9, 0)),
+            entity.velocity.minus(b.entity.velocity)),
+        } : {}),
+        distanceSquared: entity.position.distanceSquared(p),
+      }))
+      .sort((a, c) => ((("intercept" in a ? a.intercept?.ticks : undefined) ?? Infinity) -
+        (("intercept" in c ? c.intercept?.ticks : undefined) ?? Infinity)) ||
+        a.distanceSquared - c.distanceSquared)
+      .slice(0, 4)
+      .map(({ distanceSquared, ...projectile }) => projectile);
     const effects = Object.values(b.entity.effects ?? {}) as Array<{
       id?: number;
     }>;
     const crossbowNbt = b.heldItem?.nbt as
       { value?: { Charged?: { value?: number | boolean } } } | undefined;
+    const visibleTarget = targets.find((target) => target.sight?.visible);
+    if (visibleTarget) this.lastSeen = { position: visibleTarget.position, tick: this.clientTick };
+    const targetWithinReach = targets.some(({ sight, position }) => sight?.visible &&
+      Math.hypot(position.x - p.x, position.y - p.y, position.z - p.z) <= COMBAT_REACH);
+    const crosshairTarget = targetWithinReach ? b.entityAtCursor(COMBAT_REACH) : null;
+    const effectsStrength = (name: string) => {
+      const id = b.registry.effectsByName[name]?.id;
+      const effect = id === undefined ? undefined : b.entity.effects?.[id];
+      return effect ? Math.min(1, (effect.amplifier + 1) / 4) : 0;
+    };
+    const memoryAge = this.clientTick - (this.lastSeen?.tick ?? -Infinity);
+    const hitAgeTicks = this.clientTick - this.lastHitTick;
+    const hurtAgeTicks = this.clientTick - this.lastHurtTick;
+    const absorptionIndex = (b.registry.entitiesByName.player as { metadataKeys?: string[] } | undefined)
+      ?.metadataKeys?.indexOf("player_absorption") ?? -1;
+    const cues: CombatCues | undefined = useCombatCues ? {
+      crosshairOnTarget: targets.some((target) => target.id === crosshairTarget?.id && target.sight?.visible),
+      targetWithinReach,
+      ...(this.lastSeen && memoryAge <= COMBAT_MEMORY_TICKS ? {
+        lastSeen: { position: this.lastSeen.position, ageTicks: memoryAge },
+      } : {}),
+      ...(hitAgeTicks <= COMBAT_MEMORY_TICKS ? { hitAgeTicks } : {}),
+      ...(hurtAgeTicks <= COMBAT_MEMORY_TICKS ? { hurtAgeTicks } : {}),
+      lastAction: this.lastCombatAction,
+      hotbar: Array.from({ length: 9 }, (_, slot) =>
+        combatItem(b.inventory.slots[36 + slot]?.name, b.registry.foodsByName)),
+      selectedSlot: b.quickBarSlot,
+      offhandConsumable: combatItem(b.inventory.slots[45]?.name, b.registry.foodsByName).consumable,
+      saturation: b.foodSaturation,
+      absorption: Number(b.entity.metadata?.[absorptionIndex >= 0 ? absorptionIndex : 15] ?? 0),
+      effects: {
+        speed: effectsStrength("Speed"), strength: effectsStrength("Strength"),
+        resistance: effectsStrength("Resistance"), regeneration: effectsStrength("Regeneration"),
+        weakness: effectsStrength("Weakness"), jumpBoost: effectsStrength("JumpBoost"),
+      },
+    } : undefined;
     return {
       position: { x: p.x, y: p.y, z: p.z },
       health: b.health,
@@ -225,6 +320,13 @@ export class MinecraftEnvironment implements Environment {
       combat: {
         targets,
         projectiles,
+        ...(cues ? {
+          cues, swings: { ...this.combatSwings },
+          clock: {
+            sampledAtMs, physicsTick: this.clientTick, lastPhysicsAtMs: this.lastPhysicsAtMs,
+            lastOpponentUpdateMs: this.lastOpponentUpdates.get(targets[0]?.id),
+          },
+        } : {}),
         confirmedHits: this.confirmedHits,
         shieldRaised: this.blocking,
         selfOnFire: (Number(b.entity.metadata?.[0] ?? 0) & 1) !== 0,
@@ -232,15 +334,18 @@ export class MinecraftEnvironment implements Environment {
         slowed: effects.some((effect) => effect.id === 2),
         withered: effects.some((effect) => effect.id === 20),
         itemUseTicks: this.usingItemSince
-          ? (Date.now() - this.usingItemSince) / 50
+          ? useCombatCues ? this.clientTick - this.itemUseStartTick : (Date.now() - this.usingItemSince) / 50
           : 0,
         weaponLoaded:
           crossbowNbt?.value?.Charged?.value === 1 ||
           crossbowNbt?.value?.Charged?.value === true,
+        equippedWeapon: b.heldItem?.name,
+        equippedArmor: b.inventory.slots.slice(5, 9).flatMap((item) => item ? [item.name] : []),
+        equippedShield: b.inventory.slots[45]?.name === "shield",
         attackReady: Math.min(
           1,
-          (Date.now() - this.lastAttackAt) /
-            (b.heldItem?.name.endsWith("_axe") ? 1100 : 650),
+          useCombatCues ? (this.clientTick - this.lastAttackTick) / combatAttackTicks(b) :
+            (Date.now() - this.lastAttackAt) / (b.heldItem?.name.endsWith("_axe") ? 1100 : 650),
         ),
       },
       inputs: this.sensors!.observe(tick),
@@ -249,78 +354,182 @@ export class MinecraftEnvironment implements Environment {
   async apply(action: Action) {
     if (this.failure) throw this.failure;
     const b = this.bot!;
+    this.lastDigTarget = undefined;
     b.clearControlStates();
     for (const [control, value] of Object.entries(action.controls ?? {}))
       b.setControlState(control as mineflayer.ControlState, Boolean(value));
     if (action.look) await b.look(action.look.yaw, action.look.pitch, true);
+    if (action.hotbarSlot !== undefined && Number.isInteger(action.hotbarSlot) &&
+      action.hotbarSlot >= 0 && action.hotbarSlot < 9 && action.hotbarSlot !== b.quickBarSlot) {
+      if (this.blocking || this.usingItemSince) b.deactivateItem();
+      this.blocking = false;
+      this.usingItemSince = 0;
+      this.itemUseMode = undefined;
+      b.setQuickBarSlot(action.hotbarSlot);
+      this.lastAttackTick = this.clientTick;
+    }
+    if (action.equip && b.heldItem?.name !== action.equip) {
+      const item = b.inventory.items().find((entry) => entry.name === action.equip);
+      if (item) await b.equip(item, "hand");
+    }
     const trackRangedShot = () => {
       const aimed = b.entityAtCursor(32);
       if (
         aimed &&
-        MinecraftEnvironment.combatMobs.has(aimed.name ?? "") &&
-        (!this.combatBounds ||
-          (aimed.position.x >= this.combatBounds.minX &&
-            aimed.position.x <= this.combatBounds.maxX &&
-            aimed.position.z >= this.combatBounds.minZ &&
-            aimed.position.z <= this.combatBounds.maxZ))
+        this.isCombatTarget(aimed)
       ) {
         this.lastRangedAttackTarget = aimed.id;
         this.lastRangedAttackAt = Date.now();
+        this.lastRangedAttackTick = this.clientTick;
       }
     };
-    if (
-      action.block &&
-      !this.blocking &&
-      b.inventory.slots[45]?.name === "shield"
-    ) {
-      b.activateItem(true);
-      this.blocking = true;
-    } else if (
-      (!action.block || b.inventory.slots[45]?.name !== "shield") &&
-      this.blocking
-    ) {
+    const block = !!action.block && b.inventory.slots[45]?.name === "shield";
+    const selected = action.consume === "off" ? b.inventory.slots[45] : b.heldItem;
+    const consume = action.consume && combatItem(selected?.name, b.registry.foodsByName).consumable;
+    const useMode = block ? undefined : consume ? action.consume :
+      action.use && combatItem(b.heldItem?.name, b.registry.foodsByName).ranged ? "ranged" : undefined;
+    this.lastCombatAction = {
+      forward: !!action.controls?.forward, sprint: !!action.controls?.sprint,
+      attack: !!action.attack, block, use: !!useMode,
+    };
+    if (this.blocking && !block) {
       b.deactivateItem();
       this.blocking = false;
     }
-    if (
-      action.use &&
-      !this.usingItemSince &&
-      ["bow", "crossbow", "trident"].includes(b.heldItem?.name ?? "")
-    ) {
-      if (b.heldItem?.name === "crossbow") trackRangedShot();
-      b.activateItem();
-      this.usingItemSince = Date.now();
-    } else if (
-      (!action.use ||
-        !["bow", "crossbow", "trident"].includes(b.heldItem?.name ?? "")) &&
-      this.usingItemSince
-    ) {
-      trackRangedShot();
+    if (this.usingItemSince && this.itemUseMode !== useMode) {
+      if (this.itemUseMode === "ranged") trackRangedShot();
       b.deactivateItem();
       this.usingItemSince = 0;
+      this.itemUseMode = undefined;
+    }
+    if (block && !this.blocking) {
+      b.activateItem(true);
+      this.blocking = true;
+    }
+    if (useMode && !this.usingItemSince) {
+      if (useMode === "ranged" && b.heldItem?.name === "crossbow") trackRangedShot();
+      b.activateItem(useMode === "off");
+      this.usingItemSince = Date.now();
+      this.itemUseStartTick = this.clientTick;
+      this.itemUseMode = useMode;
     }
     if (action.attack) {
-      const entity = b.entityAtCursor(3.2);
-      if (
-        entity &&
-        Date.now() - this.lastAttackAt >=
-          (b.heldItem?.name.endsWith("_axe") ? 1100 : 650) &&
-        MinecraftEnvironment.combatMobs.has(entity.name ?? "") &&
-        (!this.combatBounds ||
-          (entity.position.x >= this.combatBounds.minX &&
-            entity.position.x <= this.combatBounds.maxX &&
-            entity.position.z >= this.combatBounds.minZ &&
-            entity.position.z <= this.combatBounds.maxZ))
-      ) {
+      const combat = Boolean(this.combatBounds);
+      const ready = combat ? this.clientTick - this.lastAttackTick >= combatAttackTicks(b) :
+        Date.now() - this.lastAttackAt >= (b.heldItem?.name.endsWith("_axe") ? 1100 : 650);
+      const entity = ready && !block && !useMode ? b.entityAtCursor(COMBAT_REACH) : null;
+      const validTarget = entity && this.isCombatTarget(entity) &&
+        (!combat || combatSight(b, entity, this.inputs.limits.visionFov).visible);
+      if (combat) {
+        this.combatSwings.attempted++;
+        if (!ready) this.combatSwings.cooldown++;
+        else if (validTarget) this.combatSwings.executed++;
+        else if (b.nearestEntity((target) => this.isCombatTarget(target) &&
+          target.position.distanceSquared(b.entity.position) <= COMBAT_REACH ** 2)) this.combatSwings.aim++;
+        else this.combatSwings.range++;
+      }
+      if (entity && validTarget && !block && !useMode) {
         b.attack(entity);
         this.lastAttackAt = Date.now();
+        this.lastAttackTick = this.clientTick;
         this.lastAttackTarget = entity.id;
       }
     }
     if (action.dig) {
-      const block = b.blockAtCursor(4);
-      if (block && b.canDigBlock(block)) await b.dig(block);
+      const block = b.blockAtCursor(4.5);
+      // The policy must supply its own look action. Mineflayer otherwise
+      // rotates to the block as part of dig(), hiding an aim action from NEAT.
+      if (block && b.canDigBlock(block)) {
+        this.lastDigTarget = { x: block.position.x, y: block.position.y, z: block.position.z };
+        let aborted = false;
+        let confirmed = false;
+        let confirm = () => {};
+        const confirmation = new Promise<void>((resolve) => { confirm = resolve; });
+        const onBlockChange = (packet: { location: ArenaPoint; type: number }) => {
+          if (packet.type === 0 && packet.location.x === block.position.x &&
+              packet.location.y === block.position.y && packet.location.z === block.position.z) {
+            confirmed = true;
+            confirm();
+          }
+        };
+        b._client.on("block_change", onBlockChange);
+        const keepTarget = setInterval(() => {
+          if (!b.blockAtCursor(4.5)?.position.equals(block.position)) {
+            aborted = true;
+            b.stopDigging();
+          }
+        }, 50);
+        try {
+          try {
+            await b.dig(block, "ignore");
+          } catch (error) {
+            if (!aborted) throw error;
+          }
+          if (!aborted && !confirmed) {
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            await Promise.race([confirmation, new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, 500);
+            })]);
+            if (timer) clearTimeout(timer);
+          }
+        } finally {
+          clearInterval(keepTarget);
+          b._client.removeListener("block_change", onBlockChange);
+        }
+        if (aborted || !confirmed) this.lastDigTarget = undefined;
+      }
     }
+  }
+  async prepareInteraction(request: SkillRequest) {
+    if (this.failure) throw this.failure;
+    const target = request.target.position;
+    if (!target) throw new Error("Interaction target position is missing");
+    const b = this.bot!;
+    const position = new Vec3(target.x, target.y, target.z);
+    const expected = request.target.block?.replace(/^minecraft:/, "");
+    const deadline = Date.now() + INTERACTION_TARGET_LOAD_TIMEOUT_MS;
+    let nextRepairAt = Date.now() + 2500;
+    while (b.blockAt(position)?.name !== expected && Date.now() < deadline) {
+      if (this.failure) throw this.failure;
+      if (this.moveToArena && Date.now() >= nextRepairAt) {
+        // A previous trial's late dig can remove a block after the arena
+        // rebuild. Arena spawn restores this cell's target on the server and
+        // sends a fresh block update to this client.
+        await this.moveToArena();
+        nextRepairAt = Date.now() + 2500;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    const observed = b.blockAt(position)?.name;
+    if (observed !== expected)
+      throw new Error(`Interaction target did not load: expected ${expected} at ${position.toString()}, observed ${observed ?? "unloaded chunk"}`);
+    await b.lookAt(position.offset(0.5, 0.5, 0.5), true);
+    await b.look(request.parameters?.startYaw ?? b.entity.yaw + 0.45,
+      request.parameters?.startPitch ?? Math.max(-1.5, Math.min(1.5, b.entity.pitch + 0.2)), true);
+  }
+  async inspectInteraction(request: SkillRequest): Promise<InteractionTargetState> {
+    if (this.failure) throw this.failure;
+    const target = request.target.position;
+    if (!target) throw new Error("Interaction target position is missing");
+    const b = this.bot!;
+    const position = new Vec3(target.x, target.y, target.z);
+    const eyeHeight = (b.entity as typeof b.entity & { eyeHeight?: number }).eyeHeight ?? 1.62;
+    const eye = b.entity.position.offset(0, eyeHeight, 0);
+    const delta = position.offset(0.5, 0.5, 0.5).minus(eye);
+    const distance = delta.norm();
+    const yaw = b.entity.yaw, pitch = b.entity.pitch;
+    const dot = (-Math.sin(yaw) * Math.cos(pitch) * delta.x + Math.sin(pitch) * delta.y -
+      Math.cos(yaw) * Math.cos(pitch) * delta.z) / Math.max(0.001, distance);
+    const cursor = b.blockAtCursor(4.5);
+    return {
+      targetExists: b.blockAt(position)?.name === request.target.block?.replace(/^minecraft:/, ""),
+      aimed: !!cursor?.position.equals(position),
+      ...(cursor ? { cursorBlock: cursor.name } : {}),
+      ...(this.lastDigTarget ? { lastDigTarget: this.lastDigTarget } : {}),
+      ...(b.heldItem ? { heldItem: b.heldItem.name } : {}),
+      distance,
+      aimErrorDegrees: Math.acos(Math.max(-1, Math.min(1, dot))) * 180 / Math.PI,
+    };
   }
   async executeSkill(request: SkillRequest): Promise<SkillResult> {
     if (this.failure) throw this.failure;
@@ -440,8 +649,19 @@ export class MinecraftEnvironment implements Environment {
       this.usingItemSince = 0;
     }
     this.lastAttackAt = 0;
+    this.lastAttackTick = -Infinity;
+    this.lastHitTick = -Infinity;
+    this.lastHurtTick = -Infinity;
+    this.lastSeen = undefined;
+    this.lastOpponentUpdates.clear();
+    this.recentSwing.clear();
+    this.lastCombatAction = { forward: false, sprint: false, attack: false, block: false, use: false };
+    this.combatSwings = { attempted: 0, executed: 0, cooldown: 0, aim: 0, range: 0 };
+    this.itemUseMode = undefined;
+    this.lastDigTarget = undefined;
     this.lastAttackTarget = undefined;
     this.lastRangedAttackAt = 0;
+    this.lastRangedAttackTick = -Infinity;
     this.lastRangedAttackTarget = undefined;
     this.confirmedHits = 0;
     this.recentHurt.clear();

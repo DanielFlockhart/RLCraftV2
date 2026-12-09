@@ -9,8 +9,7 @@ export { motorSessions } from "./motor-sessions.ts";
 
 export const MOTOR_TRIALS_PER_EVOLUTION = 3;
 export const MOTOR_TARGET_RADIUS = 1.5;
-export function motorTrialPlan(episode: number, agents: number) {
-  const population = Math.max(8, agents);
+export function motorTrialPlan(episode: number, agents: number, population = Math.max(8, agents)) {
   const batches = Math.ceil(population / agents);
   const episodesPerEvolution = batches * MOTOR_TRIALS_PER_EVOLUTION;
   const offset = (episode - 1) % episodesPerEvolution;
@@ -87,6 +86,19 @@ export function motorArena(session: MotorSession, seed: number): ArenaSpec {
     // rebuilding every cell for each generation.
     resetEachEpisode: false,
   };
+}
+
+/** Mixed final movement trials keep one population training on turns,
+ * obstacles, uneven ground and water under new seeded layouts. */
+export function motorContinuousScenario(episode: number, agents: number, seed: number) {
+  const trial = motorTrialPlan(episode, agents);
+  const state = (seed ^ Math.imul(trial.evolution + 1, 0x9e3779b9) ^
+    Math.imul(trial.scenario + 1, 0x85ebca6b)) >>> 0;
+  const sessions: MotorSession[] = ["M1", "M2", "M3", "M4", "M5", "M6", "M7"];
+  const session = sessions[state % sessions.length];
+  const arena = motorArena(session, state);
+  arena.resetEachEpisode = true;
+  return { session, arena };
 }
 
 export function motorTarget(

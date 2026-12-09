@@ -14,6 +14,7 @@ import {
 import type { AgentState, Metric, Run } from "@mlcraft/core";
 import { motorTrialPlan } from "../../../packages/core/src/motor";
 import { Chart } from "./telemetry";
+import { NeatTrainingCharts, neatChartSeries } from "./neat-training-charts";
 
 type AgentSample = { at: number; episode: number; key: string } & Record<
   string,
@@ -46,85 +47,6 @@ const colors = [
   "#c6db7b",
 ];
 const active = new Set(["running", "paused", "pausing", "queued"]);
-
-function HistoryChart({
-  data,
-  xKey,
-  labelKey,
-  field,
-  color,
-  label,
-  boundaries = [],
-}: {
-  data: Array<Record<string, number | null>>;
-  xKey: string;
-  labelKey: string;
-  field: string;
-  color: string;
-  label: string;
-  boundaries?: Array<{ x: number; label: string }>;
-}) {
-  if (!data.length)
-    return (
-      <div className="chart-empty">Waiting for {label.toLowerCase()}…</div>
-    );
-  return (
-    <div className="chart">
-      <ResponsiveContainer width="100%" height="100%">
-        <LineChart
-          data={data}
-          margin={{ top: 10, right: 12, left: -18, bottom: 0 }}
-        >
-          <CartesianGrid
-            stroke="#25332f"
-            vertical={false}
-            strokeDasharray="3 5"
-          />
-          <XAxis
-            dataKey={xKey}
-            stroke="#788b82"
-            fontSize={10}
-            tickFormatter={(value) =>
-              String(data[Number(value) - 1]?.[labelKey] ?? value)
-            }
-          />
-          <YAxis stroke="#788b82" fontSize={10} />
-          <Tooltip
-            contentStyle={{
-              background: "#17231d",
-              border: "1px solid #35483c",
-              borderRadius: 8,
-              fontSize: 12,
-            }}
-            formatter={(value) => [Number(value).toFixed(2), label]}
-            labelFormatter={(value) =>
-              `${labelKey === "episode" ? "Episode" : "Generation"} ${data[Number(value) - 1]?.[labelKey] ?? value}`
-            }
-          />
-          {boundaries.map((boundary) => (
-            <ReferenceLine
-              key={`${boundary.x}-${boundary.label}`}
-              x={boundary.x}
-              stroke="#aab8ad"
-              strokeDasharray="4 4"
-              label={{ value: boundary.label, fill: "#cbd8cf", fontSize: 10 }}
-            />
-          ))}
-          <Line
-            dataKey={field}
-            name={label}
-            type="monotone"
-            stroke={color}
-            strokeWidth={2}
-            dot={{ r: 2 }}
-            isAnimationActive={false}
-            connectNulls={false}
-          />
-        </LineChart>
-      </ResponsiveContainer>
-    </div>
-  );
-}
 
 export function MotorTelemetry({
   runs,
@@ -548,88 +470,33 @@ export function MotorTelemetry({
             </p>
           )}
           {error && <p role="status">{error}</p>}
-          <div className="motor-telemetry-charts">
-            <div>
-              <h4>Population reward</h4>
-              <p>Final mean reward for each completed trial episode</p>
-              <HistoryChart
-                data={rewardHistory}
-                xKey="point"
-                labelKey="episode"
-                field="reward"
-                label="Mean reward"
-                color="#72e0ac"
-                boundaries={rewardBoundaries}
-              />
-            </div>
-            <div>
+          <NeatTrainingCharts
+            outcome={{ name: "success", description: "Agents that reached their target in each trial episode",
+              series: neatChartSeries(trialHistory, "Trial", (row) => row.episode,
+                (row) => row.successRate, trialBoundaries) }}
+            reward={neatChartSeries(rewardHistory, "Trial", (row) => row.episode,
+              (row) => row.reward, rewardBoundaries)}
+            fitness={selected.spec.component === "evaluation" ? undefined :
+              neatChartSeries(evolutionHistory, "Generation", (row) => row.generation,
+                (row) => row.generationBestFitness, evolutionBoundaries)}
+            species={selected.spec.component === "evaluation" ? undefined :
+              neatChartSeries(evolutionHistory, "Generation", (row) => row.generation,
+                (row) => row.species, evolutionBoundaries)}
+            extras={[{
+              title: "Steps to target", description: "Mean steps among successful agents in each trial episode",
+              label: "Steps to target", color: "#79c9ef",
+              series: neatChartSeries(trialHistory, "Trial", (row) => row.episode,
+                (row) => row.meanSuccessSteps, trialBoundaries),
+            }]}
+          >
+            <div className="neat-chart-custom">
               <h4>Training throughput</h4>
               <p>Completed agent steps per second</p>
-              <Chart
-                data={liveMetrics as unknown as Array<Record<string, number>>}
-                field="stepsPerSecond"
-                label="Steps / second"
-                color="#b4a0f5"
-                boundaries={metricBoundaries}
-              />
+              <Chart data={liveMetrics as unknown as Array<Record<string, number>>}
+                field="stepsPerSecond" label="Steps / second" color="#b4a0f5"
+                boundaries={metricBoundaries} />
             </div>
-            {selected.spec.component !== "evaluation" && (
-              <div>
-                <h4>Generation best fitness</h4>
-                <p>Best genome in each completed NEAT evolution</p>
-                <HistoryChart
-                  data={evolutionHistory}
-                  xKey="point"
-                  labelKey="generation"
-                  field="generationBestFitness"
-                  color="#72e0ac"
-                  label="Generation best fitness"
-                  boundaries={evolutionBoundaries}
-                />
-              </div>
-            )}
-            {selected.spec.component !== "evaluation" && (
-              <div>
-                <h4>Species history</h4>
-                <p>Surviving species after each evolution</p>
-                <HistoryChart
-                  data={evolutionHistory}
-                  xKey="point"
-                  labelKey="generation"
-                  field="species"
-                  color="#b4a0f5"
-                  label="Species"
-                  boundaries={evolutionBoundaries}
-                />
-              </div>
-            )}
-            <div>
-              <h4>Trial success rate</h4>
-              <p>Agents that reached their target in each trial episode</p>
-              <HistoryChart
-                data={trialHistory}
-                xKey="point"
-                labelKey="episode"
-                field="successRate"
-                color="#e8b875"
-                label="Success %"
-                boundaries={trialBoundaries}
-              />
-            </div>
-            <div>
-              <h4>Steps to target</h4>
-              <p>Mean steps among successful agents in each trial episode</p>
-              <HistoryChart
-                data={trialHistory}
-                xKey="point"
-                labelKey="episode"
-                field="meanSuccessSteps"
-                color="#79c9ef"
-                label="Steps to target"
-                boundaries={trialBoundaries}
-              />
-            </div>
-          </div>
+          </NeatTrainingCharts>
           {!!allEvolutions.length && (
             <div className="motor-species-history">
               <div>

@@ -9,7 +9,9 @@ import type {
   GoalPrediction,
 } from "@mlcraft/core";
 import { PlayerInventory } from "./player-inventory";
-import { liveGoalInput } from "../lib/live-goal";
+import { liveGoalInput, progressionWorldContext } from "../lib/live-goal";
+import { GoalWorldInputs } from "./goal-world-inputs";
+import progression from "../../../packages/core/src/progression-catalog.json";
 
 const percent = (value: number) => `${(value * 100).toFixed(1)}%`;
 
@@ -26,6 +28,10 @@ export function LiveGoalPrediction({
   const [prediction, setPrediction] = useState<GoalPrediction>();
   const [error, setError] = useState("");
   const [slot, setSlot] = useState<number>();
+  const [objective, setObjective] = useState("survival_complete");
+  const [worldOverrides, setWorldOverrides] = useState<
+    Record<string, number | boolean | null>
+  >({});
   useEffect(() => {
     if (!online) return;
     const controller = new AbortController();
@@ -88,7 +94,38 @@ export function LiveGoalPrediction({
     () => (frame ? liveGoalInput(frame, agent) : undefined),
     [frame, agent],
   );
-  const inputJson = live ? JSON.stringify(live.input) : "";
+  const fullProgression = model?.modelVersion.startsWith("progression-");
+  const worldAware = [
+    "progression-1.1.0",
+    "progression-1.2.0",
+    "progression-1.3.0",
+  ].includes(model?.modelVersion ?? "");
+  const worldContext = frame ? progressionWorldContext(frame) : {};
+  for (const [key, value] of Object.entries(worldOverrides)) {
+    if (value === null) delete worldContext[key];
+    else worldContext[key] = value;
+  }
+  const inputJson = live
+    ? JSON.stringify(
+        fullProgression
+          ? {
+              objective,
+              inventory: live.display,
+              storage_inventories: [],
+              context: {
+                ...worldContext,
+                health: live.input.context.health,
+                hunger: live.input.context.hunger,
+                exploration_allowed: true,
+                table_accessible: live.input.context.crafting_table_accessible,
+                "source:oak_log": live.input.context.wood_accessible,
+                "source:cobblestone": live.input.context.stone_accessible,
+                "source:raw_iron": live.input.context.iron_accessible,
+              },
+            }
+          : live.input,
+      )
+    : "";
   useEffect(() => {
     setPrediction(undefined);
     setError("");
@@ -121,8 +158,9 @@ export function LiveGoalPrediction({
         <div>
           <h2>Live goal prediction</h2>
           <p>
-            Phase 1A model · obtain an iron pickaxe · this agent's current
-            inventory
+            Phase 1A model ·{" "}
+            {fullProgression ? "full progression" : "obtain an iron pickaxe"} ·
+            this agent's current inventory
           </p>
         </div>
         {models.length > 1 && (
@@ -142,6 +180,51 @@ export function LiveGoalPrediction({
           </label>
         )}
       </div>
+      {fullProgression && (
+        <label>
+          Requested objective{" "}
+          <select
+            value={objective}
+            onChange={(event) => setObjective(event.target.value)}
+          >
+            <option value="survival_complete">Survival completion</option>
+            {progression.steps.map((step) => (
+              <option key={step.id} value={step.id}>
+                {step.title}
+              </option>
+            ))}
+          </select>
+          <p className="world-help">
+            Storage and historical milestone observations are empty until
+            provided by the agent's memory.
+          </p>
+        </label>
+      )}
+      {worldAware && (
+        <>
+          <GoalWorldInputs
+            context={worldContext}
+            onChange={(key, value) =>
+              setWorldOverrides((previous) => ({
+                ...previous,
+                ...(key.startsWith("dimension_") && value === true
+                  ? {
+                      dimension_overworld: false,
+                      dimension_nether: false,
+                      dimension_end: false,
+                    }
+                  : {}),
+                [key]: value ?? null,
+              }))
+            }
+          />
+          {Object.keys(worldOverrides).length > 0 && (
+            <button onClick={() => setWorldOverrides({})}>
+              Restore observed world state
+            </button>
+          )}
+        </>
+      )}
       {!models.length && (
         <p>
           No completed Phase 1A model is available.{" "}
@@ -170,7 +253,7 @@ export function LiveGoalPrediction({
               {live.contextSource}. Only observed nearby resources inform this
               prediction; unobserved resources are treated as unavailable.
             </p>
-            {live.omitted > 0 && (
+            {!fullProgression && live.omitted > 0 && (
               <p className="world-help">
                 {live.omitted} inventory stack{live.omitted === 1 ? "" : "s"}{" "}
                 shown but outside the Phase 1A model's item vocabulary.
@@ -179,7 +262,7 @@ export function LiveGoalPrediction({
             <details>
               <summary>Model input</summary>
               <pre className="dataset-raw-data">
-                {JSON.stringify(live.input, null, 2)}
+                {JSON.stringify(JSON.parse(inputJson), null, 2)}
               </pre>
             </details>
           </div>

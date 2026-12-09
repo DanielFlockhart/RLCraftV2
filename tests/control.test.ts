@@ -1,6 +1,6 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, mkdir, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, mkdir, writeFile, access } from "node:fs/promises";
 import { spawn, spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,10 +14,13 @@ process.env.MAX_AGENTS = "4";
 process.env.AGENT_BACKENDS_FILE = fileURLToPath(
   new URL("../examples/backends/backends.example.json", import.meta.url),
 );
-const { createApp } = await import("../apps/control/src/app.js");
+const { createApp, runSchema } = await import("../apps/control/src/app.js");
 const { Store } = await import("../apps/control/src/store.js");
+const { MotorNeat } = await import("../packages/agents/src/motor-neat.js");
 const { token } = await import("../apps/control/src/config.js");
 const { DEFAULT_AGENT_SETUP } = await import("@mlcraft/core");
+const { interactionArena, interactionSetup } =
+  await import("../packages/core/src/interaction.js");
 const { app, store, server, worlds } = createApp(
   new Store(join(dir, "test.sqlite")),
 );
@@ -52,6 +55,18 @@ const base = {
   tickMs: 20,
   seed: 42,
 };
+test("saved ten-stage interaction Full Runs remain valid after the aiming curriculum changes", () => {
+  const spec = runSchema.parse({
+    stage: "interaction",
+    interaction: "A3",
+    interactionFullRunStage: 9,
+    mode: "minecraft",
+    arena: interactionArena("A3", true),
+    setup: interactionSetup("A3"),
+  });
+  assert.equal(spec.interaction, "A3");
+  assert.equal(spec.interactionFullRunStage, 9);
+});
 test("goal model API authenticates and validates training requests", async () => {
   assert.equal((await app.inject({ url: "/goal-models" })).statusCode, 401);
   const response = await app.inject({ url: "/goal-models", headers });
@@ -75,7 +90,20 @@ test("dataset API authenticates and exposes only registered generators", async (
   );
   const res = await app.inject({ method: "GET", url: "/datasets", headers });
   assert.equal(res.statusCode, 200);
-  assert.equal(res.json().generators[0].id, "phase1a");
+  assert.ok(
+    res
+      .json()
+      .generators.some(
+        (generator: { id: string }) => generator.id === "phase1a",
+      ),
+  );
+  assert.ok(
+    res
+      .json()
+      .generators.some(
+        (generator: { id: string }) => generator.id === "progression",
+      ),
+  );
   assert.equal(res.json().generators[0].script, undefined);
   assert.equal(
     (await post("/datasets", { generatorId: "unregistered-script" }))
@@ -332,6 +360,18 @@ test("model endpoints inspect registered factories and persist actual runtime sn
   assert.match(preview.codeVersion, /^[a-f0-9]{64}$/);
   assert.equal(preview.variants[0].inspection.parameters, 0);
   assert.equal(preview.variants[0].inspection.status, "placeholder");
+  const interactionPreview = await app.inject({
+    url: "/models/stage/interaction",
+    headers,
+  });
+  assert.equal(interactionPreview.statusCode, 200, interactionPreview.body);
+  assert.equal(
+    interactionPreview.json().variants[0].inspection.implementation,
+    "InteractionNeatPolicy",
+  );
+  assert.ok(
+    interactionPreview.json().variants[0].inspection.trainableParameters > 0,
+  );
   const created = (await post("/runs", { ...base, startPaused: true })).json();
   await waitFor(created.id, "paused");
   const live = await app.inject({ url: `/models/run/${created.id}`, headers });
@@ -818,13 +858,11 @@ test("combat routes expose the curriculum and reject invalid Full Run conditions
     id: "00000000-0000-4000-8000-000000000122",
     status: "paused" as const,
     stageIndex: 11,
-    stages: stages
-      .slice(0, 12)
-      .map((stage) => ({
-        ...stage,
-        session: stage.session as import("@mlcraft/core").CombatSession,
-        runIds: [],
-      })),
+    stages: stages.slice(0, 12).map((stage) => ({
+      ...stage,
+      session: stage.session as import("@mlcraft/core").CombatSession,
+      runIds: [],
+    })),
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   };
@@ -841,22 +879,375 @@ test("combat routes expose the curriculum and reject invalid Full Run conditions
     200,
   );
 });
+test("ordered combat curriculum starts after the selected final population checkpoint", async () => {
+  const { CombatNeat } = await import("../packages/agents/src/combat-neat.js");
+  const { combatCatalogAfter } = await import("../packages/core/src/combat.js");
+  const id = "00000000-0000-4000-8000-000000000139";
+  const spec = {
+    ...base, stage: "pvp", combat: "C0", mode: "minecraft", component: "pipeline",
+    agents: 4, combatPopulation: 8, episodes: 6,
+  } as const;
+  const createdAt = new Date().toISOString();
+  store.saveRun({ id, spec, status: "completed", episode: 6, progress: 1, createdAt, updatedAt: createdAt });
+  const stages = combatCatalogAfter("C0").map(({ id: session }) => ({
+    session, agents: 4, population: 8, episodes: 6, ticksPerEpisode: 120, tickMs: 100, seed: spec.seed,
+  }));
+  const request = { curriculum: "catalog", sourceRunId: id, stages, duelGenerations: 1 };
+  const missing = await post("/phase3d/full-runs", request);
+  assert.equal(missing.statusCode, 400);
+  assert.match(missing.json().error, /no saved population checkpoint/i);
+
+  const neat = new CombatNeat(spec);
+  for (let episode = 1; episode <= spec.episodes; episode++) {
+    for (let agent = 0; agent < spec.agents; agent++) neat.assign(agent);
+    neat.endEpisode();
+  }
+  const artifactDir = join(process.env.ARTIFACT_DIR!, id);
+  await mkdir(artifactDir, { recursive: true });
+  await writeFile(join(artifactDir, "checkpoint.json"), JSON.stringify({ ...neat.checkpoint(), seed: spec.seed }));
+  const reordered = await post("/phase3d/full-runs", {
+    ...request, stages: [stages[1], stages[0], ...stages.slice(2)],
+  });
+  assert.equal(reordered.statusCode, 400);
+  const response = await post("/phase3d/full-runs", request);
+  assert.equal(response.statusCode, 201, response.body);
+  const plan = response.json();
+  assert.equal(plan.sourceRunId, id);
+  assert.equal(plan.curriculum, "catalog");
+  const numbered = plan.stages.filter((stage: { duel?: boolean; continuous?: boolean }) => !stage.duel && !stage.continuous);
+  const duels = plan.stages.filter((stage: { duel?: boolean }) => stage.duel);
+  assert.deepEqual(numbered.map((stage: { session: string }) => stage.session), stages.map((stage) => stage.session));
+  assert.equal(duels.length, stages.length - 1);
+  assert.ok(plan.stages.every((stage: { continuous?: boolean; duel?: boolean; minWinRate?: number }) =>
+    stage.minWinRate === (stage.duel || stage.continuous ? undefined : 0.5)));
+  assert.equal(plan.stages.at(-1).continuous, true);
+
+  const transferred = new CombatNeat({
+    ...spec, combat: "C1", combatResume: id, combatTransfer: true, episodes: 12,
+  }, process.env.ARTIFACT_DIR).checkpoint();
+  const graphs = (checkpoint: typeof transferred) =>
+    checkpoint.population.map(({ nodes, connections }) => ({ nodes, connections }));
+  assert.equal(transferred.episode, 6);
+  assert.deepEqual(graphs(transferred), graphs(neat.checkpoint()));
+  const persisted = store.combatFullRun(plan.id)!;
+  persisted.status = "cancelled";
+  store.saveCombatFullRun(persisted);
+});
+test("ordered combat retries a failed evaluation, respects a saved 70% gate, and enters ongoing mixed combat", async () => {
+  const planId = "00000000-0000-4000-8000-000000000181";
+  const mobId = "00000000-0000-4000-8000-000000000182";
+  const evaluationId = "00000000-0000-4000-8000-000000000183";
+  const duelId = "00000000-0000-4000-8000-000000000184";
+  const continuedId = "00000000-0000-4000-8000-000000000185";
+  const nextEvaluationId = "00000000-0000-4000-8000-000000000186";
+  const createdAt = new Date().toISOString();
+  const spec = {
+    ...base, stage: "pvp", combat: "C1", mode: "minecraft", component: "pipeline",
+    agents: 4, combatPopulation: 8, episodes: 6, combatFullRunId: planId, combatFullRunStage: 0,
+  } as const;
+  const completed = { status: "completed", progress: 1, createdAt, updatedAt: createdAt } as const;
+  store.saveRun({ ...completed, id: mobId, spec, episode: 6 });
+  store.saveRun({ ...completed, id: duelId, episode: 18, spec: {
+    ...spec, combatDuel: true, episodes: 18, combatFullRunStage: 1,
+  } });
+  store.saveRun({ ...completed, status: "failed", id: evaluationId, episode: 8, spec: {
+    ...spec, component: "evaluation", combatSource: mobId, episodes: 8,
+  } });
+  const stage = { session: "C1", agents: 4, population: 8, episodes: 6, ticksPerEpisode: 120, tickMs: 100, seed: 42 } as const;
+  store.saveCombatFullRun({
+    id: planId, curriculum: "catalog", catalogMinWinRate: 0.7, status: "running", stageIndex: 0, createdAt, updatedAt: createdAt,
+    stages: [
+      { ...stage, runIds: [mobId], startEpisode: 0, evaluationRunId: evaluationId },
+      { ...stage, duel: true, runIds: [duelId], startEpisode: 12 },
+    ],
+  });
+  async function saveEvaluation(id: string, lastWins: number) {
+    const artifactDir = join(process.env.ARTIFACT_DIR!, id);
+    await mkdir(artifactDir, { recursive: true });
+    await writeFile(join(artifactDir, "combat-trials.jsonl"),
+      Array.from({ length: 8 }, (_, index) => JSON.stringify({
+        episode: index + 1, trials: 4, wins: index === 7 ? lastWins : 3,
+      })).join("\n"));
+  }
+  async function waitForPlan(matches: (plan: NonNullable<ReturnType<typeof store.combatFullRun>>) => boolean) {
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const plan = store.combatFullRun(planId)!;
+      if (matches(plan)) return plan;
+      if (plan.status === "failed") throw new Error(plan.error);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    throw new Error(`Combat plan did not advance: ${JSON.stringify(store.combatFullRun(planId))}`);
+  }
+  await saveEvaluation(evaluationId, 1);
+  await saveEvaluation(nextEvaluationId, 2);
+  const retry = await waitForPlan((plan) => plan.retryAt !== undefined);
+  assert.equal(retry.status, "running");
+  assert.equal(retry.stageIndex, 0);
+  assert.ok(retry.retryAt! > Date.now());
+  const evaluation = store.getRun(evaluationId)!;
+  store.saveRun({ ...evaluation, status: "completed" });
+  store.saveCombatFullRun({ ...retry, retryAt: Date.now() - 1 });
+
+  const training = await waitForPlan((plan) => plan.status === "running" && plan.stages[0].episodes === 12);
+  assert.equal(training.stageIndex, 0);
+  assert.equal(training.stages[0].minWinRate, 0.7);
+  assert.equal(training.stages[0].evaluationWinRate, 22 / 32);
+  assert.equal(training.stages[0].evaluationRunId, undefined);
+
+  store.saveRun({ ...completed, id: continuedId, episode: 12, spec: {
+    ...spec, combatResume: mobId, episodes: 12,
+  } });
+  store.saveRun({ ...completed, id: nextEvaluationId, episode: 8, spec: {
+    ...spec, component: "evaluation", combatSource: continuedId, episodes: 8,
+  } });
+  const mixed = await waitForPlan((plan) => plan.stageIndex === 2);
+  assert.equal(mixed.status, "running");
+  assert.equal(mixed.stages[0].evaluationRunId, nextEvaluationId);
+  assert.equal(mixed.stages[0].evaluationWinRate, 23 / 32);
+  assert.equal(mixed.stages[1].minWinRate, undefined);
+  assert.equal(mixed.stages[1].evaluationRunId, undefined);
+  assert.equal(mixed.stages[2].continuous, true);
+  assert.equal((await post(`/phase3d/full-runs/${planId}/cancel`)).statusCode, 200);
+});
 test("Phase 3C exposes executable targeting and mining sessions", async () => {
   const sessions = await app.inject({ url: "/phase3c/sessions", headers });
   assert.equal(sessions.statusCode, 200);
-  assert.deepEqual(sessions.json().map((session: { id: string }) => session.id), [
-    "A0", "A1", "A2", "M0", "M1", "M2", "M3", "M4", "M5",
-  ]);
-  assert.equal((await post("/phase3c/sessions", { session: "P0" })).statusCode, 400);
-  assert.equal((await post("/runs", { ...base, stage: "interaction", interaction: "M0" })).statusCode, 400);
+  assert.deepEqual(
+    sessions.json().map((session: { id: string }) => session.id),
+    ["A0", "A1", "M0", "M1", "M2", "M3", "M4", "M5"],
+  );
+  assert.equal(
+    (await post("/phase3c/sessions", { session: "P0" })).statusCode,
+    400,
+  );
+  assert.equal(
+    (await post("/runs", { ...base, stage: "interaction", interaction: "M0" }))
+      .statusCode,
+    400,
+  );
   const affordance = await post("/phase3c/affordances", {
     request: { skill: "CRAFT", target: { recipe: "iron_pickaxe" } },
-    state: { inventory: { iron_ingot: 1, stick: 2 }, workstations: ["crafting_table"] },
+    state: {
+      inventory: { iron_ingot: 1, stick: 2 },
+      workstations: ["crafting_table"],
+    },
   });
   assert.equal(affordance.statusCode, 200);
   assert.deepEqual(affordance.json(), {
-    executable: false, reason: "MISSING_INGREDIENT", missing: [{ item: "iron_ingot", count: 2 }],
+    executable: false,
+    reason: "MISSING_INGREDIENT",
+    missing: [{ item: "iron_ingot", count: 2 }],
   });
+  const plans = await app.inject({ url: "/phase3c/full-runs", headers });
+  assert.equal(plans.statusCode, 200);
+  assert.ok(Array.isArray(plans.json()));
+  const incomplete = await post("/phase3c/full-runs", {
+    agents: 2,
+    episodesPerStage: 5,
+    ticksPerEpisode: 60,
+    tickMs: 100,
+    seed: 42,
+  });
+  assert.equal(incomplete.statusCode, 400);
+  assert.match(incomplete.body, /whole NEAT evolutions/);
+  const stageGenerations = sessions
+    .json()
+    .map((session: { id: string }, index: number) => ({
+      session: session.id,
+      generations: index + 1,
+    }));
+  const duplicate = await post("/phase3c/full-runs", {
+    agents: 2,
+    stages: stageGenerations.map(
+      (stage: { session: string; generations: number }, index: number) =>
+        index === 1 ? { ...stage, session: "A0" } : stage,
+    ),
+    ticksPerEpisode: 60,
+    tickMs: 100,
+    seed: 42,
+  });
+  assert.equal(duplicate.statusCode, 400);
+  assert.match(duplicate.body, /ordered Phase 3C stages/);
+  const tooMany = await post("/phase3c/full-runs", {
+    agents: 2,
+    stages: stageGenerations.map(
+      (stage: { session: string; generations: number }) =>
+        stage.session === "M5" ? { ...stage, generations: 8334 } : stage,
+    ),
+    ticksPerEpisode: 60,
+    tickMs: 100,
+    seed: 42,
+  });
+  assert.equal(tooMany.statusCode, 400);
+  assert.match(tooMany.body, /100,000 trial episodes/);
+});
+
+test("Phase 3C clears saved models while retaining training history", async () => {
+  const id = "00000000-0000-4000-8000-000000000423";
+  const now = new Date().toISOString();
+  const artifact = join(process.env.ARTIFACT_DIR!, id);
+  await mkdir(artifact, { recursive: true });
+  for (const file of [
+    "checkpoint.json",
+    "models.json",
+    "models-detail.json",
+    "interaction-trials.jsonl",
+  ])
+    await writeFile(join(artifact, file), "{}\n");
+  const spec = runSchema.parse({
+    stage: "interaction",
+    interaction: "A0",
+    mode: "minecraft",
+    arena: interactionArena("A0"),
+    setup: interactionSetup("A0"),
+  });
+  store.saveRun({
+    id,
+    spec,
+    status: "completed",
+    episode: 3,
+    progress: 1,
+    createdAt: now,
+    updatedAt: now,
+  });
+  const listed = await app.inject({ url: "/phase3c/saved-models", headers });
+  assert.equal(listed.statusCode, 200);
+  assert.ok(listed.json().checkpointRunIds.includes(id));
+  assert.equal(
+    (await post("/phase3c/saved-models/clear", { confirm: "wrong" }))
+      .statusCode,
+    400,
+  );
+  store.saveRun({
+    id,
+    spec,
+    status: "paused",
+    episode: 3,
+    progress: 1,
+    createdAt: now,
+    updatedAt: now,
+  });
+  assert.equal(
+    (
+      await post("/phase3c/saved-models/clear", {
+        confirm: "CLEAR INTERACTION CHECKPOINTS",
+      })
+    ).statusCode,
+    409,
+  );
+  store.saveRun({
+    id,
+    spec,
+    status: "completed",
+    episode: 3,
+    progress: 1,
+    createdAt: now,
+    updatedAt: now,
+  });
+  const cleared = await post("/phase3c/saved-models/clear", {
+    confirm: "CLEAR INTERACTION CHECKPOINTS",
+  });
+  assert.equal(cleared.statusCode, 200);
+  assert.ok(cleared.json().removedFiles >= 3);
+  for (const file of ["checkpoint.json", "models.json", "models-detail.json"])
+    await assert.rejects(access(join(artifact, file)));
+  await access(join(artifact, "interaction-trials.jsonl"));
+  assert.ok(store.getRun(id));
+  assert.ok(
+    !(await app.inject({ url: "/phase3c/saved-models", headers }))
+      .json()
+      .checkpointRunIds.includes(id),
+  );
+});
+
+test("Phase 3C previous stage reuses the newest population and preserves earlier runs", async () => {
+  const sourceId = "00000000-0000-4000-8000-000000000421";
+  const oldId = "00000000-0000-4000-8000-000000000420";
+  const planId = "00000000-0000-4000-8000-000000000422";
+  const now = new Date().toISOString();
+  const spec = {
+    stage: "interaction",
+    interaction: "A1",
+    mode: "minecraft",
+    component: "pipeline",
+    backend: "mineflayer",
+    agents: 8,
+    episodes: 3,
+    ticksPerEpisode: 60,
+    tickMs: 100,
+    seed: 42,
+  } as import("@mlcraft/core").RunSpec;
+  const population = new MotorNeat(spec, process.env.ARTIFACT_DIR);
+  for (let episode = 0; episode < 3; episode++) {
+    for (let index = 0; index < 8; index++) {
+      population.assign(index);
+      population.observe(index, 1, true);
+    }
+    population.endEpisode();
+  }
+  assert.equal(population.checkpoint().generation, 1);
+  await mkdir(join(process.env.ARTIFACT_DIR!, sourceId), { recursive: true });
+  await writeFile(
+    join(process.env.ARTIFACT_DIR!, sourceId, "checkpoint.json"),
+    JSON.stringify(population.checkpoint()),
+  );
+  store.saveRun({
+    id: sourceId,
+    spec,
+    status: "completed",
+    episode: 3,
+    progress: 1,
+    createdAt: now,
+    updatedAt: now,
+  });
+  store.saveInteractionFullRun({
+    id: planId,
+    status: "paused",
+    stageIndex: 1,
+    stages: [
+      {
+        session: "A0",
+        agents: 8,
+        episodes: 3,
+        ticksPerEpisode: 60,
+        tickMs: 100,
+        seed: 42,
+        runIds: [oldId],
+      },
+      {
+        session: "A1",
+        agents: 8,
+        episodes: 3,
+        ticksPerEpisode: 60,
+        tickMs: 100,
+        seed: 42,
+        runIds: [sourceId],
+      },
+    ],
+    createdAt: now,
+    updatedAt: now,
+  });
+  const response = await post(`/phase3c/full-runs/${planId}/previous-stage`);
+  assert.equal(response.statusCode, 200);
+  for (
+    let attempt = 0;
+    attempt < 20 && store.interactionFullRun(planId)?.stageIndex !== 0;
+    attempt++
+  )
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  const plan = store.interactionFullRun(planId)!;
+  assert.equal(plan.stageIndex, 0);
+  assert.equal(plan.navigationSourceRunId, sourceId);
+  assert.deepEqual(
+    plan.stages.map((stage) => stage.runStartIndex),
+    [1, 1],
+  );
+  assert.deepEqual(
+    plan.stages.map((stage) => stage.runIds),
+    [[oldId], [sourceId]],
+  );
+  plan.status = "cancelled";
+  store.saveInteractionFullRun(plan);
 });
 
 test("combat continuation explains a missing population checkpoint", async () => {
@@ -864,10 +1255,23 @@ test("combat continuation explains a missing population checkpoint", async () =>
   const now = new Date().toISOString();
   store.saveRun({
     id,
-    spec: { ...base, stage: "pvp", combat: "C0", mode: "minecraft", component: "pipeline" },
-    status: "failed", episode: 0, progress: 0, createdAt: now, updatedAt: now,
+    spec: {
+      ...base,
+      stage: "pvp",
+      combat: "C0",
+      mode: "minecraft",
+      component: "pipeline",
+    },
+    status: "failed",
+    episode: 0,
+    progress: 0,
+    createdAt: now,
+    updatedAt: now,
   });
-  const response = await post("/phase3d/resume", { runId: id, additionalEpisodes: 8 });
+  const response = await post("/phase3d/resume", {
+    runId: id,
+    additionalEpisodes: 8,
+  });
   assert.equal(response.statusCode, 400);
   assert.match(response.body, /no population checkpoint/i);
   assert.doesNotMatch(response.body, /ENOENT/);
@@ -904,6 +1308,16 @@ test("Full Run rejects incomplete and unsafe stage sequences before launching", 
       await post("/phase3a/full-runs", {
         stages: stages.map((stage, index) =>
           index === 0 ? { ...stage, episodes: 1 } : stage,
+        ),
+      })
+    ).statusCode,
+    400,
+  );
+  assert.equal(
+    (
+      await post("/phase3a/full-runs", {
+        stages: stages.map((stage, index) =>
+          index === 3 ? { ...stage, agents: 3 } : stage,
         ),
       })
     ).statusCode,
@@ -1345,4 +1759,164 @@ test("arena preset API validates geometry, preserves submitted blueprints, and r
     (await post("/runs", { ...base, arena: DEFAULT_ARENA_SPEC })).statusCode,
     400,
   );
+});
+
+test("motor and combat stage navigation retain history and reset the target pass", async () => {
+  const now = new Date().toISOString();
+  for (const [kind, planId, runId] of [
+    [
+      "motor",
+      "00000000-0000-4000-8000-000000000431",
+      "00000000-0000-4000-8000-000000000432",
+    ],
+    [
+      "combat",
+      "00000000-0000-4000-8000-000000000441",
+      "00000000-0000-4000-8000-000000000442",
+    ],
+  ] as const) {
+    const spec = {
+      stage: kind === "motor" ? "motor" : "pvp",
+      mode: "minecraft",
+      component: "pipeline",
+      ...(kind === "motor" ? { motor: "M1" } : { combat: "C1" }),
+      agents: 8,
+      episodes: 3,
+      ticksPerEpisode: 60,
+      tickMs: 100,
+      seed: 42,
+    } as import("@mlcraft/core").RunSpec;
+    await mkdir(join(process.env.ARTIFACT_DIR!, runId), { recursive: true });
+    await writeFile(
+      join(process.env.ARTIFACT_DIR!, runId, "checkpoint.json"),
+      JSON.stringify({
+        kind: "neat-rl",
+        generation: 1,
+        resumeState: {},
+        population: Array.from({ length: 8 }, () => ({})),
+      }),
+    );
+    store.saveRun({
+      id: runId,
+      spec,
+      status: "cancelled",
+      episode: 3,
+      progress: 1,
+      createdAt: now,
+      updatedAt: now,
+    });
+    if (kind === "motor") {
+      const stage = (session: "M0" | "M1", runIds: string[]) => ({
+        session,
+        agents: 8,
+        episodes: 3,
+        ticksPerEpisode: 60,
+        tickMs: 100,
+        seed: 42,
+        backend: "mineflayer" as const,
+        minSuccessRate: 0,
+        maxAttempts: 1,
+        runIds,
+      });
+      store.saveMotorFullRun({
+        id: planId,
+        status: "paused",
+        stageIndex: 1,
+        stages: [
+          stage("M0", ["00000000-0000-4000-8000-000000000430"]),
+          stage("M1", [runId]),
+        ],
+        createdAt: now,
+        updatedAt: now,
+      });
+    } else {
+      const stage = (session: "C0" | "C1", runIds: string[]) => ({
+        session,
+        agents: 8,
+        episodes: 3,
+        ticksPerEpisode: 60,
+        tickMs: 100,
+        seed: 42,
+        startEpisode: 3,
+        runIds,
+      });
+      store.saveCombatFullRun({
+        id: planId,
+        status: "paused",
+        stageIndex: 1,
+        stages: [
+          stage("C0", ["00000000-0000-4000-8000-000000000440"]),
+          stage("C1", [runId]),
+        ],
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
+    const route = kind === "motor" ? "phase3a" : "phase3d";
+    assert.equal(
+      (await post(`/${route}/full-runs/${planId}/previous-stage`)).statusCode,
+      200,
+    );
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const plan =
+        kind === "motor"
+          ? store.motorFullRun(planId)
+          : store.combatFullRun(planId);
+      if (plan?.stageIndex === 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    if (kind === "motor") {
+      const plan = store.motorFullRun(planId)!;
+      assert.equal(plan.stageIndex, 0);
+      assert.equal(plan.navigationSourceRunId, runId);
+      assert.deepEqual(
+        plan.stages.map((stage) => stage.runStartIndex),
+        [1, 1],
+      );
+      plan.status = "cancelled";
+      store.saveMotorFullRun(plan);
+    } else {
+      const plan = store.combatFullRun(planId)!;
+      assert.equal(plan.stageIndex, 0);
+      assert.equal(plan.navigationSourceRunId, runId);
+      assert.deepEqual(
+        plan.stages.map((stage) => stage.runStartIndex),
+        [1, 1],
+      );
+      assert.deepEqual(
+        plan.stages.map((stage) => stage.startEpisode),
+        [undefined, undefined],
+      );
+      plan.status = "cancelled";
+      store.saveCombatFullRun(plan);
+    }
+  }
+});
+
+test("stage navigation leaves a run in place until a population checkpoint exists", async () => {
+  const id = "00000000-0000-4000-8000-000000000451";
+  const now = new Date().toISOString();
+  store.saveInteractionFullRun({
+    id,
+    status: "paused",
+    stageIndex: 0,
+    stages: ["A0", "A1"].map((session) => ({
+      session: session as "A0" | "A1",
+      agents: 8,
+      episodes: 3,
+      ticksPerEpisode: 60,
+      tickMs: 100,
+      seed: 42,
+      runIds: [],
+    })),
+    createdAt: now,
+    updatedAt: now,
+  });
+  const result = await post(`/phase3c/full-runs/${id}/next-stage`);
+  assert.equal(result.statusCode, 400);
+  assert.match(result.body, /no transferable population checkpoint/);
+  const plan = store.interactionFullRun(id)!;
+  assert.equal(plan.status, "paused");
+  assert.equal(plan.stageIndex, 0);
+  assert.equal(plan.pendingStageIndex, undefined);
 });

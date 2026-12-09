@@ -138,13 +138,18 @@ test("protocol catalog covers every current PLAY packet and capture excludes aut
 });
 test("first-person geometry reflects block changes, does not treat unloaded terrain as air, and capture freshness is enforced", () => {
   const bot = fixture();
+  const visited = new Set<string>();
+  let blockReads = 0;
   let wall = true;
-  bot.blockAt = ((point: Vec3) =>
-    point.z === -2 && wall
+  bot.blockAt = ((point: Vec3) => {
+    blockReads++;
+    visited.add(point.toString());
+    return point.z === -2 && wall
       ? { name: "stone", stateId: 1, shapes: [[0, 0, 0, 1, 1, 1]] }
       : point.z < -3
         ? null
-        : { name: "air", stateId: 0, shapes: [] }) as any;
+        : { name: "air", stateId: 0, shapes: [] };
+  }) as any;
   const limits = {
     ...defaultInputs.limits,
     visionWidth: 4,
@@ -154,10 +159,22 @@ test("first-person geometry reflects block changes, does not treat unloaded terr
   };
   const seen = geometryVision(bot, limits);
   assert.ok(seen.stateIds.includes(1));
+  assert.equal(
+    blockReads,
+    visited.size,
+    "rays should share block reads within a frame",
+  );
   wall = false;
+  blockReads = 0;
+  visited.clear();
   const unloaded = geometryVision(bot, limits);
   assert.ok(unloaded.valid.some((valid) => !valid));
   assert.ok(unloaded.depth.some((value) => value === null));
+  assert.equal(
+    blockReads,
+    visited.size,
+    "unloaded blocks should also be cached for one frame",
+  );
   const config: AgentInputConfig = structuredClone(defaultInputs);
   for (const c of Object.values(config.channels)) c.enabled = false;
   config.channels["vision.rgb"] = { enabled: true, intervalMs: 0 };

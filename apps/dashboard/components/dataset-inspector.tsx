@@ -1,8 +1,12 @@
 "use client";
+import { GoalWorldInputs } from "./goal-world-inputs";
+import worldFields from "../../../packages/core/src/goal-world-context.json";
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { ArrowLeft, ArrowRight, Shuffle, Copy, Check } from "lucide-react";
 import type { DatasetExamples, DatasetSplit } from "@mlcraft/core";
+import { KnownStorageInventories } from "./storage-inventories";
+import { InventoryLayoutControl } from "./inventory-layout-control";
 import {
   PlayerInventory,
   itemName,
@@ -10,15 +14,24 @@ import {
 } from "./player-inventory";
 
 const splits: DatasetSplit[] = ["train", "validation", "test", "ood_test"];
-export function DatasetInspector({ id }: { id: string }) {
-  const [split, setSplit] = useState<DatasetSplit>("train");
-  const [offset, setOffset] = useState(0);
+export function DatasetInspector({
+  id,
+  initialSplit = "train",
+  initialOffset = 0,
+}: {
+  id: string;
+  initialSplit?: DatasetSplit;
+  initialOffset?: number;
+}) {
+  const [split, setSplit] = useState<DatasetSplit>(initialSplit);
+  const [offset, setOffset] = useState(initialOffset);
   const [data, setData] = useState<DatasetExamples>();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [jump, setJump] = useState("1");
   const [slot, setSlot] = useState<number>();
   const [copied, setCopied] = useState(false);
+  const [organized, setOrganized] = useState(true);
   useEffect(() => {
     const controller = new AbortController();
     setLoading(true);
@@ -68,7 +81,12 @@ export function DatasetInspector({ id }: { id: string }) {
               : "Goal selection"}
           </p>
         </div>
-        <span className="badge">Inventory schema 2</span>
+        <span className="badge">
+          Inventory schema {example?.schema_version ?? "—"}
+        </span>
+        <Link className="run-link" href={`/datasets/${id}/analyse`}>
+          Analyse dataset →
+        </Link>
       </div>
       <section className="panel dataset-inspector-controls">
         <label>
@@ -246,7 +264,18 @@ export function DatasetInspector({ id }: { id: string }) {
               <span className="badge">Java 1.18.1</span>
             </div>
             <div className="inventory-screen">
-              <PlayerInventory value={example.inventory} onSelect={setSlot} />
+              <InventoryLayoutControl
+                organized={organized}
+                onChange={(value) => {
+                  setOrganized(value);
+                  setSlot(undefined);
+                }}
+              />
+              <PlayerInventory
+                value={example.inventory}
+                onSelect={setSlot}
+                organized={organized}
+              />
             </div>
             {slot !== undefined && (
               <div className="inventory-slot-detail" aria-live="polite">
@@ -262,6 +291,12 @@ export function DatasetInspector({ id }: { id: string }) {
               </div>
             )}
             <div className="dataset-target">
+              {example.objective && (
+                <p>
+                  Requested objective:{" "}
+                  <strong>{example.objective.replaceAll("-", " ")}</strong>
+                </p>
+              )}
               <div className="eyebrow">TEACHER'S NEXT GOAL</div>
               <h3>
                 {example.target.goal === null
@@ -284,21 +319,39 @@ export function DatasetInspector({ id }: { id: string }) {
                   {example.diagnostics.sampling_family.replaceAll("_", " ")}
                 </p>
               )}
+              {example.diagnostics.inventory_profile && (
+                <p>
+                  Inventory profile:{" "}
+                  {example.diagnostics.inventory_profile.replaceAll("_", " ")}
+                  {example.diagnostics.catalog_coverage
+                    ? " · item catalog coverage example"
+                    : ""}
+                </p>
+              )}
             </div>
+            <KnownStorageInventories
+              inventories={example.storage_inventories}
+              organized={organized}
+            />
             <div className="dataset-context">
-              {Object.entries(example.context).map(([key, value]) => (
-                <div key={key}>
-                  <span>{key.replaceAll("_", " ")}</span>
-                  <strong>
-                    {typeof value === "boolean"
-                      ? value
-                        ? "Yes"
-                        : "No"
-                      : value}
-                  </strong>
-                </div>
-              ))}
+              {Object.entries(example.context)
+                .filter(([key]) => !(key in worldFields))
+                .map(([key, value]) => (
+                  <div key={key}>
+                    <span>{key.replaceAll("_", " ")}</span>
+                    <strong>
+                      {typeof value === "boolean"
+                        ? value
+                          ? "Yes"
+                          : "No"
+                        : value}
+                    </strong>
+                  </div>
+                ))}
             </div>
+            {example.schema_version === 3 && (
+              <GoalWorldInputs context={example.context} />
+            )}
             <details className="dataset-probabilities">
               <summary>Goal probabilities and validity</summary>
               {Object.entries(example.target.probabilities).map(

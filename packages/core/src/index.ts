@@ -67,31 +67,49 @@ export type CombatSession = import("./combat.js").CombatSession;
 export type InteractionSession = import("./interaction.js").InteractionSession;
 export interface CombatFullRunStage {
   session: CombatSession;
+  duel?: boolean;
+  continuous?: boolean;
   agents: number;
+  population?: number;
   episodes: number;
   ticksPerEpisode: number;
   tickMs: number;
   seed: number;
-  /** Legacy plan fields retained for previously saved Full Runs. */
+  /** Frozen champion win rate required for automatic advancement. */
   minWinRate?: number;
   maxAttempts?: number;
   runIds: string[];
+  evaluationRunId?: string;
+  evaluationWinRate?: number;
+  /** Runs before this index belong to an earlier curriculum pass. */
+  runStartIndex?: number;
   /** Absolute episode number at which this stage begins in the transferred population. */
   startEpisode?: number;
   lastWinRate?: number;
 }
 export interface CombatFullRun {
   id: string;
+  /** The entire numbered catalog, or the legacy melee curriculum when omitted. */
+  curriculum?: "catalog";
+  /** Frozen champion win rate required for the remaining catalog mob stages. */
+  catalogMinWinRate?: number;
+  /** Full-population checkpoint used to begin the first selected stage. */
+  sourceRunId?: string;
   status: "running" | "paused" | "completed" | "failed" | "cancelled";
   stageIndex: number;
   stages: CombatFullRunStage[];
   error?: string;
   retryRequested?: boolean;
+  /** Earliest time to retry a failed ordered combat worker or evaluation. */
+  retryAt?: number;
+  pendingStageIndex?: number;
+  navigationSourceRunId?: string;
   createdAt: string;
   updatedAt: string;
 }
 export interface MotorFullRunStage {
   session: MotorSession;
+  continuous?: boolean;
   agents: number;
   episodes: number;
   ticksPerEpisode: number;
@@ -102,6 +120,8 @@ export interface MotorFullRunStage {
   minBestFitness?: number;
   maxAttempts: number;
   runIds: string[];
+  /** Runs before this index belong to an earlier curriculum pass. */
+  runStartIndex?: number;
   lastSuccessRate?: number;
   lastBestFitness?: number;
 }
@@ -112,6 +132,8 @@ export interface MotorFullRun {
   stages: MotorFullRunStage[];
   error?: string;
   retryRequested?: boolean;
+  pendingStageIndex?: number;
+  navigationSourceRunId?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -129,8 +151,35 @@ export interface MotorTerrainRun {
   createdAt: string;
   updatedAt: string;
 }
+export interface InteractionFullRun {
+  id: string;
+  status: "running" | "paused" | "completed" | "failed" | "cancelled";
+  stageIndex: number;
+  pendingStageIndex?: number;
+  navigationSourceRunId?: string;
+  stages: Array<{
+    session: InteractionSession;
+    continuous?: boolean;
+    agents: number;
+    episodes: number;
+    ticksPerEpisode: number;
+    tickMs: number;
+    seed: number;
+    runIds: string[];
+    /** Runs before this index belong to an earlier curriculum pass. */
+    runStartIndex?: number;
+  }>;
+  error?: string;
+  retryRequested?: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
 export type Component = "pipeline" | "environment" | "evaluation";
 export interface RunSpec {
+  /** Phase 3B shares the transferable motor population and controls. */
+  locomotion?: import("./locomotion.js").LocomotionSession;
+  locomotionFullRunId?: string;
+  locomotionFullRunStage?: number;
   /** Keep one connected agent idle for Phase 0 inspection. */
   preview?: boolean;
   render?: RenderSettings;
@@ -138,11 +187,24 @@ export interface RunSpec {
   backend?: string;
   inputs?: import("./inputs.js").AgentInputConfig;
   stage: StageId;
+  /** Final Full Run phase: seeded scenarios change every trial and runs roll forward until stopped. */
+  continuous?: boolean;
   motor?: MotorSession;
   combat?: CombatSession;
+  combatDuel?: boolean;
+  /** Evolutionary population, evaluated in groups of at most agents. */
+  combatPopulation?: number;
   interaction?: InteractionSession;
+  interactionResume?: string;
+  interactionTransfer?: boolean;
+  interactionFullRunId?: string;
+  interactionFullRunStage?: number;
   combatSource?: string;
+  combatBaseline?: boolean;
+  combatObjective?: "defeat" | "defend" | "retreat";
   combatResume?: string;
+  /** Resume on an equivalent trial boundary with a different batch size. */
+  combatRebatch?: boolean;
   /** Carry the complete population to the next combat curriculum session. */
   combatTransfer?: boolean;
   combatFullRunId?: string;
@@ -150,6 +212,8 @@ export interface RunSpec {
   motorSource?: string;
   /** Continue the complete NEAT state from a terminal run checkpoint. */
   motorResume?: string;
+  /** Carry the complete population to the next motor curriculum session. */
+  motorTransfer?: boolean;
   motorFullRunId?: string;
   motorFullRunStage?: number;
   /** Natural-world continuation, preserving a complete M7 NEAT population. */
@@ -243,7 +307,7 @@ export interface ArenaBlueprint {
 export interface ArenaSpec {
   blueprint: ArenaBlueprint;
   origin: ArenaPoint;
-  layout: "individual" | "shared";
+  layout: "individual" | "shared" | "paired";
   columns: number;
   gap: number;
   resetEachEpisode: boolean;
@@ -310,6 +374,13 @@ export interface PreparationState {
   error?: string;
 }
 export interface Run {
+  /** Durable restart intent. Recovery creates a new run and keeps this history. */
+  recovery?: {
+    status: "pending" | "resumed" | "blocked";
+    wasPaused: boolean;
+    replacementRunId?: string;
+    reason?: string;
+  };
   backend?: import("./backends.js").BackendSnapshot;
   id: string;
   spec: RunSpec;
@@ -429,10 +500,14 @@ export interface Metric {
     species: number;
     bestFitness: number;
     generationBestFitness: number;
+    generationMeanFitness?: number;
     population: number;
     bestWins?: number;
     generationBestWins?: number;
     heldoutPopulationMeanReward?: number;
+    behaviorNiches?: number;
+    behaviorPreserved?: number;
+    overflowImmigrants?: number;
     speciesDetails?: {
       id: number;
       size: number;
@@ -455,11 +530,36 @@ export interface Metric {
     meanWinSteps: number | null;
     kills: number;
     heldOut?: boolean;
+    evaluation?: boolean;
+    scenario?: CombatSession;
+    scenarioSeed?: number;
+    generation?: number;
+    batch?: number;
+    batches?: number;
+    scenarioIndex?: number;
+    duel?: boolean;
+    draws?: number;
+    duelMatchmaking?: "population" | "batch";
+    damageDealt?: number;
+    damageRewardWeight?: number;
+    zeroDamageTimeoutPenalty?: number;
+    zeroDamageTimeouts?: number;
+    swings?: CombatSwings;
+    timing?: CombatTrialTiming;
+    objective?: RunSpec["combatObjective"];
+    difficulty?: string;
+    ticks?: number;
+    backendRevision?: string;
+    pluginRevision?: string;
+    deaths?: number;
+    timeouts?: number;
+    partialClears?: number;
   };
   interaction?: {
     trials: number;
     successes: number;
     successRate: number;
+    meanReward?: number;
     meanDurationMs: number;
     failures: Record<string, number>;
     heldOut: boolean;
@@ -573,9 +673,9 @@ export const stages: StageDefinition[] = [
   {
     id: "interaction",
     name: "Interaction skills",
-    description: "Requested targeting and mining skills with structured outcomes.",
-    policy: "deterministic",
-    readiness: "Deterministic player-control baselines in isolated Minecraft arenas",
+    description: "Learned targeting and mining controls with structured outcomes.",
+    policy: "neat-rl",
+    readiness: "NEAT evolutionary reinforcement learning in isolated Minecraft arenas",
   },
 ];
 export interface Observation {
@@ -597,18 +697,89 @@ export interface Observation {
       creeperFuse?: number;
       creeperCharged?: boolean;
       creeperIgnited?: boolean;
+      sight?: CombatTargetSight;
     }[];
-    projectiles?: { position: ArenaPoint; velocity: ArenaPoint }[];
+    projectiles?: { position: ArenaPoint; velocity: ArenaPoint; intercept?: { ticks: number; miss: number } }[];
+    cues?: CombatCues;
+    swings?: CombatSwings;
+    clock?: {
+      sampledAtMs: number;
+      physicsTick: number;
+      lastPhysicsAtMs?: number;
+      lastOpponentUpdateMs?: number;
+    };
     selfOnFire?: boolean;
     poisoned?: boolean;
     slowed?: boolean;
     withered?: boolean;
     shieldRaised?: boolean;
     attackReady: number;
+    equippedWeapon?: string;
+    equippedArmor?: string[];
+    equippedShield?: boolean;
     confirmedHits?: number;
     itemUseTicks?: number;
     weaponLoaded?: boolean;
   };
+}
+export interface CombatTargetSight {
+  inView: boolean;
+  visible: boolean;
+  yawError: number;
+  pitchError: number;
+  facing: number;
+  weapon?: string;
+  offhand?: string;
+  shieldRaised: boolean;
+  usingItem: boolean;
+  recentSwing: boolean;
+  sprinting: boolean;
+  onGround: boolean;
+  falling: boolean;
+}
+export interface CombatCues {
+  crosshairOnTarget: boolean;
+  targetWithinReach: boolean;
+  lastSeen?: { position: ArenaPoint; ageTicks: number };
+  hitAgeTicks?: number;
+  hurtAgeTicks?: number;
+  lastAction: { forward: boolean; sprint: boolean; attack: boolean; block: boolean; use: boolean };
+  hotbar: Array<{ melee: boolean; ranged: boolean; consumable: boolean }>;
+  selectedSlot: number;
+  offhandConsumable: boolean;
+  saturation: number;
+  absorption: number;
+  effects: { speed: number; strength: number; resistance: number; regeneration: number; weakness: number; jumpBoost: number };
+}
+export interface CombatSwings {
+  attempted: number;
+  executed: number;
+  cooldown: number;
+  aim: number;
+  range: number;
+}
+export type CombatArenaOperation = "release" | number | `tick:${number}` | `stream:${number}:${string}`;
+export type CombatArenaSnapshot = {
+  cells: { alive: number; kills: number; damage: number }[];
+  serverTick?: number;
+};
+export type CombatTimingDistribution = { count: number; p50: number; p95: number; max: number };
+export interface CombatTrialTiming {
+  mode: "server-tick";
+  protocol?: "stream" | "console";
+  decisions: number;
+  simulationTicks: number;
+  lateSteps: number;
+  cadenceTicks?: CombatTimingDistribution;
+  stepTicks?: CombatTimingDistribution;
+  observationFrameAgeMs?: CombatTimingDistribution;
+  opponentUpdateAgeMs?: CombatTimingDistribution;
+  observationToActionMs?: CombatTimingDistribution;
+  actionApplyMs?: CombatTimingDistribution;
+  dispatchSpreadMs?: CombatTimingDistribution;
+  scoreRoundTripMs?: CombatTimingDistribution;
+  scoreWaitMs?: CombatTimingDistribution;
+  observationPhysicsTicks?: CombatTimingDistribution;
 }
 export interface Action {
   controls?: Partial<
@@ -619,9 +790,12 @@ export interface Action {
   >;
   look?: { yaw: number; pitch: number };
   dig?: boolean;
+  equip?: string;
   attack?: boolean;
   block?: boolean;
   use?: boolean;
+  hotbarSlot?: number;
+  consume?: "main" | "off";
 }
 export interface Transition {
   observation: import("./inputs.js").PolicyObservation;
@@ -629,8 +803,17 @@ export interface Transition {
   reward: number;
   nextObservation: import("./inputs.js").PolicyObservation;
   done: boolean;
-  /** True only for a server verified combat win while the agent survived. */
+  /** True for a verified trial success. */
   won?: boolean;
+  combatBehavior?: CombatBehavior;
+  interactionAimProgress?: number;
+}
+export interface CombatBehavior {
+  approach: number;
+  inReach: number;
+  lateral: number;
+  disengage: number;
+  engaged: boolean;
 }
 export interface Policy {
   inspectModel?(): ModelInspection | Promise<ModelInspection>;
@@ -647,6 +830,8 @@ export interface Trainer {
 export interface Environment {
   /** Execute a requested Phase 3C skill through normal client controls. */
   executeSkill?(request: import("./interaction.js").SkillRequest): Promise<import("./interaction.js").SkillResult>;
+  prepareInteraction?(request: import("./interaction.js").SkillRequest): Promise<void>;
+  inspectInteraction?(request: import("./interaction.js").SkillRequest): Promise<import("./interaction.js").InteractionTargetState>;
   /** Administrative live camera, independent of policy channel selection. */
   feed?(): Promise<import("./inputs.js").CaptureFrame | undefined>;
   /** Local client audio output control, independent of policy inputs. */
@@ -692,9 +877,9 @@ export type WorkerMessage =
     }
   | { type: "timing"; episode: number; timing: TrainingTiming }
   | { type: "arena-build"; requestId: string; arena?: ArenaSpec }
-  | { type: "arena-status"; requestId: string }
+  | { type: "arena-status"; requestId: string; operation?: CombatArenaOperation }
   | { type: "arena-spawn"; requestId: string; username: string }
-  | { type: "agent-setup"; requestId: string; username: string }
+  | { type: "agent-setup"; requestId: string; username: string; setup?: AgentSetup }
   | {
       type: "natural-spawn";
       requestId: string;

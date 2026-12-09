@@ -27,7 +27,7 @@ export const trainingPhases = [
   "Sticking point detection",
 ] as const;
 
-// Dashboard roadmap from the project notes. Only Phase 1A has a trainer.
+// Dashboard roadmap from the project notes. Some stages are implemented; others describe planned work.
 // These IDs describe planned work; they are not live-agent RunSpec stage IDs.
 export const trainingStages = [
   {
@@ -52,9 +52,9 @@ export const trainingStages = [
     name: "State-conditioned goal identification",
     icon: "book",
     description:
-      "Predict short-term progression goals from structured Minecraft state, initially through obtaining an iron pickaxe.",
+      "Predict goals across all 75 survival and postgame milestones, recipe prerequisites and storage retrieval, conditioned on the requested objective.",
     inputs:
-      "Inventory, player state, known resources, accessibility and a valid-goal mask.",
+      "Requested objective, carried inventory, separate known storage inventories, player state, observed resources and milestone evidence. Validity is applied after prediction.",
     outputs:
       "Goal scores and a preferred valid goal from a supervised state encoder and MLP.",
     evaluation:
@@ -169,7 +169,8 @@ export const trainingStages = [
     icon: "stick",
     description:
       "Train target-directed movement through nine isolated Minecraft arenas.",
-    inputs: "Target delta, velocity, yaw, pitch, on-ground state and optional local depth.",
+    inputs:
+      "Target delta, velocity, yaw, pitch, on-ground state and optional local depth.",
     outputs:
       "Forward, back, left, right, jump, sprint, yaw delta and pitch delta.",
     evaluation:
@@ -182,26 +183,26 @@ export const trainingStages = [
     name: "Locomotion",
     icon: "leather_boots",
     description:
-      "Learn to reach coordinate targets and explore unfamiliar terrain.",
+      "Train L0–L10 coordinate travel, waypoint routes, obstacles, steps, gaps, water, safe movement and exploration with NEAT.",
     inputs:
       "Player pose, nearby terrain, target coordinates and exploration requests.",
     outputs:
-      "Movement skills for travelling, obstacle handling and exploration.",
+      "Learned player movement controls, ordered route completion and exploration coverage, with transferable population checkpoints.",
     evaluation:
-      "Target success, completion time, path efficiency and falls or collisions.",
+      "Held-out route success, completion time, path efficiency, falls, collision steps, damage and explored regions.",
   },
   {
     id: "phase3c",
     phase: 3,
     code: "3C",
-    name: "Interaction skills",
+    name: "Targeting and mining",
     icon: "iron_pickaxe",
     description:
-      "Evaluate targeting and mining baselines in isolated Minecraft cells, with structured skill outcomes.",
+      "Evolve targeting and mining controls with NEAT in isolated Minecraft cells, with structured skill outcomes.",
     inputs:
       "Requested aim or mine action, target block and position, inventory tools and player pose.",
     outputs:
-      "Normal look, equip and dig controls plus a structured SkillResult with status, reason and state delta.",
+      "Learned look, tool and dig decisions plus a structured SkillResult with status, reason and state delta.",
     evaluation:
       "Target acquisition, correct-block mining, tool choice, success and failure reasons, and completion time.",
   },
@@ -218,6 +219,51 @@ export const trainingStages = [
     outputs: "Attack, defence and flee skills through normal player actions.",
     evaluation:
       "Encounter wins, kills, damage taken, population reward and evolved NEAT fitness.",
+  },
+  {
+    id: "phase3e",
+    phase: 3,
+    code: "3E",
+    name: "Crafting",
+    icon: "crafting_table",
+    description:
+      "Learn to turn available ingredients into requested items, including recipes that require a crafting table.",
+    inputs:
+      "Requested recipe and quantity, inventory counts, available crafting grid and nearby workstations.",
+    outputs:
+      "Crafting actions and a structured skill outcome with produced items, consumed ingredients, duration and failure reason.",
+    evaluation:
+      "Correct recipe and quantity, ingredient use, workstation choice, success rate and recovery from missing requirements.",
+  },
+  {
+    id: "phase3f",
+    phase: 3,
+    code: "3F",
+    name: "Placement and item use",
+    icon: "grass_block",
+    description:
+      "Learn to place requested blocks and use, equip or consume items through normal player controls.",
+    inputs:
+      "Target position and face, selected item, inventory, player pose and reachable nearby blocks.",
+    outputs:
+      "Placement, use, equip and eat actions with verified world and inventory changes.",
+    evaluation:
+      "Correct placement and orientation, valid item use, unintended changes, success rate and action cost.",
+  },
+  {
+    id: "phase3g",
+    phase: 3,
+    code: "3G",
+    name: "Containers and smelting",
+    icon: "furnace",
+    description:
+      "Learn to move items through containers and turn raw resources into useful materials with a furnace.",
+    inputs:
+      "Requested items and quantities, player and container inventories, furnace state, fuel and workstation access.",
+    outputs:
+      "Open, store, retrieve and smelt actions with verified inventory and furnace state changes.",
+    evaluation:
+      "Correct item transfers and smelting output, fuel use, missing-resource failures, completion time and recovery.",
   },
   {
     id: "phase4a",

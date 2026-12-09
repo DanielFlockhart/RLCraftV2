@@ -1,0 +1,4 @@
+# Install after installing the appropriate PyTorch build.
+datasets>=5,<6
+pycocotools>=2.0.10,<3
+Pillow>=10,<13
