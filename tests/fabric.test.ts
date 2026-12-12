@@ -28,6 +28,15 @@ const rgb = (): CaptureFrame => ({
   capturedAt: Date.now(),
   data: Buffer.from([255, 0, 0, 0, 255, 0]).toString("base64"),
 });
+const terrain = {
+  position: { x: 0, y: 72, z: 0 },
+  yaw: 0,
+  dimension: "overworld",
+  radius: 0,
+  palette: ["unknown", "air", "stone"],
+  blocks: [2],
+  heights: [71],
+};
 test("RGB feed validates dimensions, bytes, timestamps and rejects stale frames", () => {
   const frame = rgb();
   assert.deepEqual(parseRgbFrame(frame), frame);
@@ -65,6 +74,9 @@ test("administrative camera survives selected-input masking without adding polic
     async feed() {
       return frame;
     },
+    async terrain() {
+      return terrain;
+    },
     observe(tick) {
       return {
         tick,
@@ -93,6 +105,7 @@ test("administrative camera survives selected-input masking without adding polic
   const selected = selectedEnvironment(environment, inputs);
   assert.deepEqual((await selected.observe(0)).inputs!.channels, {});
   assert.deepEqual(await selected.feed!(), frame);
+  assert.deepEqual(await selected.terrain!("surface"), terrain);
 });
 test("renderer slots gate queued runs independently and agent feeds require ownership", async () => {
   const old = config.MAX_RENDER_CLIENTS;
@@ -110,6 +123,17 @@ test("renderer slots gate queued runs independently and agent feeds require owne
       const process = Object.assign(new EventEmitter(), {
         connected: true,
         send(message: any, callback?: any) {
+          if (
+            message.type === "terrain-request" &&
+            message.layer === "underground"
+          )
+            queueMicrotask(() =>
+              process.emit("message", {
+                type: "terrain",
+                requestId: message.requestId,
+                frame: terrain,
+              }),
+            );
           if (message.type === "feed-request")
             queueMicrotask(() =>
               process.emit("message", {
@@ -175,6 +199,18 @@ test("renderer slots gate queued runs independently and agent feeds require owne
       "rgb",
     );
     assert.equal(scheduler.renderClients(), 1);
+    assert.throws(
+      () => scheduler.viewTerrain(a.id, "rl_aaaaaa_0", "surface"),
+      /No connected agent/,
+    );
+    assert.deepEqual(
+      await scheduler.viewTerrain(
+        a.id,
+        `rl_${a.id.slice(0, 6)}_0`,
+        "underground",
+      ),
+      terrain,
+    );
   } finally {
     await scheduler.close();
     store.close();

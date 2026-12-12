@@ -24,7 +24,7 @@ export function Progress({ runs, online }: { runs: Run[]; online: boolean }) {
   const [query, setQuery] = useState("");
   const [kind, setKind] = useState("all");
   const [state, setState] = useState("all");
-  const [survival, setSurvival] = useState(false);
+
   useEffect(() => {
     const controller = new AbortController();
     let stopped = false;
@@ -41,7 +41,11 @@ export function Progress({ runs, online }: { runs: Run[]; online: boolean }) {
           throw new Error(
             "Progress data is unavailable. Check the control service.",
           );
-        setData(await res.json());
+        const snapshot: ProgressSnapshot = await res.json();
+        // Fail closed while an older controller finishes an ongoing run.
+        if (!controller.signal.aborted) setData(snapshot.trainingOnly ? snapshot : {
+          ...snapshot, summaries: [], tracking: { agents: 0, supported: 0, unsupported: 0 },
+        });
         setError("");
       } catch (err) {
         if (!controller.signal.aborted) setError((err as Error).message);
@@ -61,9 +65,7 @@ export function Progress({ runs, online }: { runs: Run[]; online: boolean }) {
     [data],
   );
   const reached = (id: string) =>
-    survival
-      ? (summaries.get(id)?.survivalAgents ?? 0)
-      : (summaries.get(id)?.agents ?? 0);
+    summaries.get(id)?.agents ?? 0;
   const observed =
     data?.catalog.steps.filter((step) => reached(step.id) > 0).length ?? 0;
   const displayed =
@@ -105,7 +107,7 @@ export function Progress({ runs, online }: { runs: Run[]; online: boolean }) {
         </div>
         <button
           onClick={download}
-          disabled={!data}
+          disabled={!data?.trainingOnly}
           className="progress-download"
         >
           <Download size={15} /> Download checklist & evidence
@@ -154,7 +156,7 @@ export function Progress({ runs, online }: { runs: Run[]; online: boolean }) {
             </section>
             <section className="panel progress-stat">
               <small>History scope</small>
-              <strong>{runId ? "This run" : "All runs"}</strong>
+              <strong>{runId ? "This run" : "Survival training"}</strong>
               <p>
                 First evidence persists through generations, world resets and
                 service restarts.
@@ -165,14 +167,14 @@ export function Progress({ runs, online }: { runs: Run[]; online: boolean }) {
             <label>
               Experiment/run
               <select value={runId} onChange={(e) => setRunId(e.target.value)}>
-                <option value="">Any agent · all historical runs</option>
+                <option value="">Any agent · survival training runs</option>
                 {runId && !runs.some((run) => run.id === runId) && (
                   <option value={runId}>
                     {runId.slice(0, 8)} · historical run
                   </option>
                 )}
                 {runs
-                  .filter((run) => run.spec.mode === "minecraft")
+                  .filter((run) => run.spec.mode === "minecraft" && run.spec.component === "pipeline" && run.spec.stage === "survival" && !run.spec.preview && !run.spec.arena)
                   .map((run) => (
                     <option key={run.id} value={run.id}>
                       {run.spec.stage} · {run.id.slice(0, 8)} · {run.status}
@@ -210,19 +212,13 @@ export function Progress({ runs, online }: { runs: Run[]; online: boolean }) {
                 />
               </div>
             </label>
-            <label className="progress-mode-filter">
-              <input
-                type="checkbox"
-                checked={survival}
-                onChange={(e) => setSurvival(e.target.checked)}
-              />{" "}
-              Survival/adventure evidence only
-            </label>
             <p>
-              Setup and previously earned evidence are labeled. Survival mode
-              alone does not certify an unassisted run. No progress was
-              reconstructed for old inactive agents without recorded evidence.
+              Only live survival or adventure evidence from full Minecraft survival training counts.
+              Individual skills, arenas, previews, evaluations and starting items are excluded.
             </p>
+            {!data.trainingOnly && <p className="notice" role="status">
+              History is hidden until the control service loads the training filter after its next restart.
+            </p>}
           </section>
           {data.catalog.groups.map((group) => {
             const steps = displayed.filter((step) => step.group === group.id);
@@ -246,9 +242,7 @@ export function Progress({ runs, online }: { runs: Run[]; online: boolean }) {
                   {steps.map((step) => {
                     const count = reached(step.id);
                     const summary = summaries.get(step.id);
-                    const first = survival
-                      ? summary?.firstSurvival
-                      : summary?.first;
+                    const first = summary?.first;
                     const manual =
                       step.rules.every((rule) =>
                         ["manual", "server-event"].includes(rule.kind),

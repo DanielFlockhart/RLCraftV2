@@ -87,6 +87,7 @@ export interface ProgressSnapshot {
   configuredVersion: string;
   supportedVersion: boolean;
   attributionReady: boolean;
+  trainingOnly?: boolean;
   scope: "all-runs" | "run";
   runId?: string;
   summaries: ProgressSummary[];

@@ -10,8 +10,9 @@ import type {
   PlaybackCommand,
   TrainingRules,
   ModelSnapshot,
-  AgentInputFrame,
+  AgentInputInspection,
   CaptureFrame,
+  TerrainLayer,
   BackendSnapshot,
   CombatArenaOperation,
   CombatArenaSnapshot,
@@ -29,6 +30,20 @@ import { DEFAULT_AGENT_SETUP } from "@mlcraft/core";
 import { arenaSpawn } from "../../../packages/core/src/arenas.js";
 import { agentSetupSchema } from "./agent-setup.js";
 export class Scheduler {
+ private pilotCalls=new Map<string,{run:string;finish:(m:Extract<WorkerMessage,{type:"pilot-result"}>)=>void}>();
+ pilot(id:string,username:string,pilot:import("../../../packages/core/src/interaction.js").SkillRequest){
+   const child=this.workers.get(id),run=this.store.getRun(id);
+   if(!child?.connected||run?.status!=="running"||!run.spec.preview||run.spec.backend!=="mineflayer"||this.pilotCalls.size)throw Error("Preview unavailable or pilot busy");
+   const requestId=randomUUID();
+   return new Promise<import("../../../packages/core/src/interaction.js").SkillResult>((accept,reject)=>{
+     const timer=setTimeout(()=>{this.pilotCalls.delete(requestId);reject(Error("Pilot outcome unconfirmed"))},30000);
+     this.pilotCalls.set(requestId,{run:id,finish:m=>{
+       clearTimeout(timer);this.pilotCalls.delete(requestId);
+       if(m.result)accept(m.result);else reject(Error(m.error||"Pilot unavailable"));
+     }});
+     child.send({type:"pilot-request",username,pilot,requestId},err=>{if(err)this.pilotCalls.get(requestId)?.finish({type:"pilot-result",requestId,error:err.message})});
+   });
+ }
   private soundRequests = new Map<string, {
     runId: string;
     resolve: (value: { muted: boolean }) => void;
@@ -62,12 +77,23 @@ export class Scheduler {
     string,
     {
       runId: string;
-      resolve: (frame: CaptureFrame | undefined) => void;
+      resolve: (message: Extract<WorkerMessage, { type: "feed" | "terrain" }>) => void;
       reject: (error: Error) => void;
       timer: ReturnType<typeof setTimeout>;
     }
   >();
   viewAgent(id: string, username: string): Promise<CaptureFrame | undefined> {
+    return this.requestView(id, username).then(message =>
+      message.type === "feed" ? message.frame : undefined,
+    );
+  }
+  viewTerrain(id: string, username: string, layer: TerrainLayer) {
+    return this.requestView(id, username, layer).then(message =>
+      message.type === "terrain" ? message.frame : undefined,
+    );
+  }
+  private requestView(id: string, username: string, layer?: TerrainLayer):
+    Promise<Extract<WorkerMessage, { type: "feed" | "terrain" }>> {
     if (this.feedRequests.size + this.inputRequests.size >= 64)
       throw new Error("Agent inspection request capacity exceeded");
     const child = this.workers.get(id);
@@ -89,7 +115,7 @@ export class Scheduler {
         reject(new Error("Agent feed request timed out"));
       }, 5000);
       this.feedRequests.set(requestId, { runId: id, resolve, reject, timer });
-      child.send({ type: "feed-request", requestId, username }, (error) => {
+      child.send({ type: layer ? "terrain-request" : "feed-request", requestId, username, layer }, (error) => {
         if (error) {
           clearTimeout(timer);
           this.feedRequests.delete(requestId);
@@ -116,7 +142,7 @@ export class Scheduler {
     string,
     {
       runId: string;
-      resolve: (frame: AgentInputFrame) => void;
+      resolve: (frame: AgentInputInspection) => void;
       reject: (error: Error) => void;
       timer: ReturnType<typeof setTimeout>;
     }
@@ -125,7 +151,7 @@ export class Scheduler {
     id: string,
     username: string,
     capture?: CaptureFrame,
-  ): Promise<AgentInputFrame> {
+  ): Promise<AgentInputInspection> {
     if (this.inputRequests.size >= 64)
       throw new Error(
         "Too many pending agent input requests; retry after existing requests finish",
@@ -326,6 +352,11 @@ export class Scheduler {
         const current = this.store.getRun(run.id)!;
         if (["cancelled", "interrupted"].includes(current.status) && message.type !== "models") return;
         switch (message.type) {
+          case "pilot-result": {
+            const call=this.pilotCalls.get(message.requestId);
+            if(call?.run===run.id)call.finish(message);
+            break;
+          }
           case "sound": {
             const pending = this.soundRequests.get(message.requestId);
             if (pending?.runId === run.id) {
@@ -337,6 +368,7 @@ export class Scheduler {
             }
             break;
           }
+          case "terrain":
           case "feed": {
             const pending = this.feedRequests.get(message.requestId);
             if (pending?.runId === run.id) {
@@ -344,7 +376,7 @@ export class Scheduler {
               this.feedRequests.delete(message.requestId);
               message.error
                 ? pending.reject(new Error(message.error))
-                : pending.resolve(message.frame);
+                : pending.resolve(message);
             }
             break;
           }

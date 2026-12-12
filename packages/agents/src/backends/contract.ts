@@ -23,6 +23,7 @@ export interface BackendContext {
   assetDirectory: string;
   combatBounds?: { minX: number; maxX: number; minZ: number; maxZ: number };
   combatOpponent?: string;
+  skillTrial?: boolean;
   managed: {
     applySetup(setup: AgentSetup): Promise<void>;
     moveToArena(): Promise<void>;

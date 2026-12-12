@@ -248,6 +248,43 @@ test("Progress API is authenticated, complete, filterable and rejects invalid sc
   assert.equal(empty.json().scope, "run");
   assert.deepEqual(empty.json().summaries, []);
 });
+test("Phase 3 specialists validate requests before world preparation and respect active combat plans", async () => {
+  const settings = {
+    network: "3E.1",
+    step: 0,
+    population: 8,
+    agents: 1,
+    generations: 1,
+    ticksPerEpisode: 40,
+    seed: 42,
+  };
+  assert.equal(
+    (await post("/phase3/skills", { ...settings, step: 4 })).statusCode,
+    400,
+  );
+  assert.equal(
+    (await post("/phase3/skills", { ...settings, network: "3X.7" })).statusCode,
+    400,
+  );
+  assert.equal(
+    (await post("/phase3/skills", { ...settings, evaluate: true })).statusCode,
+    400,
+  );
+  const freshCombat = await post("/phase3/skills", { ...settings, network: "3D.1" });
+  assert.equal(freshCombat.statusCode, 400);
+  assert.match(freshCombat.json().error, /general PvP checkpoint/);
+  const getPlans = store.combatFullRuns;
+  store.combatFullRuns = () => [
+    { status: "running" } as import("@mlcraft/core").CombatFullRun,
+  ];
+  try {
+    const blocked = await post("/phase3/skills", settings);
+    assert.match(blocked.json().error, /owns the server/);
+  } finally {
+    store.combatFullRuns = getPlans;
+  }
+});
+
 test("client preparation and live feed routes require authentication and valid active ownership", async () => {
   assert.equal((await app.inject({ url: "/clients" })).statusCode, 401);
   const clients = await app.inject({ url: "/clients", headers });
@@ -256,6 +293,13 @@ test("client preparation and live feed routes require authentication and valid a
   assert.equal(clients.json().maxClients, 2);
   const route =
     "/runs/11111111-1111-4111-8111-111111111111/agents/rl_111111_0/feed";
+  const terrain = route.replace("/feed", "/terrain/surface");
+  assert.equal((await app.inject({ url: terrain })).statusCode, 401);
+  assert.equal((await app.inject({ url: terrain, headers })).statusCode, 400);
+  assert.equal(
+    (await app.inject({ url: terrain.replace("surface", "other"), headers })).statusCode,
+    400,
+  );
   assert.equal((await app.inject({ url: route })).statusCode, 401);
   assert.equal((await app.inject({ url: route, headers })).statusCode, 400);
   assert.equal(
@@ -933,6 +977,19 @@ test("ordered combat curriculum starts after the selected final population check
   persisted.status = "cancelled";
   store.saveCombatFullRun(persisted);
 });
+test("the full catalog admits all 72 entries including the final mixed stage", async () => {
+  const {combatSessions,insertCombatDuels} = await import("../packages/core/src/combat.js");
+  const stages = combatSessions.map(s => ({session:s.id, agents:4, population:8, episodes:6,
+    ticksPerEpisode:240,tickMs:100,seed:43,runIds:[]}));
+  const plan = [...insertCombatDuels(stages,0,20),{...stages.at(-1)!,continuous:true}];
+  assert.equal(plan.length,72);
+  for (const [index,stage] of plan.entries()) {
+    const spec = runSchema.parse({...base,stage:"pvp",mode:"minecraft",component:"pipeline",agents:4,
+      combat:stage.session,combatDuel:stage.duel,continuous:stage.continuous,
+      combatFullRunId:"00000000-0000-4000-8000-000000000183", combatFullRunStage:index});
+    assert.equal(spec.combatFullRunStage,index);
+  }
+});
 test("ordered combat retries a failed evaluation, respects a saved 70% gate, and enters ongoing mixed combat", async () => {
   const planId = "00000000-0000-4000-8000-000000000181";
   const mobId = "00000000-0000-4000-8000-000000000182";
@@ -950,9 +1007,11 @@ test("ordered combat retries a failed evaluation, respects a saved 70% gate, and
   store.saveRun({ ...completed, id: duelId, episode: 18, spec: {
     ...spec, combatDuel: true, episodes: 18, combatFullRunStage: 1,
   } });
-  store.saveRun({ ...completed, status: "failed", id: evaluationId, episode: 8, spec: {
-    ...spec, component: "evaluation", combatSource: mobId, episodes: 8,
-  } });
+  for (const id of [mobId,continuedId,duelId]) {
+    const dir = join(process.env.ARTIFACT_DIR!,id);
+    await mkdir(dir,{recursive:true});
+    await writeFile(join(dir,"checkpoint.json"),JSON.stringify({resumeState:{hasChampion:true,diversity:{finalistSlots:[0]}}}));
+  }
   const stage = { session: "C1", agents: 4, population: 8, episodes: 6, ticksPerEpisode: 120, tickMs: 100, seed: 42 } as const;
   store.saveCombatFullRun({
     id: planId, curriculum: "catalog", catalogMinWinRate: 0.7, status: "running", stageIndex: 0, createdAt, updatedAt: createdAt,
@@ -961,16 +1020,24 @@ test("ordered combat retries a failed evaluation, respects a saved 70% gate, and
       { ...stage, duel: true, runIds: [duelId], startEpisode: 12 },
     ],
   });
-  async function saveEvaluation(id: string, lastWins: number) {
+  async function saveEvaluation(id:string, source:string, round:number,
+    panel:import("@mlcraft/core").CombatPanel, wins:number, status:"completed"|"failed"="completed") {
+    const episodes = panel.startsWith("confirm") ? 8 : 4;
+    const seed = 42 + round*7919;
+    store.saveRun({...completed,id,status,episode:episodes,spec:{
+      ...spec,component:"evaluation",combatSource:source,episodes,seed,
+      combatFullRunStage:round===3?1:0,combatCandidate:panel==="regression"?undefined:0,combatPanel:panel,
+    }});
     const artifactDir = join(process.env.ARTIFACT_DIR!, id);
     await mkdir(artifactDir, { recursive: true });
     await writeFile(join(artifactDir, "combat-trials.jsonl"),
-      Array.from({ length: 8 }, (_, index) => JSON.stringify({
-        episode: index + 1, trials: 4, wins: index === 7 ? lastWins : 3,
+      Array.from({ length: episodes }, (_, index) => JSON.stringify({
+        episode: index + 1, trials: 4, wins: Math.max(0,Math.min(4,wins-4*index)),
+        scenario:"C1",panel,scenarioSeed:seed+(index+1)*37,
       })).join("\n"));
   }
   async function waitForPlan(matches: (plan: NonNullable<ReturnType<typeof store.combatFullRun>>) => boolean) {
-    for (let attempt = 0; attempt < 100; attempt++) {
+    for (let attempt = 0; attempt < 550; attempt++) {
       const plan = store.combatFullRun(planId)!;
       if (matches(plan)) return plan;
       if (plan.status === "failed") throw new Error(plan.error);
@@ -978,8 +1045,9 @@ test("ordered combat retries a failed evaluation, respects a saved 70% gate, and
     }
     throw new Error(`Combat plan did not advance: ${JSON.stringify(store.combatFullRun(planId))}`);
   }
-  await saveEvaluation(evaluationId, 1);
-  await saveEvaluation(nextEvaluationId, 2);
+  await saveEvaluation("00000000-0000-4000-8000-000000000187",mobId,1,"screen",13);
+  await saveEvaluation("00000000-0000-4000-8000-000000000188",mobId,1,"confirmA",22);
+  await saveEvaluation(evaluationId,mobId,1,"confirmB",22,"failed");
   const retry = await waitForPlan((plan) => plan.retryAt !== undefined);
   assert.equal(retry.status, "running");
   assert.equal(retry.stageIndex, 0);
@@ -997,12 +1065,16 @@ test("ordered combat retries a failed evaluation, respects a saved 70% gate, and
   store.saveRun({ ...completed, id: continuedId, episode: 12, spec: {
     ...spec, combatResume: mobId, episodes: 12,
   } });
-  store.saveRun({ ...completed, id: nextEvaluationId, episode: 8, spec: {
-    ...spec, component: "evaluation", combatSource: continuedId, episodes: 8,
-  } });
+  await saveEvaluation("00000000-0000-4000-8000-000000000189",continuedId,2,"screen",14);
+  await saveEvaluation("00000000-0000-4000-8000-000000000190",continuedId,2,"confirmA",23);
+  await saveEvaluation(nextEvaluationId,continuedId,2,"confirmB",23);
+  await saveEvaluation("00000000-0000-4000-8000-000000000191",continuedId,3,"reference",12);
+  await saveEvaluation("00000000-0000-4000-8000-000000000192",duelId,3,"regression",9);
   const mixed = await waitForPlan((plan) => plan.stageIndex === 2);
   assert.equal(mixed.status, "running");
-  assert.equal(mixed.stages[0].evaluationRunId, nextEvaluationId);
+  assert.equal(mixed.stages[0].review?.scores.at(-1)?.runId, nextEvaluationId);
+  assert.equal(mixed.stages[0].champion?.runId,continuedId);
+  assert.equal(mixed.stages[1].review?.regressionDelta,-3/16);
   assert.equal(mixed.stages[0].evaluationWinRate, 23 / 32);
   assert.equal(mixed.stages[1].minWinRate, undefined);
   assert.equal(mixed.stages[1].evaluationRunId, undefined);

@@ -18,7 +18,7 @@ import {
   COMPATIBILITY_THRESHOLD,
   NeatPopulation,
   SPECIES_STAGNATION_GENERATIONS,
-  targetSpeciesRange,
+
   TRANSFER_COMPATIBILITY_THRESHOLD,
   validGenome,
   upgradeNeatSchema,
@@ -27,6 +27,9 @@ import {
 } from "./neat-learning.js";
 import { motorBehaviorNiche, MotorTrialBehavior, type MotorBehavior } from "./motor-diversity.js";
 
+import { combatBudget, combatSpeciesTarget } from "./neat-diversity.js";
+import { skillSessionName, networkPhase } from "../../core/src/phase3.js";
+import { skillControls, skillFeatures, skillSensors, skillSignals } from "./skill-policy.js";
 const inputNames = [
   "target_dx",
   "target_dy",
@@ -146,95 +149,227 @@ export function motorFeatures(observation: PolicyObservation): number[] {
 
 export class MotorNeat extends NeatPopulation<MotorBehavior> {
   private featureNames: string[];
+  private controlNames: string[];
+  protected override signature(trials: readonly MotorBehavior[]) {
+    const bin = (v: number) => (v <= 0 ? 0 : v < 0.1 ? 1 : v < 0.5 ? 2 : 3);
+    return trials.length === 2
+      ? trials
+          .map((t) =>
+            [t.progress, t.lateral, t.jump, t.sprintOrDig].map(bin).join(""),
+          )
+          .join("/")
+      : undefined;
+  }
+  protected override initial() {
+    const g = super.initial();
+    if (this.random() < 0.5) return g;
+    const links: [string, string, number][] = [
+      ["target_right", "yaw_delta", -4],
+      ["target_forward", "forward", 3],
+      ["target_dy", "pitch_delta", 2],
+      ["collided_horizontally", "jump", 1.5],
+    ];
+    if (this.spec.skill)
+      links.push(
+        ["yaw_error", "yaw_delta", 4],
+        ["pitch_error", "pitch_delta", 4],
+        ["in_range", "forward", -1],
+        ["aligned", "dig", 1],
+        ["aligned", "place", 1],
+        ["ready", "collect", 1],
+      );
+    const seeded = new Set<number>();
+    for (const [sensor, control, weight] of links) {
+      const from = this.featureNames.indexOf(sensor),
+        slot = this.controlNames.indexOf(control);
+      if (slot < 0 || from < 0) continue;
+      const to = this.featureNames.length + 1 + slot;
+      if (!seeded.has(to))
+        for (const e of g.connections) if (e.to === to) e.weight *= 0.04;
+      seeded.add(to);
+      const edge = g.connections.find((e) => e.from === from && e.to === to);
+      if (edge) Object.assign(edge, { enabled: true, weight });
+      else
+        g.connections.push({
+          from,
+          to,
+          innovation: this.innovation(from, to),
+          weight,
+          enabled: true,
+        });
+    }
+    return g;
+  }
   constructor(
     spec: RunSpec,
     private artifactRoot = process.env.ARTIFACT_DIR,
   ) {
-    const names = spec.interaction ? interactionInputNames : inputNames;
-    super(spec, names.length, outputNames.length, motorBehaviorNiche);
+    const names = spec.skill
+      ? [...inputNames, ...skillSensors]
+      : spec.interaction
+        ? interactionInputNames
+        : inputNames;
+    const controls = spec.skill
+      ? skillControls(spec.skill.network)
+      : outputNames;
+    super(spec, names.length, controls.length, motorBehaviorNiche);
+    this.controlNames = controls;
+    this.evolutionVersion = 3;
     this.featureNames = names;
     if (!(spec.interactionResume ?? spec.motorResume) && !spec.motorSource)
-      for (let i = 0; i < Math.max(8, spec.agents); i++)
+      for (let i = 0; i < this.trial(1).population; i++)
         this.genomes.push(this.initial());
     if (spec.interactionResume ?? spec.motorResume) {
       const root = this.artifactRoot;
       if (!root) throw new Error("Motor checkpoint directory is unavailable");
-      const checkpoint = this.upgradeCheckpoint(JSON.parse(
-        readFileSync(resolve(root, (spec.interactionResume ?? spec.motorResume)!, "checkpoint.json"), "utf8"),
-      ));
+      const checkpoint = this.upgradeCheckpoint(
+        JSON.parse(
+          readFileSync(
+            resolve(
+              root,
+              (spec.interactionResume ?? spec.motorResume)!,
+              "checkpoint.json",
+            ),
+            "utf8",
+          ),
+        ),
+      );
+      if (checkpoint.network !== this.spec.skill?.network)
+        throw new Error("Wrong skill checkpoint");
       const saved = checkpoint.resumeState;
       if (!saved) {
         this.restoreLegacyPopulation(checkpoint);
         return;
       }
       if (
-        checkpoint.kind !== "neat-rl" || saved?.version !== 1 ||
-        (checkpoint.session !== (spec.locomotion ?? spec.interaction ?? spec.motor) && !(spec.interactionTransfer ?? spec.motorTransfer)) ||
-        (checkpoint.seed !== spec.seed && !(spec.interactionTransfer ?? spec.motorTransfer)) ||
+        checkpoint.kind !== "neat-rl" ||
+        saved?.version !== 1 ||
+        (checkpoint.session !==
+          (spec.skill
+            ? skillSessionName(spec.skill)
+            : (spec.locomotion ?? spec.interaction ?? spec.motor)) &&
+          !(spec.interactionTransfer ?? spec.motorTransfer)) ||
+        (checkpoint.seed !== spec.seed &&
+          !(spec.interactionTransfer ?? spec.motorTransfer)) ||
         checkpoint.agents !== spec.agents ||
-        checkpoint.population?.length !== Math.max(8, spec.agents) ||
-        JSON.stringify(checkpoint.inputs) !== JSON.stringify(this.featureNames) ||
-        JSON.stringify(checkpoint.outputs) !== JSON.stringify(outputNames) ||
-        !Number.isSafeInteger(checkpoint.episode) || checkpoint.episode < 0 ||
-        !Number.isSafeInteger(checkpoint.generation) || checkpoint.generation < 0 ||
-        !Number.isSafeInteger(checkpoint.species) || checkpoint.species < 1 ||
+        checkpoint.population?.length !== this.trial(1).population ||
+        JSON.stringify(checkpoint.inputs) !==
+          JSON.stringify(this.featureNames) ||
+        JSON.stringify(checkpoint.outputs) !==
+          JSON.stringify(this.controlNames) ||
+        !Number.isSafeInteger(checkpoint.episode) ||
+        checkpoint.episode < 0 ||
+        !Number.isSafeInteger(checkpoint.generation) ||
+        checkpoint.generation < 0 ||
+        !Number.isSafeInteger(checkpoint.species) ||
+        checkpoint.species < 1 ||
         !Number.isFinite(checkpoint.generationBestFitness) ||
-        !Number.isSafeInteger(saved.randomState) || saved.randomState < 0 ||
-        !Number.isSafeInteger(saved.nextInnovation) || saved.nextInnovation < 1 ||
-        !Number.isSafeInteger(saved.nextNode) || saved.nextNode < 1 ||
-        !Number.isSafeInteger(saved.nextSpeciesId) || saved.nextSpeciesId < 1 ||
+        !Number.isSafeInteger(saved.randomState) ||
+        saved.randomState < 0 ||
+        !Number.isSafeInteger(saved.nextInnovation) ||
+        saved.nextInnovation < 1 ||
+        !Number.isSafeInteger(saved.nextNode) ||
+        saved.nextNode < 1 ||
+        !Number.isSafeInteger(saved.nextSpeciesId) ||
+        saved.nextSpeciesId < 1 ||
         !Number.isSafeInteger(saved.lastGlobalImproved) ||
-        (saved.evolutionVersion !== undefined && saved.evolutionVersion !== 1 && saved.evolutionVersion !== 2) ||
-        (saved.evolutionVersion === 2 &&
+        (saved.evolutionVersion !== undefined &&
+          saved.evolutionVersion !== 1 &&
+          saved.evolutionVersion !== 2 &&
+          saved.evolutionVersion !== 3) ||
+        (saved.evolutionVersion >= 2 &&
           (!Number.isFinite(saved.compatibilityThreshold) ||
-           saved.compatibilityThreshold < 0.03 || saved.compatibilityThreshold > 1.2)) ||
+            saved.compatibilityThreshold < 0.03 ||
+            saved.compatibilityThreshold > 1.2)) ||
         typeof saved.hasChampion !== "boolean" ||
-        !Array.isArray(saved.innovations) || !Array.isArray(saved.splitNodes) ||
-        !Array.isArray(saved.evaluated) || !Array.isArray(checkpoint.speciesLineages) ||
+        !Array.isArray(saved.innovations) ||
+        !Array.isArray(saved.splitNodes) ||
+        !Array.isArray(saved.evaluated) ||
+        !Array.isArray(checkpoint.speciesLineages) ||
         !Array.isArray(checkpoint.speciesHistory) ||
         checkpoint.population.some((genome: Genome) => !validGenome(genome))
-      ) throw new Error("Motor checkpoint cannot restore the complete NEAT state");
+      )
+        throw new Error(
+          "Motor checkpoint cannot restore the complete NEAT state",
+        );
       this.state = saved.randomState;
-      this.evolutionVersion = saved.evolutionVersion === 2 ? 2 : 1;
-      this.compatibilityThreshold = this.evolutionVersion === 2 &&
+      if (saved.evolutionVersion === 3) {
+        const d = saved.diversity;
+        if (
+          !d ||
+          !Array.isArray(d.archive) ||
+          !Array.isArray(d.history) ||
+          !Array.isArray(d.origins) ||
+          !Number.isSafeInteger(d.stale) ||
+          d.archive.some((a: { genome: Genome }) => !validGenome(a.genome))
+        )
+          throw new Error("Invalid skill diversity checkpoint");
+        if (spec.interactionTransfer || spec.motorTransfer) {
+          this.diversity.history = d.history;
+          this.diversity.origins = d.origins;
+          this.diversity.cohorts = d.cohorts;
+        } else this.diversity = d;
+      }
+      this.compatibilityThreshold =
+        saved.evolutionVersion >= 2 &&
         Number.isFinite(saved.compatibilityThreshold)
-        ? saved.compatibilityThreshold : COMPATIBILITY_THRESHOLD;
+          ? saved.compatibilityThreshold
+          : COMPATIBILITY_THRESHOLD;
       this.innovations = new Map(saved.innovations);
       this.splitNodes = new Map(saved.splitNodes);
       this.nextInnovation = saved.nextInnovation;
       this.nextNode = saved.nextNode;
-      this.genomes = structuredClone(checkpoint.population).map((genome: Genome) => ({
-        ...genome, wins: Number.isSafeInteger(genome.wins) ? genome.wins : 0,
-      }));
-      this.evaluated = new Map(saved.evaluated.map(
-        ([index, scenarios]: [number, number[]]) => [index, new Set(scenarios)],
-      ));
+      this.genomes = structuredClone(checkpoint.population).map(
+        (genome: Genome) => ({
+          ...genome,
+          wins: Number.isSafeInteger(genome.wins) ? genome.wins : 0,
+        }),
+      );
+      this.evaluated = new Map(
+        saved.evaluated.map(([index, scenarios]: [number, number[]]) => [
+          index,
+          new Set(scenarios),
+        ]),
+      );
       this.heldoutRewards = new Map(saved.heldoutRewards ?? []);
       this.trainingBehaviors = new Map(saved.trainingBehaviors ?? []);
       this.behaviorNiches = Number(checkpoint.behaviorNiches) || 0;
       this.behaviorPreserved = Number(checkpoint.behaviorPreserved) || 0;
       this.overflowImmigrants = Number(checkpoint.overflowImmigrants) || 0;
-      this.heldoutPopulationMeanReward = Number(saved.heldoutPopulationMeanReward) || 0;
+      this.heldoutPopulationMeanReward =
+        Number(saved.heldoutPopulationMeanReward) || 0;
       this.trialWins = new Set(saved.trialWins ?? []);
       this.episode = checkpoint.episode;
       this.generation = checkpoint.generation;
       this.species = checkpoint.species;
       this.generationBestFitness = checkpoint.generationBestFitness;
-      this.generationMeanFitness = Number(checkpoint.generationMeanFitness) || 0;
+      this.generationMeanFitness =
+        Number(checkpoint.generationMeanFitness) || 0;
       this.generationBestWins = Number(checkpoint.generationBestWins) || 0;
       this.nextSpeciesId = saved.nextSpeciesId;
       this.lastGlobalImproved = saved.lastGlobalImproved;
-      this.lineages = structuredClone(checkpoint.speciesLineages).map((lineage: SpeciesLineage) => ({
-        ...lineage,
-        bestWins: Number.isSafeInteger(lineage.bestWins) ? lineage.bestWins : -1,
-        representative: { ...lineage.representative, wins: Number(lineage.representative.wins) || 0 },
-      }));
+      this.lineages = structuredClone(checkpoint.speciesLineages).map(
+        (lineage: SpeciesLineage) => ({
+          ...lineage,
+          bestWins: Number.isSafeInteger(lineage.bestWins)
+            ? lineage.bestWins
+            : -1,
+          representative: {
+            ...lineage.representative,
+            wins: Number(lineage.representative.wins) || 0,
+          },
+        }),
+      );
       this.history = structuredClone(checkpoint.speciesHistory);
-      this.champion = saved.hasChampion && checkpoint.champion
-        ? { ...structuredClone(checkpoint.champion), wins: Number(checkpoint.champion.wins) || 0 }
-        : undefined;
+      this.champion =
+        saved.hasChampion && checkpoint.champion
+          ? {
+              ...structuredClone(checkpoint.champion),
+              wins: Number(checkpoint.champion.wins) || 0,
+            }
+          : undefined;
       if (spec.interactionTransfer ?? spec.motorTransfer) {
-        this.episode = this.generation * motorTrialPlan(1, spec.agents).episodesPerEvolution;
+        this.episode = this.generation * this.trial(1).episodesPerEvolution;
         this.evaluated.clear();
         this.trialWins.clear();
         this.heldoutRewards.clear();
@@ -243,7 +378,10 @@ export class MotorNeat extends NeatPopulation<MotorBehavior> {
         this.behaviorPreserved = 0;
         this.overflowImmigrants = 0;
         this.heldoutPopulationMeanReward = 0;
-        this.genomes.forEach((genome) => { genome.fitness = 0; genome.wins = 0; });
+        this.genomes.forEach((genome) => {
+          genome.fitness = 0;
+          genome.wins = 0;
+        });
         this.champion = undefined;
         this.generationBestFitness = 0;
         this.generationMeanFitness = 0;
@@ -260,12 +398,16 @@ export class MotorNeat extends NeatPopulation<MotorBehavior> {
     if (spec.motorSource) {
       const root = this.artifactRoot;
       if (!root) throw new Error("Motor checkpoint directory is unavailable");
-      const checkpoint = this.upgradeCheckpoint(JSON.parse(
-        readFileSync(
-          resolve(root, spec.motorSource, "checkpoint.json"),
-          "utf8",
+      const checkpoint = this.upgradeCheckpoint(
+        JSON.parse(
+          readFileSync(
+            resolve(root, spec.motorSource, "checkpoint.json"),
+            "utf8",
+          ),
         ),
-      ));
+      );
+      if (checkpoint.network !== this.spec.skill?.network)
+        throw new Error("Wrong skill checkpoint");
       const legacyInputs =
         JSON.stringify(checkpoint.inputs) ===
         JSON.stringify(this.featureNames.slice(0, -1));
@@ -274,8 +416,9 @@ export class MotorNeat extends NeatPopulation<MotorBehavior> {
         !Array.isArray(checkpoint.champion?.nodes) ||
         !Array.isArray(checkpoint.champion?.connections) ||
         (!legacyInputs &&
-          JSON.stringify(checkpoint.inputs) !== JSON.stringify(this.featureNames)) ||
-        JSON.stringify(checkpoint.outputs) !== JSON.stringify(outputNames)
+          JSON.stringify(checkpoint.inputs) !==
+            JSON.stringify(this.featureNames)) ||
+        JSON.stringify(checkpoint.outputs) !== JSON.stringify(this.controlNames)
       )
         throw new Error("Motor source checkpoint is incompatible");
       const original = checkpoint.champion as Genome;
@@ -319,45 +462,65 @@ export class MotorNeat extends NeatPopulation<MotorBehavior> {
         this.compatibilityThreshold = TRANSFER_COMPATIBILITY_THRESHOLD;
       const { population } = this.trial(1);
       this.genomes = Array.from({ length: population }, (_, index) => {
-        if (spec.component !== "evaluation" &&
-            index >= Math.ceil(population * 0.75))
+        if (
+          spec.component !== "evaluation" &&
+          index >= Math.ceil(population * 0.75)
+        )
           return this.initial();
         const genome = this.copy(source);
         if (index && spec.component !== "evaluation") this.mutate(genome);
         return genome;
       });
       if (spec.component === "evaluation")
-        this.champion = { ...this.copy(source), fitness: source.fitness, wins: source.wins };
+        this.champion = {
+          ...this.copy(source),
+          fitness: source.fitness,
+          wins: source.wins,
+        };
     }
   }
   private upgradeCheckpoint(checkpoint: unknown) {
-    return upgradeNeatSchema(checkpoint, this.featureNames, outputNames);
+    return upgradeNeatSchema(checkpoint, this.featureNames, this.controlNames);
   }
   private restoreLegacyPopulation(checkpoint: any) {
-    this.evolutionVersion = 1;
+    this.evolutionVersion = 3;
     this.compatibilityThreshold = COMPATIBILITY_THRESHOLD;
-    const legacyInputs = JSON.stringify(checkpoint.inputs) ===
+    if (checkpoint.network !== this.spec.skill?.network)
+      throw new Error("Wrong skill checkpoint");
+    const legacyInputs =
+      JSON.stringify(checkpoint.inputs) ===
       JSON.stringify(this.featureNames.slice(0, -1));
-    if (checkpoint.kind !== "neat-rl" || checkpoint.session !== this.spec.motor ||
-        checkpoint.seed !== this.spec.seed ||
-        (!legacyInputs && JSON.stringify(checkpoint.inputs) !== JSON.stringify(this.featureNames)) ||
-        JSON.stringify(checkpoint.outputs) !== JSON.stringify(outputNames) ||
-        !Number.isSafeInteger(checkpoint.generation) || checkpoint.generation < 0 ||
-        !Array.isArray(checkpoint.population) ||
-        checkpoint.population.length !== Math.max(8, this.spec.agents) ||
-        checkpoint.population.some((genome: Genome) =>
-          !Array.isArray(genome.nodes) || !Array.isArray(genome.connections)) ||
-        !Array.isArray(checkpoint.speciesLineages) ||
-        !Array.isArray(checkpoint.speciesHistory))
+    if (
+      checkpoint.kind !== "neat-rl" ||
+      checkpoint.session !== this.spec.motor ||
+      checkpoint.seed !== this.spec.seed ||
+      (!legacyInputs &&
+        JSON.stringify(checkpoint.inputs) !==
+          JSON.stringify(this.featureNames)) ||
+      JSON.stringify(checkpoint.outputs) !==
+        JSON.stringify(this.controlNames) ||
+      !Number.isSafeInteger(checkpoint.generation) ||
+      checkpoint.generation < 0 ||
+      !Array.isArray(checkpoint.population) ||
+      checkpoint.population.length !== Math.max(8, this.spec.agents) ||
+      checkpoint.population.some(
+        (genome: Genome) =>
+          !Array.isArray(genome.nodes) || !Array.isArray(genome.connections),
+      ) ||
+      !Array.isArray(checkpoint.speciesLineages) ||
+      !Array.isArray(checkpoint.speciesHistory)
+    )
       throw new Error("Legacy checkpoint has no compatible full population");
-    const remap = (id: number) => legacyInputs && id >= this.featureNames.length - 1
-      ? id + 1 : id;
+    const remap = (id: number) =>
+      legacyInputs && id >= this.featureNames.length - 1 ? id + 1 : id;
     const convert = (genome: Genome): Genome => ({
       fitness: 0,
       wins: 0,
       nodes: [
         ...genome.nodes.map((node) => ({ ...node, id: remap(node.id) })),
-        ...(legacyInputs ? [{ id: this.featureNames.length - 1, depth: 0 }] : []),
+        ...(legacyInputs
+          ? [{ id: this.featureNames.length - 1, depth: 0 }]
+          : []),
       ],
       connections: genome.connections.map((connection) => ({
         ...connection,
@@ -366,26 +529,38 @@ export class MotorNeat extends NeatPopulation<MotorBehavior> {
       })),
     });
     this.genomes = checkpoint.population.map(convert);
-    this.champion = checkpoint.generation > 0 && checkpoint.champion
-      ? { ...convert(checkpoint.champion), fitness: checkpoint.champion.fitness, wins: Number(checkpoint.champion.wins) || 0 }
-      : undefined;
-    this.lineages = checkpoint.speciesLineages.map((lineage: SpeciesLineage) => ({
-      ...lineage,
-      bestWins: -1,
-      representative: convert(lineage.representative),
-    }));
+    this.champion =
+      checkpoint.generation > 0 && checkpoint.champion
+        ? {
+            ...convert(checkpoint.champion),
+            fitness: checkpoint.champion.fitness,
+            wins: Number(checkpoint.champion.wins) || 0,
+          }
+        : undefined;
+    this.lineages = checkpoint.speciesLineages.map(
+      (lineage: SpeciesLineage) => ({
+        ...lineage,
+        bestWins: -1,
+        representative: convert(lineage.representative),
+      }),
+    );
     this.history = structuredClone(checkpoint.speciesHistory);
     this.generation = checkpoint.generation;
-    this.episode = this.generation * motorTrialPlan(1, this.spec.agents).episodesPerEvolution;
+    this.episode =
+      this.generation *
+      motorTrialPlan(1, this.spec.agents).episodesPerEvolution;
     this.species = Math.max(1, this.lineages.length);
     this.generationBestFitness = Number(checkpoint.generationBestFitness) || 0;
     this.nextSpeciesId = Math.max(
       1,
       ...this.lineages.map((lineage) => lineage.id + 1),
-      ...this.history.flatMap((entry) => entry.species.map((species) => species.id + 1)),
+      ...this.history.flatMap((entry) =>
+        entry.species.map((species) => species.id + 1),
+      ),
     );
     this.lastGlobalImproved = this.champion ? this.generation : 0;
-    this.state = (this.spec.seed ^ Math.imul(this.generation + 1, 0x9e3779b9)) >>> 0;
+    this.state =
+      (this.spec.seed ^ Math.imul(this.generation + 1, 0x9e3779b9)) >>> 0;
     const graphs = [
       ...this.genomes,
       ...this.lineages.map((lineage) => lineage.representative),
@@ -395,29 +570,66 @@ export class MotorNeat extends NeatPopulation<MotorBehavior> {
       for (const node of genome.nodes)
         this.nextNode = Math.max(this.nextNode, node.id + 1);
       for (const connection of genome.connections) {
-        this.nextInnovation = Math.max(this.nextInnovation, connection.innovation + 1);
-        this.innovations.set(`${connection.from}:${connection.to}`, connection.innovation);
+        this.nextInnovation = Math.max(
+          this.nextInnovation,
+          connection.innovation + 1,
+        );
+        this.innovations.set(
+          `${connection.from}:${connection.to}`,
+          connection.innovation,
+        );
       }
     }
     // Legacy checkpoints omitted the split registry. Recover splits still
     // represented in a genome; extinct splits receive new innovations later.
     for (const genome of graphs)
-      for (const connection of genome.connections.filter((edge) => !edge.enabled)) {
-        const split = genome.nodes.find((node) =>
-          node.id >= this.featureNames.length + 1 + outputNames.length &&
-          genome.connections.some((edge) => edge.from === connection.from && edge.to === node.id) &&
-          genome.connections.some((edge) => edge.from === node.id && edge.to === connection.to));
+      for (const connection of genome.connections.filter(
+        (edge) => !edge.enabled,
+      )) {
+        const split = genome.nodes.find(
+          (node) =>
+            node.id >=
+              this.featureNames.length + 1 + this.controlNames.length &&
+            genome.connections.some(
+              (edge) => edge.from === connection.from && edge.to === node.id,
+            ) &&
+            genome.connections.some(
+              (edge) => edge.from === node.id && edge.to === connection.to,
+            ),
+        );
         if (split) this.splitNodes.set(connection.innovation, split.id);
       }
   }
   protected trial(episode: number) {
-    return motorTrialPlan(episode, this.spec.agents);
+    return motorTrialPlan(
+      episode,
+      this.spec.agents,
+      this.spec.skill?.population,
+    );
   }
   act(index: number, observation: PolicyObservation): Action {
-    const output = this.activate(index, () => motorFeatures(observation));
+    const skill = this.spec.skill;
+    const output = this.activate(
+      index,
+      observation.tick,
+      this.featureNames,
+      () =>
+        skill
+          ? [...motorFeatures(observation), ...skillFeatures(observation)]
+          : motorFeatures(observation),
+    );
+    if (skill && output)
+      return skillSignals(
+        skill.network,
+        observation,
+        this.controlNames,
+        output,
+      );
     if (!output) return {};
-    const sneak = this.spec.stage === "interaction"
-      ? output[8] > 0 : output[8] > 0.5 && output[8] > output[5];
+    const sneak =
+      this.spec.stage === "interaction"
+        ? output[8] > 0
+        : output[8] > 0.5 && output[8] > output[5];
     const controls = {
       forward: output[0] > 0,
       back: output[1] > 0 && output[0] <= 0,
@@ -445,13 +657,23 @@ export class MotorNeat extends NeatPopulation<MotorBehavior> {
     const state = this.checkpointState();
     return {
       kind: "neat-rl",
-      session: this.spec.locomotion ?? this.spec.interaction ?? this.spec.motor,
-      ...(this.spec.locomotion ? { roadmapStage: "phase3b", locomotion: this.spec.locomotion } : {}),
+      ...(this.spec.skill
+        ? {
+            roadmapStage: networkPhase(this.spec.skill.network),
+            network: this.spec.skill.network,
+          }
+        : {}),
+      session: this.spec.skill
+        ? skillSessionName(this.spec.skill)
+        : (this.spec.locomotion ?? this.spec.interaction ?? this.spec.motor),
+      ...(this.spec.locomotion
+        ? { roadmapStage: "phase3b", locomotion: this.spec.locomotion }
+        : {}),
       sourceRunId: this.spec.motorSource,
       resumeRunId: this.spec.interactionResume ?? this.spec.motorResume,
       ...state,
       inputs: this.featureNames,
-      outputs: outputNames,
+      outputs: this.controlNames,
       resumeState: { ...state.resumeState, trialWins: [...this.trialWins] },
     };
   }
@@ -464,11 +686,20 @@ export class MotorNeat extends NeatPopulation<MotorBehavior> {
       candidate !== undefined
         ? this.genomes[candidate]
         : (this.champion ?? this.genomes[0]);
-    const { hyperparameters, ...topology } = this.inspectTopology(genome, this.featureNames, outputNames);
+    const { hyperparameters, ...topology } = this.inspectTopology(
+      genome,
+      this.featureNames,
+      this.controlNames,
+    );
     const trial = this.trial(1);
     return {
-      implementation:
-        role === "policy" ? "MotorNeatPolicy" : "MotorNeatEvolution",
+      implementation: this.spec.skill
+        ? role === "policy"
+          ? "SkillNeatPolicy"
+          : "SkillNeatEvolution"
+        : role === "policy"
+          ? "MotorNeatPolicy"
+          : "MotorNeatEvolution",
       framework: "TypeScript",
       status: "ready",
       ...topology,
@@ -476,7 +707,18 @@ export class MotorNeat extends NeatPopulation<MotorBehavior> {
         ...hyperparameters,
         algorithm: "NEAT evolutionary reinforcement learning",
         ...(this.spec.locomotion ? { roadmapStage: "phase3b" } : {}),
-        session: this.spec.locomotion ?? this.spec.interaction ?? this.spec.motor ?? "M0",
+        ...(this.spec.skill
+          ? {
+              roadmapStage: networkPhase(this.spec.skill.network),
+              network: this.spec.skill.network,
+            }
+          : {}),
+        session: this.spec.skill
+          ? skillSessionName(this.spec.skill)
+          : (this.spec.locomotion ??
+            this.spec.interaction ??
+            this.spec.motor ??
+            "M0"),
         population: this.genomes.length,
         generation: this.generation,
         species: this.species,
@@ -501,11 +743,13 @@ export class MotorNeat extends NeatPopulation<MotorBehavior> {
         batchesPerScenario: trial.batches,
         episodesPerEvolution: trial.episodesPerEvolution,
         compatibilityThreshold: this.compatibilityThreshold,
-        targetSpecies: targetSpeciesRange(this.genomes.length),
+        targetSpecies: combatSpeciesTarget(this.genomes.length),
         preservedSpeciesCap: Math.floor(this.genomes.length / 2),
         evolutionVersion: this.evolutionVersion,
-        immigrantGenomesPerEvolution: this.evolutionVersion === 2
-          ? Math.max(1, Math.floor(this.genomes.length * 0.1)) : 0,
+        immigrantGenomesPerEvolution: combatBudget(this.genomes.length).fresh,
+        architectureCells: this.diversity.archive.length,
+        generationsWithoutImprovement: this.diversity.stale,
+        allocation: combatBudget(this.genomes.length),
         speciesStagnationGenerations: SPECIES_STAGNATION_GENERATIONS,
         bestFitness: this.champion?.fitness ?? 0,
         bestSuccesses: this.champion?.wins ?? 0,
@@ -524,6 +768,9 @@ export class MotorPolicy implements Policy {
   }
   async act(observation: PolicyObservation) {
     return this.population.act(this.index, observation);
+  }
+  inspectInputs() {
+    return this.population.inspectInputs(this.index);
   }
   inspectModel() {
     return this.population.inspect("policy", this.index);

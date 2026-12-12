@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { CombatFullRun, CombatSession, Metric, Run } from "@mlcraft/core";
 import { combatSessions, combatSetup, combatTrialPlan, MAX_COMBAT_POPULATION } from "../../../packages/core/src/combat";
 import { summarizeCombatFitness, type CombatFitnessSegment } from "../../../packages/core/src/combat-fitness";
@@ -100,14 +100,14 @@ export function CombatTraining({
   act: (path: string, body?: unknown) => Promise<unknown>;
   maxAgents: number;
 }) {
-  const combatRuns = runs.filter((run) => run.spec.stage === "pvp");
+  const combatRuns = runs.filter((run) => run.spec.stage === "pvp" && !run.spec.skill);
   const current = combatRuns.find((run) =>
     ["running", "queued", "paused", "pausing"].includes(run.status),
   );
   const otherMinecraftActive = runs.some(
     (run) =>
       run.spec.mode === "minecraft" &&
-      run.spec.stage !== "pvp" &&
+      (run.spec.stage !== "pvp" || !!run.spec.skill) &&
       ["running", "queued", "paused", "pausing"].includes(run.status),
   );
   const [world, setWorld] = useState<WorldStatus>();
@@ -155,6 +155,9 @@ export function CombatTraining({
   const historyKey = [...historyIds].reverse().join(",");
   const selectedHistory = history?.key === historyKey ? history : undefined;
   const { trials, evolutions, episodes: episodesHistory } = selectedHistory ?? emptyHistory;
+  const trialWinRate = useMemo(() => neatChartSeries(
+    trials, "Trial", (row) => row.episode, (row) => row.winRate * 100, undefined, (row) => row.trials,
+  ), [trials]);
   const lastTimedTrial = trials.findLast((row) => row.timing);
   const combatTiming = lastTimedTrial?.timing;
   const stageFitness = performanceStage === undefined ? undefined : performancePlanFitness?.stages[performanceStage];
@@ -556,9 +559,9 @@ export function CombatTraining({
                 : terminal.has(selected.status)}
             />
           )}
-          <NeatTrainingCharts
+          <NeatTrainingCharts condenseReward
             outcome={{ name: "win", description: "Agents that won in each trial episode",
-              series: neatChartSeries(trials, "Trial", (row) => row.episode, (row) => row.winRate * 100) }}
+              series: trialWinRate, overviewLabel: "Share of agents that won" }}
             reward={neatChartSeries(episodesHistory, "Trial", (row) => row.episode, (row) => row.reward)}
             fitness={neatChartSeries(evolutions, "Generation", (row) => row.generation,
               (row) => row.generationBestFitness ?? row.bestFitness)}

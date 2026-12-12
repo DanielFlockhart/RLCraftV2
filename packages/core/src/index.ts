@@ -28,6 +28,7 @@ export type {
   AgentInputConfig,
   InputSample,
   AgentInputFrame,
+  AgentInputInspection,
   PolicyObservation,
   CaptureFrame,
 } from "./inputs.js";
@@ -54,6 +55,7 @@ export function isViewerUsername(
   );
 }
 export type StageId =
+  | "skill"
   | "movement"
   | "motor"
   | "interaction"
@@ -65,7 +67,37 @@ export type MotorSession =
   "M0" | "M1" | "M2" | "M3" | "M4" | "M5" | "M6" | "M7" | "M8";
 export type CombatSession = import("./combat.js").CombatSession;
 export type InteractionSession = import("./interaction.js").InteractionSession;
+export type CombatPanel = "screen" | "confirmA" | "confirmB" | "reference" | "regression";
+export interface CombatChampion {
+  runId: string;
+  slot?: number;
+  session: CombatSession;
+}
+export interface CombatPanelScore {
+  panel: CombatPanel;
+  runId: string;
+  slot?: number;
+  wins: number;
+  trials: number;
+  layouts: number;
+}
+export interface CombatReview {
+  source: string;
+  round: number;
+  candidates: number[];
+  selected?: number;
+  prior?: CombatChampion;
+  scores: CombatPanelScore[];
+  interval?: [number, number];
+  spread?: number;
+  regressionDelta?: number;
+  passed?: boolean;
+  complete?: boolean;
+}
 export interface CombatFullRunStage {
+  review?: CombatReview;
+  champion?: CombatChampion;
+  duelProgress?: { generations: number; contact: number; decisive: number; improving: boolean; stopped: boolean };
   session: CombatSession;
   duel?: boolean;
   continuous?: boolean;
@@ -93,6 +125,8 @@ export interface CombatFullRun {
   curriculum?: "catalog";
   /** Frozen champion win rate required for the remaining catalog mob stages. */
   catalogMinWinRate?: number;
+  reviewCounter?: number;
+  champions?: CombatChampion[];
   /** Full-population checkpoint used to begin the first selected stage. */
   sourceRunId?: string;
   status: "running" | "paused" | "completed" | "failed" | "cancelled";
@@ -176,6 +210,8 @@ export interface InteractionFullRun {
 }
 export type Component = "pipeline" | "environment" | "evaluation";
 export interface RunSpec {
+  curriculum?: import("./curriculum.js").Assignment;
+  skill?: import("./phase3.js").SkillSession;
   /** Phase 3B shares the transferable motor population and controls. */
   locomotion?: import("./locomotion.js").LocomotionSession;
   locomotionFullRunId?: string;
@@ -200,6 +236,10 @@ export interface RunSpec {
   interactionFullRunId?: string;
   interactionFullRunStage?: number;
   combatSource?: string;
+  combatCandidate?: number;
+  combatPanel?: CombatPanel;
+  combatRecall?: CombatChampion;
+  combatMirroredFrom?: number;
   combatBaseline?: boolean;
   combatObjective?: "defeat" | "defend" | "retreat";
   combatResume?: string;
@@ -540,6 +580,10 @@ export interface Metric {
     duel?: boolean;
     draws?: number;
     duelMatchmaking?: "population" | "batch";
+    panel?: CombatPanel;
+    mirrored?: boolean;
+    damagingTrials?: number;
+    skillBonus?: number;
     damageDealt?: number;
     damageRewardWeight?: number;
     zeroDamageTimeoutPenalty?: number;
@@ -626,6 +670,7 @@ export interface StageDefinition {
   readiness: string;
 }
 export const stages: StageDefinition[] = [
+  {id:"skill",name:"Phase 3 specialists",description:"Goal-conditioned player skills in individual arenas.",policy:"neat-rl",readiness:"Phase 3 training sessions"},
   {
     id: "movement",
     name: "Movement",
@@ -725,6 +770,8 @@ export interface Observation {
 export interface CombatTargetSight {
   inView: boolean;
   visible: boolean;
+  /** Eye-to-centre elevation before subtracting camera pitch, in radians. */
+  elevation?: number;
   yawError: number;
   pitchError: number;
   facing: number;
@@ -782,6 +829,7 @@ export interface CombatTrialTiming {
   observationPhysicsTicks?: CombatTimingDistribution;
 }
 export interface Action {
+  operation?: import("./phase3.js").Operation;
   controls?: Partial<
     Record<
       "forward" | "back" | "left" | "right" | "jump" | "sprint" | "sneak",
@@ -809,6 +857,9 @@ export interface Transition {
   interactionAimProgress?: number;
 }
 export interface CombatBehavior {
+  tracking?: number;
+  aligned?: number;
+  hits?: number;
   approach: number;
   inReach: number;
   lateral: number;
@@ -816,6 +867,7 @@ export interface CombatBehavior {
   engaged: boolean;
 }
 export interface Policy {
+  inspectInputs?(): import("./inputs.js").AgentInputInspection["networkInputs"];
   inspectModel?(): ModelInspection | Promise<ModelInspection>;
   reset(seed: number): Promise<void>;
   act(observation: import("./inputs.js").PolicyObservation): Promise<Action>;
@@ -827,8 +879,22 @@ export interface Trainer {
   endEpisode(episode: number): Promise<Record<string, number>>;
   checkpoint(): Promise<Record<string, unknown>>;
 }
+export type TerrainLayer = "surface" | "underground";
+/** Dashboard only. Row-major, starting at the north-west corner of the square.
+ * Palette index 0 means unloaded, 1 means a loaded column with no floor. */
+export interface TerrainFrame {
+  position: ArenaPoint;
+  yaw: number;
+  dimension: string;
+  radius: number;
+  palette: string[];
+  blocks: number[];
+  heights: number[];
+}
 export interface Environment {
+  terrain?(layer: TerrainLayer): Promise<TerrainFrame | undefined>;
   /** Execute a requested Phase 3C skill through normal client controls. */
+  createSkillTrial?(fixture: import("./phase3.js").SkillFixture, index: number): Promise<import("./phase3.js").SkillTrial>;
   executeSkill?(request: import("./interaction.js").SkillRequest): Promise<import("./interaction.js").SkillResult>;
   prepareInteraction?(request: import("./interaction.js").SkillRequest): Promise<void>;
   inspectInteraction?(request: import("./interaction.js").SkillRequest): Promise<import("./interaction.js").InteractionTargetState>;
@@ -850,6 +916,8 @@ export interface Environment {
   respawn?(): Promise<void>;
 }
 export type WorkerMessage =
+  | { type: "terrain"; requestId: string; frame?: TerrainFrame; error?: string }
+ | {type:"pilot-result"; requestId:string; result?:import("./interaction.js").SkillResult;error?:string}
   | {
       type: "feed";
       requestId: string;
@@ -865,7 +933,7 @@ export type WorkerMessage =
   | {
       type: "observation";
       requestId: string;
-      frame?: import("./inputs.js").AgentInputFrame;
+      frame?: import("./inputs.js").AgentInputInspection;
       error?: string;
     }
   | { type: "models"; snapshot: ModelSnapshot }
@@ -966,3 +1034,5 @@ export type {
   GoalModelSnapshot,
   GoalPrediction,
 } from "./goal-models.js";
+export { liveGoalInput, progressionWorldContext } from "./live-goal.ts";
+export type { GoalValidation, GoalMemory } from "./goal-models.js";

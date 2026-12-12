@@ -15,6 +15,7 @@ export function selectedEnvironment(
   descriptor?: BackendDescriptor,
 ): Environment {
   return {
+    ...(environment.terrain ? { terrain: environment.terrain.bind(environment) } : {}),
     ...(environment.feed ? { feed: () => environment.feed!() } : {}),
     ...(environment.sound ? { sound: (muted?: boolean) => environment.sound!(muted) } : {}),
     ...(environment.watchProgress
@@ -24,6 +25,7 @@ export function selectedEnvironment(
           ) => environment.watchProgress!(listener),
         }
       : {}),
+    ...(environment.createSkillTrial ? {createSkillTrial: environment.createSkillTrial.bind(environment)} : {}),
     ...(environment.executeSkill
       ? { executeSkill: (request: Parameters<NonNullable<Environment["executeSkill"]>>[0]) => environment.executeSkill!(request) }
       : {}),

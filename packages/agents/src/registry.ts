@@ -33,6 +33,7 @@ const motor: TrainingPlugin = {
     return new MotorPolicy(motorPopulation, Number(agentId.slice(agentId.lastIndexOf("_") + 1)));
   },
 };
+const specialists = new WeakMap<RunSpec, MotorNeat>();
 let combatPopulation: CombatNeat | undefined;
 const combat: TrainingPlugin = {
   createTrainer: (spec) => {
@@ -49,6 +50,23 @@ const combat: TrainingPlugin = {
  * The control service, dashboard and run lifecycle need no changes.
  */
 export const trainingPlugins: Record<StageId, TrainingPlugin> = {
+  skill: {
+    createTrainer(spec) {
+      const population = new MotorNeat({
+        ...spec,
+        motorResume: spec.skill?.resume,
+        motorTransfer: spec.skill?.transfer,
+        motorSource: spec.skill?.source,
+      });
+      specialists.set(spec, population);
+      return new MotorTrainer(population);
+    },
+    createPolicy(agentId, spec) {
+      const population = specialists.get(spec);
+      if (!population) throw new Error("Skill trainer must initialize before policies");
+      return new MotorPolicy(population, Number(agentId.slice(agentId.lastIndexOf("_") + 1)));
+    },
+  },
   movement: placeholder,
   motor,
   interaction,

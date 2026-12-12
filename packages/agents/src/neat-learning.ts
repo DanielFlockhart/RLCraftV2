@@ -5,6 +5,8 @@ import {
 } from "../../core/src/motor.js";
 import { MAX_INSPECTION_EDGES } from "./inspection.js";
 
+import { combatSpeciesTarget, emptyDiversity, explorationRates, paths, reproduce, seedFamily, standardRates, topology } from "./neat-diversity.js";
+
 const seedTopology = { maxHiddenNodes: 32, maxHiddenDepth: 5 };
 const MIN_INITIAL_CONNECTION_CHANCE = 0.05;
 const MAX_INITIAL_CONNECTION_CHANCE = 0.45;
@@ -46,6 +48,7 @@ export type SpeciesLineage = {
   bestFitness: number;
   bestWins: number;
   lastImproved: number;
+  born?: number;
 };
 type SpeciesGroup = SpeciesLineage & { members: Genome[]; offspring: number };
 
@@ -97,6 +100,12 @@ export function upgradeNeatSchema(checkpoint: any, inputs: string[], outputs: st
           const [from, to] = key.split(":").map(Number);
           return [`${mapId(from)}:${mapId(to)}`, innovation];
         }),
+        ...(saved.diversity ? { diversity: {
+          ...saved.diversity,
+          archive: saved.diversity.archive.map((entry: {genome: Genome}) => ({
+            ...entry, genome: remap(entry.genome),
+          })),
+        } } : {}),
         splitNodes: saved.splitNodes.map(([innovation, id]: [number, number]) => [innovation, mapId(id)]),
       },
     } : {}),
@@ -182,7 +191,8 @@ export abstract class NeatPopulation<Behavior> {
   protected episode = 0;
   protected generation = 0;
   protected species = 1;
-  protected evolutionVersion: 1 | 2 = 2;
+  protected evolutionVersion: 1 | 2 | 3 = 2;
+  protected diversity = emptyDiversity();
   protected compatibilityThreshold = COMPATIBILITY_THRESHOLD;
   protected generationBestFitness = 0;
   protected generationMeanFitness = 0;
@@ -212,11 +222,15 @@ export abstract class NeatPopulation<Behavior> {
   protected champion?: Genome;
   private networks = new WeakMap<Genome, CompiledNetwork>();
   private previousActivations = new Map<number, Float64Array>();
+  // Keep only the latest feature array per agent. Inspection must never
+  // advance recurrent state or run a stateful feature extractor again.
+  private lastInputs = new Map<number, { tick: number; names: string[]; values: number[] }>();
   constructor(
     protected spec: RunSpec,
     private inputCount: number,
     private outputCount: number,
     private behaviorNiche: (trials: readonly Behavior[]) => string | undefined,
+    private weightMutationRate = mutationRates.weight,
   ) {
     this.state = spec.seed >>> 0;
     this.nextNode = inputCount + outputCount + 1;
@@ -224,20 +238,23 @@ export abstract class NeatPopulation<Behavior> {
 
   protected abstract trial(episode: number): ReturnType<typeof motorTrialPlan>;
 
-  private random() {
+  protected recall?: Genome;
+  protected signature(_trials: readonly Behavior[]): string | undefined { return undefined; }
+  protected random() {
     return (
       (this.state = (Math.imul(this.state, 1664525) + 1013904223) >>> 0) /
       4294967296
     );
   }
-  private innovation(from: number, to: number) {
+  protected innovation(from: number, to: number) {
     const key = `${from}:${to}`;
     if (!this.innovations.has(key))
       this.innovations.set(key, this.nextInnovation++);
     return this.innovations.get(key)!;
   }
   protected initial(): Genome {
-    const hiddenNodes = Math.floor(this.random() * (seedTopology.maxHiddenNodes + 1));
+    const family = this.evolutionVersion === 3 ? seedFamily(() => this.random()) : undefined;
+    const hiddenNodes = family?.count ?? Math.floor(this.random() * (seedTopology.maxHiddenNodes + 1));
     const connectionChance = MIN_INITIAL_CONNECTION_CHANCE +
       this.random() * (MAX_INITIAL_CONNECTION_CHANCE - MIN_INITIAL_CONNECTION_CHANCE);
     const nodes: Node[] = Array.from({ length: this.inputCount }, (_, id) => ({ id, depth: 0 }));
@@ -258,17 +275,21 @@ export abstract class NeatPopulation<Behavior> {
         });
       }
     const genome: Genome = { nodes, connections, fitness: 0, wins: 0 };
-    if (hiddenNodes) this.seedHiddenTopology(genome, Math.min(hiddenNodes, connections.length));
+    if (hiddenNodes) this.seedHiddenTopology(genome, family ? hiddenNodes : Math.min(hiddenNodes, connections.length), family?.depth);
+    for (let k = 0; k < (family?.feedback ?? 0); k++) this.addAvailableConnection(genome, true);
     return genome;
   }
-  private seedHiddenTopology(genome: Genome, count: number) {
-    const maxDepth = Math.min(count, 1 + Math.floor(this.random() * seedTopology.maxHiddenDepth));
+  private seedHiddenTopology(genome: Genome, count: number, requestedDepth?: number) {
+    const maxDepth = requestedDepth ?? Math.min(count, 1 + Math.floor(this.random() * seedTopology.maxHiddenDepth));
     const firstHidden = genome.nodes.length;
     const direct = [...genome.connections];
     let pathLength = maxDepth;
     for (let remaining = count; remaining > 0;) {
+      if (!direct.length) break;
       const start = Math.floor(this.random() * direct.length);
       let connection = direct[start];
+      // Ensure enough edges remain to seed every requested node.
+      pathLength = Math.max(pathLength, remaining - (direct.length - 1) * maxDepth);
       direct[start] = direct[direct.length - 1];
       direct.pop();
       // Splitting the edge into the output extends this path by one hidden level.
@@ -322,6 +343,7 @@ export abstract class NeatPopulation<Behavior> {
 
   protected assignGenome(index: number, candidate: number) {
     this.previousActivations.delete(index);
+    this.lastInputs.delete(index);
     if (candidate < this.genomes.length) this.assigned.set(index, candidate);
     else this.assigned.delete(index);
   }
@@ -355,7 +377,17 @@ export abstract class NeatPopulation<Behavior> {
     };
   }
 
-  protected activate(index: number, features: () => number[]) {
+  inspectInputs(index: number) {
+    const last = this.lastInputs.get(index);
+    if (!last) return undefined;
+    return {
+      tick: last.tick,
+      names: last.names.map((name) => name === "yaw" ? "yaw_sin" : name),
+      values: last.names.map((_, i) => last.values[i] ?? 0),
+    };
+  }
+
+  protected activate(index: number, tick: number, names: string[], features: () => number[]) {
     const candidate = this.assigned.get(index);
     if (candidate === undefined) return undefined;
     const genome = this.genomes[candidate];
@@ -366,6 +398,7 @@ export abstract class NeatPopulation<Behavior> {
     }
     const values = new Float64Array(network.size);
     const input = features();
+    this.lastInputs.set(index, { tick, names, values: input });
     for (let slot = 0; slot < this.inputCount; slot++) values[slot] = input[slot] ?? 0;
     values[this.inputCount] = 1;
     const previous = network.recurrent ? this.previousActivations.get(index) : undefined;
@@ -403,10 +436,17 @@ export abstract class NeatPopulation<Behavior> {
     const union = one.size + two.size - shared;
     return (union - shared) / Math.max(1, union) + (shared ? 0.4 * difference / shared : 0);
   }
-  protected mutate(genome: Genome) {
-    const rates = mutationRates;
+  protected weightRate(genome: Genome) {
+    return this.evolutionVersion === 3
+      ? Math.min(this.weightMutationRate, 16 / Math.max(1, genome.connections.length))
+      : this.weightMutationRate;
+  }
+  protected mutate(genome: Genome, structural = standardRates) {
+    const weightRate = this.weightRate(genome);
+    const v3 = this.evolutionVersion === 3;
+    const rates = v3 ? { ...mutationRates, ...structural } : mutationRates;
     for (const connection of genome.connections) {
-      if (this.random() >= rates.weight) continue;
+      if (this.random() >= weightRate) continue;
       connection.weight = this.random() < rates.weightReset
         ? this.random() * 2 - 1
         : clamp(connection.weight + (this.random() * 2 - 1) * rates.weightStep, -4, 4);
@@ -414,6 +454,8 @@ export abstract class NeatPopulation<Behavior> {
     if (this.random() < rates.addConnection) this.addAvailableConnection(genome, false);
     if (this.random() < rates.addNode) this.addHiddenNode(genome);
     if (this.random() < rates.addFeedback) this.addAvailableConnection(genome, true);
+    if (v3 && this.random() < .05) this.addHiddenNode(genome, 2 + Math.floor(this.random() * 2));
+    if (v3 && this.random() < .03) this.duplicateBranch(genome);
     if (this.random() < rates.pruneConnection) this.pruneConnection(genome);
   }
   private addAvailableConnection(genome: Genome, recurrent: boolean) {
@@ -457,7 +499,30 @@ export abstract class NeatPopulation<Behavior> {
     const remaining = new Set(genome.nodes.map(({ id }) => id));
     genome.connections = genome.connections.filter(({ from, to }) => remaining.has(from) && remaining.has(to));
   }
-  private addHiddenNode(genome: Genome) {
+  // Clone a hidden unit and an adjacent hidden unit when available, including
+  // their incoming and outgoing edges. Share the old outgoing contribution.
+  private duplicateBranch(genome: Genome) {
+    const hidden = genome.nodes.filter(n => n.depth > 0 && n.depth < 1);
+    if (!hidden.length) return;
+    const first = hidden[Math.floor(this.random() * hidden.length)];
+    const selected = [first];
+    const adjacent = genome.connections.find(e => e.enabled && !e.recurrent &&
+      e.from === first.id && hidden.some(n => n.id === e.to));
+    if (adjacent) selected.push(hidden.find(n => n.id === adjacent.to)!);
+    const copies = new Map<number, number>();
+    for (const node of selected) {
+      const id = this.nextNode++;
+      copies.set(node.id, id);
+      genome.nodes.push({ ...node, id });
+    }
+    for (const e of [...genome.connections]) {
+      if (!e.enabled || !(copies.has(e.from) || copies.has(e.to))) continue;
+      const from = copies.get(e.from) ?? e.from, to = copies.get(e.to) ?? e.to;
+      if (copies.has(e.from) && !copies.has(e.to)) e.weight /= 2;
+      genome.connections.push({ ...e, from, to, innovation: this.innovation(from, to) });
+    }
+  }
+  private addHiddenNode(genome: Genome, count = 1) {
     const available = genome.connections.filter(
       (connection) =>
         connection.enabled && !connection.recurrent &&
@@ -465,8 +530,17 @@ export abstract class NeatPopulation<Behavior> {
           (node) => node.id === this.splitNodes.get(connection.innovation),
         ),
     );
-    const split = available[Math.floor(this.random() * available.length)];
-    if (split) this.splitConnection(genome, split);
+    const longest = this.evolutionVersion === 3 && this.random() < .4 ? paths(genome).longest : undefined;
+    const deep = longest && available.filter(e => longest.has(e.innovation));
+    const candidates = deep?.length ? deep : available;
+    let edge = candidates[Math.floor(this.random() * candidates.length)];
+    for (let i = 0; edge && i < count; i++) {
+      const from = genome.nodes.find(n => n.id === edge.from)!.depth;
+      const to = genome.nodes.find(n => n.id === edge.to)!.depth;
+      const mid = (from + to) / 2;
+      if (mid <= from || mid >= to || genome.nodes.some(n => n.id === this.splitNodes.get(edge.innovation))) break;
+      edge = this.splitConnection(genome, edge);
+    }
   }
   private splitConnection(genome: Genome, split: Connection): Connection {
     const from = genome.nodes.find((node) => node.id === split.from)!;
@@ -552,7 +626,7 @@ export abstract class NeatPopulation<Behavior> {
     const representatives = this.lineages.map((lineage) => ({
       lineage, weights: weightsOf(lineage.representative),
     }));
-    const memberCap = this.evolutionVersion === 2 ? Math.ceil(this.genomes.length / 4) : Infinity;
+    const memberCap = this.evolutionVersion >= 2 ? Math.ceil(this.genomes.length / 4) : Infinity;
     for (const genome of ranked) {
       const weights = weightsOf(genome);
       let nearest: SpeciesLineage | undefined;
@@ -576,6 +650,7 @@ export abstract class NeatPopulation<Behavior> {
           bestFitness: -Infinity,
           bestWins: -1,
           lastImproved: completedGeneration,
+          ...(this.evolutionVersion === 3 ? { born: completedGeneration } : {}),
         };
         if (!nearest) representatives.push({ lineage, weights });
         groupsById.set(lineage.id, { ...lineage, members: [genome], offspring: 0 });
@@ -590,8 +665,8 @@ export abstract class NeatPopulation<Behavior> {
         group.lastImproved = completedGeneration;
       }
     }
-    if (this.evolutionVersion === 2) {
-      const target = targetSpeciesRange(this.genomes.length);
+    if (this.evolutionVersion >= 2) {
+      const target = this.evolutionVersion === 3 ? combatSpeciesTarget(this.genomes.length) : targetSpeciesRange(this.genomes.length);
       if (groups.length < target.low)
         this.compatibilityThreshold = Math.max(
           0.03,
@@ -602,6 +677,55 @@ export abstract class NeatPopulation<Behavior> {
           1.2,
           this.compatibilityThreshold * 1.05,
         );
+    }
+    if (this.evolutionVersion === 3) {
+      const result = reproduce(this.genomes, groups, this.lineages, elite, completedGeneration,
+        this.diversity, (this.spec.combat ?? this.spec.skill?.network ?? this.spec.locomotion ?? this.spec.interaction ?? this.spec.motor ?? this.spec.stage) + (this.spec.combatDuel ? " duel" : ""),
+        {
+          random: () => this.random(), copy: g => this.copy(g), fresh: () => this.initial(),
+          compatible: (a,b) => this.distance(weightsOf(a),weightsOf(b)) <= this.compatibilityThreshold * 1.15,
+          behavior: i => this.signature(this.trainingBehaviors.get(i) ?? []),
+          recall: this.recall,
+          breed: (a,b,rates) => {
+            if (rates === standardRates && this.random() < 0.2) {
+              const child = this.copy(a);
+              const before = topology(child);
+              this.addHiddenNode(child);
+              if (before === topology(child)) this.addAvailableConnection(child, false);
+              const structural = before !== topology(child);
+              return { child, structural, structureOnly: structural };
+            }
+            const child = this.crossover(a,b);
+            const before = topology(child);
+            this.mutate(child, rates);
+            // Exploration always attempts a structural change, even in the lowest tier.
+            if (rates !== standardRates && before === topology(child)) this.addHiddenNode(child);
+            return { child, structural: before !== topology(child) };
+          },
+          niche: i => this.behaviorNiche(this.trainingBehaviors.get(i) ?? []),
+        }, SPECIES_STAGNATION_GENERATIONS);
+      this.behaviorNiches = result.niches;
+      this.behaviorPreserved = result.preserved;
+      this.overflowImmigrants = 0;
+      this.history.push({
+        generation: completedGeneration, bestFitness: elite.fitness, bestWins: elite.wins,
+        generationBestFitness: ranked[0].fitness, generationMeanFitness: this.generationMeanFitness,
+        generationBestWins: ranked[0].wins, behaviorNiches: this.behaviorNiches,
+        behaviorPreserved: this.behaviorPreserved, overflowImmigrants: 0,
+        species: groups.map(group => ({
+          id: group.id, size: group.members.length, bestFitness: group.members[0].fitness,
+          bestWins: group.members[0].wins, offspring: group.offspring, stagnant: !result.active.has(group),
+        })),
+      });
+      if (this.history.length > 256) this.history.shift();
+      this.genomes = result.next;
+      this.lineages = result.continuing.map(({id,representative,bestFitness,bestWins,lastImproved,born}) =>
+        ({ id, representative, bestFitness, bestWins, lastImproved, ...(born !== undefined ? { born } : {}) }));
+      this.species = this.lineages.length;
+      this.evaluated.clear();
+      this.trainingBehaviors.clear();
+      this.generation++;
+      return;
     }
     const championGroup = groups.find((group) =>
       group.members.includes(elite),
@@ -819,13 +943,15 @@ export abstract class NeatPopulation<Behavior> {
   ) {
     const firstHiddenNode = this.inputCount + 1 + this.outputCount;
     const enabledConnections = genome.connections.filter((connection) => connection.enabled);
-    const previewEdges = genome.connections.length <= MAX_INSPECTION_EDGES
+    // The transport also limits the serialized inspection to 128 KiB.
+    const previewLimit = this.evolutionVersion === 3 ? 560 : MAX_INSPECTION_EDGES;
+    const previewEdges = genome.connections.length <= previewLimit
       ? genome.connections
       : [
           ...enabledConnections.filter(({ from, to }) => from >= firstHiddenNode || to >= firstHiddenNode),
           ...enabledConnections.filter(({ from, to }) => from < firstHiddenNode && to < firstHiddenNode),
           ...genome.connections.filter((connection) => !connection.enabled),
-        ].slice(0, MAX_INSPECTION_EDGES);
+        ].slice(0, previewLimit);
     const nodeId = (id: number) => `node-${id}`;
     const nodes: ModelInspection["nodes"] = genome.nodes.map(({ id, depth }) => ({
       id: nodeId(id),
@@ -852,13 +978,25 @@ export abstract class NeatPopulation<Behavior> {
         ...(previewEdges.length < genome.connections.length ? { displayedConnections: previewEdges.length } : {}),
         freshGenomeMaxHiddenNodes: seedTopology.maxHiddenNodes,
         freshGenomeMaxHiddenDepth: seedTopology.maxHiddenDepth,
-        weightMutationRate: mutationRates.weight,
+        weightMutationRate: this.weightMutationRate,
+        ...(this.evolutionVersion === 3 ? {
+          effectiveWeightMutationRate: this.weightRate(genome),
+          expectedWeightEdits: genome.connections.length * this.weightRate(genome),
+          structureOnlyChance: 0.2,
+        } : {}),
         weightMutationStep: mutationRates.weightStep,
         weightResetChance: mutationRates.weightReset,
         addConnectionRate: mutationRates.addConnection,
         addHiddenNodeRate: mutationRates.addNode,
         addFeedbackRate: mutationRates.addFeedback,
         pruneConnectionRate: mutationRates.pruneConnection,
+        ...(this.evolutionVersion === 3 ? {
+          freshGenomeMaxHiddenNodes: 256, freshGenomeMaxHiddenDepth: 12,
+          addConnectionRate: standardRates.addConnection, addHiddenNodeRate: standardRates.addNode,
+          addFeedbackRate: standardRates.addFeedback, addChainRate: .05, duplicateBranchRate: .03,
+          explorationRates: explorationRates(this.diversity.stale),
+          longestPathBias: .4, crossSpeciesChance: .06,
+        } : {}),
         recurrentConnections: enabledConnections.filter((connection) => connection.recurrent).length,
       },
     };
@@ -875,13 +1013,14 @@ export abstract class NeatPopulation<Behavior> {
       resumeState: {
         version: 1,
         evolutionVersion: this.evolutionVersion,
+        ...(this.evolutionVersion === 3 ? { diversity: this.diversity } : {}),
         compatibilityThreshold: this.compatibilityThreshold,
         randomState: this.state,
         innovations: [...this.innovations],
         splitNodes: [...this.splitNodes],
         nextInnovation: this.nextInnovation,
         nextNode: this.nextNode,
-        evaluated: [...this.evaluated].map(([index, scenarios]) => [
+        evaluated: [...this.evaluated].map(([index, scenarios]): [number, number[]] => [
           index,
           [...scenarios],
         ]),

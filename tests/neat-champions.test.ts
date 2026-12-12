@@ -9,7 +9,7 @@ import { CombatNeat } from "../packages/agents/src/combat-neat.js";
 import { trainingPlugins } from "../packages/agents/src/registry.js";
 import { motorTrialPlan } from "../packages/core/src/motor.js";
 
-test("motor, locomotion and interaction use combat NEAT operators and preserve training behaviors", async () => {
+test("motor, locomotion and interaction share combat NEAT operators and preserve training behaviors", async () => {
   const settings = { mode: "minecraft", component: "pipeline", agents: 8,
     episodes: 3, ticksPerEpisode: 1, tickMs: 100, seed: 42 } as const;
   const combat = new CombatNeat({ ...settings, stage: "pvp", combat: "C0" }).inspect("trainer");
@@ -25,8 +25,13 @@ test("motor, locomotion and interaction use combat NEAT operators and preserve t
     const policies = Array.from({ length: spec.agents }, (_, index) =>
       plugin.createPolicy(`agent_${index}`, spec));
     const inspection = await trainer.inspectModel!();
-    for (const key of ["freshGenomeMaxHiddenNodes", "freshGenomeMaxHiddenDepth", "weightMutationRate",
-      "weightResetChance", "addConnectionRate", "addHiddenNodeRate", "addFeedbackRate", "pruneConnectionRate"]) {
+    for (const key of ["freshGenomeMaxHiddenNodes","freshGenomeMaxHiddenDepth","evolutionVersion",
+      "addHiddenNodeRate","addConnectionRate","addFeedbackRate","structureOnlyChance",
+      "longestPathBias","duplicateBranchRate","crossSpeciesChance","addChainRate"]) {
+      assert.equal(inspection.hyperparameters[key],combat.hyperparameters[key],key);
+    }
+    assert.equal(combat.hyperparameters.evolutionVersion, 3);
+    for (const key of ["weightMutationRate", "weightResetChance", "pruneConnectionRate"]) {
       assert.equal(inspection.hyperparameters[key], combat.hyperparameters[key], `${inspection.implementation} ${key}`);
     }
     assert.ok(inspection.nodes.some((node) => node.kind === "hidden"));

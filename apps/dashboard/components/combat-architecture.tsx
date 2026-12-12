@@ -1,14 +1,15 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { sessionName } from "../lib/training-progress";
+import { CombatDiversity } from "./combat-diversity";
+import { combatNetworkLayout, type PositionedNode } from "../lib/combat-network-layout";
 import type { Run } from "@mlcraft/core";
 import type { CombatArchitecture, CombatArchitectureSnapshot } from "../lib/combat-architectures";
 
-type NetworkNode = CombatArchitecture["nodes"][number];
-type PositionedNode = NetworkNode & { x: number; y: number };
 const nodeColors = { input: "#73b4a0", bias: "#e3b575", hidden: "#c0a4fd", output: "#96d9fc" };
 const pretty = (name: string) => name.replaceAll("_", " ");
-const runLabel = (run: Run) => `${run.spec.combat}${run.spec.combatDuel ? " duel" : ""} · ${run.status} · ${run.id.slice(0, 8)}`;
+const runLabel = (run: Run) => `${sessionName(run)} · ${run.status} · ${run.id.slice(0, 8)}`;
 
 function NetworkGraph({ model }: { model: CombatArchitecture }) {
   const [output, setOutput] = useState("");
@@ -36,6 +37,7 @@ function NetworkGraph({ model }: { model: CombatArchitecture }) {
     }
     return { edges, nodes: model.nodes.filter((node) => ids.has(node.id)) };
   }, [model, output, showDisabled]);
+  const layout = useMemo(() => combatNetworkLayout(graph.nodes), [graph.nodes]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -49,38 +51,22 @@ function NetworkGraph({ model }: { model: CombatArchitecture }) {
       canvas.width = Math.round(width * scale);
       canvas.height = Math.round(height * scale);
       context.setTransform(scale, 0, 0, scale, 0, 0);
-      const byDepth = new Map<number, NetworkNode[]>();
-      for (const node of graph.nodes) {
-        const column = byDepth.get(node.depth);
-        if (column) column.push(node);
-        else byDepth.set(node.depth, [node]);
-      }
-      const columns = [...byDepth].sort(([a], [b]) => a - b);
-      const left = (byDepth.get(0)?.length ?? 0) <= 12 ? Math.min(126, width * .25) : 30;
-      const right = width - Math.min(132, width * .29);
-      const top = 46;
-      const bottom = height - 24;
-      positioned.current = columns.flatMap(([depth, column]) => column.map((node, i) => ({
-        ...node,
-        x: left + (right - left) * depth,
-        y: column.length === 1 ? (top + bottom) / 2 : top + (bottom - top) * i / (column.length - 1),
-      })));
+      const { placed, headings } = layout.position(width);
+      positioned.current = placed;
       const positions = new Map(positioned.current.map((node) => [node.id, node]));
-      context.font = "12px system-ui, sans-serif";
+      context.font = "600 12px system-ui, sans-serif";
       context.textAlign = "center";
       context.fillStyle = "#9fb9ae";
-      if (byDepth.has(0)) context.fillText("Inputs", left, 22);
-      if (columns.some(([depth]) => depth > 0 && depth < 1))
-        context.fillText("Hidden nodes", (left + right) / 2, 22);
-      context.fillText("Actions", right, 22);
+      for (const heading of headings) context.fillText(heading.text, heading.x, 28);
 
+      const density = Math.min(1, Math.sqrt(400 / Math.max(1, graph.edges.length)));
       for (const edge of graph.edges) {
         const from = positions.get(edge.from), to = positions.get(edge.to);
         if (!from || !to) continue;
         const bend = (to.x - from.x) * 0.42;
-        const opacity = (output ? .28 : .075) + Math.min(Math.abs(edge.weight), 2) * .075;
+        const opacity = ((output ? .28 : .085) + Math.min(Math.abs(edge.weight), 2) * .075) * density;
         context.strokeStyle = !edge.enabled
-          ? "rgba(143,162,155,.22)"
+          ? `rgba(143,162,155,${.22 * density})`
           : edge.recurrent
             ? "rgba(246,198,104,.75)"
             : `rgba(${edge.weight < 0 ? "223,153,201" : "114,222,172"},${opacity})`;
@@ -98,18 +84,21 @@ function NetworkGraph({ model }: { model: CombatArchitecture }) {
       }
       context.setLineDash([]);
       context.textBaseline = "middle";
+      context.font = "12px system-ui, sans-serif";
+      context.strokeStyle = "#0f1c17";
+      context.lineWidth = 2;
       for (const node of positioned.current) {
-        const dense = (byDepth.get(node.depth)?.length ?? 0) > 85;
         context.fillStyle = nodeColors[node.kind];
         context.beginPath();
-        context.arc(node.x, node.y, dense ? 1.45 : node.kind === "input" ? 2.6 : 4.2, 0, 2 * Math.PI);
+        context.arc(node.x, node.y, node.radius, 0, 2 * Math.PI);
+        context.stroke();
         context.fill();
         if (node.kind === "output") {
           context.textAlign = "left";
-          context.fillText(pretty(node.label), node.x + 10, node.y, width - node.x - 12);
-        } else if (node.depth === 0 && (byDepth.get(0)?.length ?? 0) <= 12) {
+          context.fillText(pretty(node.label), node.x + 14, node.y, width - node.x - 30);
+        } else if (node.depth === 0 && layout.showInputLabels) {
           context.textAlign = "right";
-          context.fillText(pretty(node.label), node.x - 8, node.y, node.x - 10);
+          context.fillText(pretty(node.label), node.x - 14, node.y, node.x - 30);
         }
       }
     }
@@ -117,7 +106,7 @@ function NetworkGraph({ model }: { model: CombatArchitecture }) {
     observer.observe(canvas);
     draw();
     return () => observer.disconnect();
-  }, [graph, output]);
+  }, [graph, output, layout]);
 
   return <>
     <div className="combat-network-options">
@@ -135,9 +124,10 @@ function NetworkGraph({ model }: { model: CombatArchitecture }) {
         setHover(undefined);
       }} /> Include disabled connections</label>
     </div>
-    <div className="combat-network">
+    <div className="combat-network" tabIndex={0} role="region" aria-label="Network diagram" onScroll={() => setHover(undefined)}>
       <canvas
         ref={canvasRef}
+        style={{ minWidth: layout.minimumWidth, height: layout.height }}
         role="img"
         aria-label={`${model.label} NEAT network, ${graph.nodes.length} nodes and ${graph.edges.length} displayed connections`}
         onPointerMove={(event) => {
@@ -156,7 +146,8 @@ function NetworkGraph({ model }: { model: CombatArchitecture }) {
         }}
         onPointerLeave={() => setHover(undefined)}
       />
-      {hover && <div className="combat-network-tooltip" style={{ top: hover.y, left: hover.x }}>
+      {hover && <div className="combat-network-tooltip" style={{ top: hover.y, left: hover.x,
+        transform: `translate(${hover.kind === "output" ? "-75%" : hover.depth === 0 ? "-10%" : "-50%"}, -135%)` }}>
         {pretty(hover.label)} · {hover.kind}
       </div>}
     </div>
@@ -183,7 +174,7 @@ export function CombatArchitectures({
     const controller = new AbortController();
     void fetch(`/api/combat-architectures/${id}`, { signal: controller.signal, cache: "no-store" })
       .then(async (response) => {
-        if (!response.ok) throw new Error((await response.json()).error ?? "Cannot load combat architectures.");
+        if (!response.ok) throw new Error((await response.json()).error ?? "Cannot load NEAT architectures.");
         const data: CombatArchitectureSnapshot = await response.json();
         if (!controller.signal.aborted) setResult({ runId: id, data });
       })
@@ -204,7 +195,7 @@ export function CombatArchitectures({
     <div className="arch-section-heading">
       <div>
         <h3 id="combat-architecture-title">Leading NEAT architectures</h3>
-        <p>Compare the saved champion and genomes ranked by wins, then fitness.</p>
+        <p>Compare the champion, scored genomes, archive leaders and the most complex networks in the current population.</p>
       </div>
       {run && <label>Training run{" "}
         <select aria-label="Architecture training run" value={run.id} onChange={(event) => {
@@ -217,14 +208,15 @@ export function CombatArchitectures({
     </div>
     {!model ? <p role="status">
       {state?.error ?? (!online ? "Connect the control service to load architectures." :
-        !run ? "An architecture will appear when combat training saves a checkpoint." :
+        !run ? "An architecture will appear when training saves a checkpoint." :
         data ? "Waiting for a genome to finish both training scenarios." : "Loading the saved checkpoint…")}
     </p> : <>
       <div className="combat-architecture-pickers">
         <label>Genome{" "}
           <select value={model.id} onChange={(event) => setModelId(event.target.value)}>
             {data?.architectures.map((item) => <option key={item.id} value={item.id}>
-              {item.label} · gen {item.generation} · {item.wins} wins · {item.fitness.toFixed(2)} fitness
+              {item.label} · gen {item.generation} · {item.id.startsWith("shape-") ? "architecture sample" :
+                `${item.wins} wins · ${item.fitness.toFixed(2)} fitness`}
             </option>)}
           </select>
         </label>
@@ -233,11 +225,22 @@ export function CombatArchitectures({
       </div>
       <dl className="combat-architecture-stats">
         <div><dt>Inputs</dt><dd>{inputs.length}<small>{inputs.filter((node) => connected.has(node.id)).length} connected</small></dd></div>
-        <div><dt>Hidden nodes</dt><dd>{hidden.length}<small>{new Set(hidden.map((node) => node.depth)).size} depth levels</small></dd></div>
+        <div><dt>Hidden nodes</dt><dd>{hidden.length}<small>path depth {model.pathDepth}</small></dd></div>
         <div><dt>Actions</dt><dd>{outputs.length}<small>{outputs.filter((node) => connected.has(node.id)).length} connected</small></dd></div>
         <div><dt>Connections</dt><dd>{active.length}<small>{model.connections.length - active.length} disabled · {active.filter((edge) => edge.recurrent).length} feedback</small></dd></div>
       </dl>
       <NetworkGraph key={`${id}-${model.id}`} model={model} />
+      {!!data?.live.length && <div className="combat-network-legend">
+        <strong>Current population · Gen {data.generation + 1}</strong>
+        <span>{data.live.length} genomes</span>
+        <span>Max hidden nodes {Math.max(...data.live.map(p => p.hidden))}</span>
+        <span>Max depth {Math.max(...data.live.map(p => p.depth))}</span>
+        <span>{data.live.filter(p => p.feedback > 0).length} with feedback</span>
+      </div>}
     </>}
+    {data?.evolution && <CombatDiversity key={id} evolution={data.evolution} onInspect={cell=>{
+      setModelId("archive-" + cell);
+      document.getElementById("combat-architecture-title")?.scrollIntoView({block:"start"});
+    }}/>}
   </section>;
 }

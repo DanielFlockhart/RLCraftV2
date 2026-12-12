@@ -17,14 +17,15 @@ import {
   COMPATIBILITY_THRESHOLD,
   NeatPopulation,
   SPECIES_STAGNATION_GENERATIONS,
-  targetSpeciesRange,
   TRANSFER_COMPATIBILITY_THRESHOLD,
   validGenome,
   upgradeNeatSchema,
   type Genome,
   type SpeciesLineage,
 } from "./neat-learning.js";
+import { combatBudget, combatSpeciesTarget } from "./neat-diversity.js";
 import { combatBehaviorNiche } from "./combat-diversity.js";
+import { CombatMotion, combatMotionInputs } from "./combat-motion.js";
 
 const hotbarInputs = Array.from({ length: 9 }, (_, slot) =>
   ["melee", "ranged", "consumable"].map((kind) => `hotbar_${slot + 1}_${kind}`),
@@ -175,6 +176,7 @@ const inputNames = [
   "effect_weakness",
   "effect_jump_boost",
   ...hotbarInputs,
+  ...combatMotionInputs,
 ];
 const outputNames = [
   "forward",
@@ -199,7 +201,7 @@ const upgradeCheckpoint = (checkpoint: unknown) => upgradeNeatSchema(checkpoint,
 const number = (value: unknown) =>
   typeof value === "number" && Number.isFinite(value) ? value : 0;
 
-export function combatFeatures(observation: PolicyObservation): number[] {
+export function combatFeatures(observation: PolicyObservation, motion = new CombatMotion()): number[] {
   const pose = observation.inputs.channels["self.pose"]?.data as
     Record<string, any> | undefined;
   const velocity = pose?.velocity ?? {};
@@ -389,17 +391,71 @@ export function combatFeatures(observation: PolicyObservation): number[] {
       const item = cues?.hotbar[slot];
       return [Number(!!item?.melee), Number(!!item?.ranged), Number(!!item?.consumable)];
     }).flat(),
+    ...motion.sample(observation),
   ];
 }
 
+export function usefulSlot(cues: NonNullable<PolicyObservation["combat"]>["cues"], direction: 1 | -1) {
+  if (cues?.selectedSlot === undefined) return;
+  for (let offset = 1; offset < 9; offset++) {
+    const slot = (cues.selectedSlot + direction * offset + 9) % 9;
+    const item = cues.hotbar[slot];
+    if (item?.melee || item?.ranged || item?.consumable) return slot;
+  }
+}
+
 export class CombatNeat extends NeatPopulation<CombatBehavior> {
+  private motion = new Map<number, CombatMotion>();
+  private switches = new Map<number, { held: boolean; remaining: number }>();
+  protected override signature(trials: readonly CombatBehavior[]) {
+    if (trials.length !== 2) return undefined;
+    const bin = (v: number) => v <= 0 ? 0 : v < 0.1 ? 1 : v < 0.5 ? 2 : 3;
+    return trials.map(t => [t.tracking ?? 0, t.aligned ?? 0, t.approach, t.inReach, t.lateral, t.disengage]
+      .map(bin).join("") + Math.min(3, t.hits ?? 0)).join("/");
+  }
+  protected override initial() {
+    const g = super.initial();
+    if (this.random() < 0.5) return g;
+    // Leave most connections free. Reduce competing random signals on the
+    // seeded controls so that a small angular error still changes direction.
+    const links: [string, string, number][] = [
+      ["opponent_yaw_error","yaw_delta",3.8], ["opponent_pitch_error","pitch_delta",3.5],
+      ["opponent_yaw_velocity","yaw_delta",0.12], ["opponent_pitch_velocity","pitch_delta",0.12],
+      ["opponent_yaw_acceleration","yaw_delta",0.03], ["opponent_pitch_acceleration","pitch_delta",0.03],
+      ["opponent_relative_velocity_forward","forward",0.2],
+      ["opponent_distance","forward",2], ["target_forward","forward",1],
+      ["target_within_reach","forward",-0.45], ["opponent_distance","sprint",1.5],
+      ["crosshair_on_target","attack",0.6], ["attack_ready","attack",0.4],
+      ["target_within_reach","attack",0.5], ["bias","attack",-0.94],
+    ];
+    const output = (name: string) => inputNames.length + 1 + outputNames.indexOf(name);
+    const seeded = new Set(links.map(([, name]) => output(name)));
+    for (const e of g.connections) if (seeded.has(e.to)) e.weight *= 0.04;
+    for (const [sensor, control, weight] of links) {
+      const from = sensor === "bias" ? inputNames.length : inputNames.indexOf(sensor);
+      const to = output(control);
+      const edge = g.connections.find(e => e.from === from && e.to === to);
+      if (edge) Object.assign(edge, { enabled: true, weight });
+      else g.connections.push({from, to, innovation: this.innovation(from,to), weight, enabled:true});
+    }
+    return g;
+  }
   private duelPopulationPairingFrom = 1;
   private duelSeating?: { evolution: number; scenario: number; order: number[] };
   constructor(
     spec: RunSpec,
     private artifactRoot = process.env.ARTIFACT_DIR,
   ) {
-    super(spec, inputNames.length, outputNames.length, combatBehaviorNiche);
+    super(
+      spec,
+      inputNames.length,
+      outputNames.length,
+      combatBehaviorNiche,
+      spec.component === "pipeline" && spec.combat === "C5" && !spec.combatDuel && !spec.continuous
+        ? 0.15
+        : undefined,
+    );
+    this.evolutionVersion = 3;
     if (!spec.combatResume && !spec.combatSource) {
       const { population } = this.trial(1);
       for (let i = 0; i < population; i++)
@@ -449,8 +505,8 @@ export class CombatNeat extends NeatPopulation<CombatBehavior> {
         !Number.isSafeInteger(saved.lastGlobalImproved) ||
         (saved.evolutionVersion !== undefined &&
           saved.evolutionVersion !== 1 &&
-          saved.evolutionVersion !== 2) ||
-        (saved.evolutionVersion === 2 &&
+          saved.evolutionVersion !== 2 && saved.evolutionVersion !== 3) ||
+        (saved.evolutionVersion >= 2 &&
           (!Number.isFinite(saved.compatibilityThreshold) ||
             saved.compatibilityThreshold < 0.03 ||
             saved.compatibilityThreshold > 1.2)) ||
@@ -468,14 +524,37 @@ export class CombatNeat extends NeatPopulation<CombatBehavior> {
           "Combat checkpoint cannot restore the complete NEAT state",
         );
       this.state = saved.randomState;
-      this.evolutionVersion = saved.evolutionVersion === 2 ? 2 : 1;
+      // Preserve the entire in-flight generation. Only reproduction changes at its boundary.
+      if (saved.evolutionVersion === 3) {
+        const d = saved.diversity;
+        if (!d || !Array.isArray(d.archive) || !Array.isArray(d.history) ||
+            !Array.isArray(d.origins) || !Number.isSafeInteger(d.stale) ||
+            d.archive.some((a: { genome: Genome }) => !validGenome(a.genome)))
+          throw new Error("Invalid combat diversity checkpoint");
+        if (spec.combatTransfer) {
+          this.diversity.history = d.history;
+          this.diversity.origins = d.origins;
+          this.diversity.cohorts = d.cohorts;
+        } else this.diversity = d;
+      }
       this.compatibilityThreshold =
-        this.evolutionVersion === 2 &&
+        saved.evolutionVersion >= 2 &&
         Number.isFinite(saved.compatibilityThreshold)
           ? saved.compatibilityThreshold
           : COMPATIBILITY_THRESHOLD;
       this.innovations = new Map(saved.innovations);
       this.splitNodes = new Map(saved.splitNodes);
+      if (spec.combatRecall) {
+        const {runId, slot} = spec.combatRecall;
+        const prior = upgradeCheckpoint(JSON.parse(readFileSync(resolve(root, runId, "checkpoint.json"), "utf8")));
+        const teacher = slot === undefined ? prior.champion : prior.population[slot];
+        if (!validGenome(teacher) || JSON.stringify(prior.inputs) !== JSON.stringify(inputNames) ||
+            JSON.stringify(prior.outputs) !== JSON.stringify(outputNames) ||
+            !teacher.connections.every((e: Genome["connections"][number]) =>
+              this.innovations.get(e.from + ":" + e.to) === e.innovation))
+          throw new Error("Incompatible combat recall lineage");
+        this.recall = this.copy(teacher);
+      }
       this.nextInnovation = saved.nextInnovation;
       this.nextNode = saved.nextNode;
       this.genomes = structuredClone(checkpoint.population).map((genome: Genome) => ({
@@ -571,7 +650,8 @@ export class CombatNeat extends NeatPopulation<CombatBehavior> {
         JSON.stringify(checkpoint.outputs) !== JSON.stringify(outputNames)
       )
         throw new Error("Combat source checkpoint is incompatible");
-      const original = checkpoint.champion as Genome;
+      const original: Genome = spec.combatCandidate === undefined ? checkpoint.champion : checkpoint.population?.[spec.combatCandidate];
+      if (!validGenome(original)) throw new Error("Missing frozen candidate");
       const remap = (id: number) =>
         legacyInputs && id >= inputNames.length - 1 ? id + 1 : id;
       const source: Genome = legacyInputs
@@ -624,7 +704,7 @@ export class CombatNeat extends NeatPopulation<CombatBehavior> {
     }
   }
   private restoreLegacyPopulation(checkpoint: any) {
-    this.evolutionVersion = 1;
+    this.evolutionVersion = 3;
     this.compatibilityThreshold = COMPATIBILITY_THRESHOLD;
     const legacyInputs =
       JSON.stringify(checkpoint.inputs) ===
@@ -738,6 +818,11 @@ export class CombatNeat extends NeatPopulation<CombatBehavior> {
   protected trial(episode: number) {
     return combatTrialPlan(episode, this.spec.agents, this.spec.combatPopulation);
   }
+  protected override assignGenome(index: number, candidate: number) {
+    this.motion.set(index, new CombatMotion());
+    this.switches.delete(index);
+    super.assignGenome(index, candidate);
+  }
   override assign(index: number) {
     if (!this.spec.combatDuel || this.spec.component === "evaluation") {
       super.assign(index);
@@ -751,9 +836,11 @@ export class CombatNeat extends NeatPopulation<CombatBehavior> {
         candidate = offset + combatDuelGenomeSlot(index, this.spec.agents, trial.scenario, trial.evolution);
       } else {
         if (this.duelSeating?.evolution !== trial.evolution || this.duelSeating.scenario !== trial.scenario) {
+          const reverse = trial.scenario === 1 && trial.evolution >= (this.spec.combatMirroredFrom ?? Infinity);
+          const order = combatDuelPopulationOrder(this.genomes.length, reverse ? 0 : trial.scenario, trial.evolution, this.spec.seed);
           this.duelSeating = {
             evolution: trial.evolution, scenario: trial.scenario,
-            order: combatDuelPopulationOrder(this.genomes.length, trial.scenario, trial.evolution, this.spec.seed),
+            order: reverse ? order.map((_,i) => order[i ^ 1]) : order,
           };
         }
         candidate = this.duelSeating.order[offset + index] ?? this.genomes.length;
@@ -762,7 +849,7 @@ export class CombatNeat extends NeatPopulation<CombatBehavior> {
     this.assignGenome(index, candidate);
   }
   act(index: number, observation: PolicyObservation): Action {
-    const output = this.activate(index, () => combatFeatures(observation));
+    const output = this.activate(index, observation.tick, inputNames, () => combatFeatures(observation, this.motion.get(index)));
     if (!output) return {};
     const sneak = output[8] > 0.5 && output[8] > output[5];
     const controls = {
@@ -781,9 +868,12 @@ export class CombatNeat extends NeatPopulation<CombatBehavior> {
     );
     const cues = observation.combat?.cues;
     const slot = cues?.selectedSlot;
-    const switchSlot = slot !== undefined && Math.max(output[12], output[13]) > 0.5 &&
-      output[12] !== output[13];
-    const hotbarSlot = switchSlot ? (slot + (output[12] > output[13] ? 1 : 8)) % 9 : undefined;
+    const press = Math.max(output[12], output[13]) > 0.5 && output[12] !== output[13];
+    const previous = this.switches.get(index);
+    const hotbarSlot = press && !previous?.held && !previous?.remaining
+      ? usefulSlot(cues, output[12] > output[13] ? 1 : -1) : undefined;
+    const switchSlot = hotbarSlot !== undefined;
+    this.switches.set(index, { held: press, remaining: switchSlot ? 6 : Math.max(0, (previous?.remaining ?? 0) - 1) });
     const useOffhand = !switchSlot && output[15] > 0.5 && cues?.offhandConsumable;
     const useMain = !switchSlot && output[14] > 0.5 && slot !== undefined && cues?.hotbar[slot]?.consumable;
     const consume = useOffhand && (!useMain || output[15] > output[14]) ? "off" : useMain ? "main" : undefined;
@@ -819,6 +909,7 @@ export class CombatNeat extends NeatPopulation<CombatBehavior> {
     return {
       kind: "neat-rl",
       session: this.spec.combat,
+      combatRevision: 4,
       duel: this.spec.combatDuel ?? false,
       sourceRunId: this.spec.combatSource,
       resumeRunId: this.spec.combatResume,
@@ -878,13 +969,12 @@ export class CombatNeat extends NeatPopulation<CombatBehavior> {
         batchesPerScenario: this.trial(1).batches,
         episodesPerEvolution: this.trial(1).episodesPerEvolution,
         compatibilityThreshold: this.compatibilityThreshold,
-        targetSpecies: targetSpeciesRange(this.genomes.length),
-        preservedSpeciesCap: Math.floor(this.genomes.length / 2),
+        targetSpecies: combatSpeciesTarget(this.genomes.length),
+        preservedSpeciesCap: combatBudget(this.genomes.length).species,
         evolutionVersion: this.evolutionVersion,
-        immigrantGenomesPerEvolution:
-          this.evolutionVersion === 2
-            ? Math.max(1, Math.floor(this.genomes.length * 0.1))
-            : 0,
+        immigrantGenomesPerEvolution: combatBudget(this.genomes.length).fresh,
+        architectureCells: this.diversity.archive.length,
+        generationsWithoutImprovement: this.diversity.stale,
         speciesStagnationGenerations: SPECIES_STAGNATION_GENERATIONS,
         bestFitness: this.champion?.fitness ?? 0,
         bestWins: this.champion?.wins ?? 0,
@@ -903,6 +993,9 @@ export class CombatPolicy implements Policy {
   }
   async act(observation: PolicyObservation) {
     return this.population.act(this.index, observation);
+  }
+  inspectInputs() {
+    return this.population.inspectInputs(this.index);
   }
   inspectModel() {
     return this.population.inspect("policy", this.index);

@@ -1,0 +1,123 @@
+.tree {
+  font-size: 12px;
+  margin: 10px 0;
+  min-width: 0;
+  --branch: #6d5936;
+}
+.tree .root,
+.tree .row,
+.tree summary,
+.tree ol li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  column-gap: 6px;
+  row-gap: 3px;
+}
+.tree .root {
+  border: 1px solid var(--branch);
+  background: #31291a;
+  padding: 8px;
+  border-radius: 7px;
+}
+.tree .caption {
+  margin-left: 10px;
+  padding: 9px 0 5px 12px;
+  border-left: 1px solid var(--branch);
+  color: #d6bc8b;
+  font-size: 11px;
+}
+.tree ul,
+.tree ol {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.tree ul {
+  margin-left: 10px;
+}
+.tree ul > li {
+  position: relative;
+  padding: 6px 0 6px 13px;
+}
+.tree ul > li::before,
+.tree ul > li::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  height: 16px;
+  width: 9px;
+  border-left: 1px solid var(--branch);
+  border-bottom: 1px solid var(--branch);
+}
+.tree ul > li:not(:last-child)::after {
+  height: 100%;
+  border-bottom: none;
+}
+.tree strong {
+  flex: 1 1 90px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: #e7ebdf;
+}
+.tree b {
+  font:
+    12px Consolas,
+    monospace;
+  color: #e1ba79;
+}
+.tree small {
+  flex-basis: 100%;
+  font-size: 11px;
+  color: #bac8bf;
+  line-height: 1.5;
+}
+.tree .state {
+  font-size: 11px;
+  color: #abb6b0;
+}
+.tree .state[data-trained="true"] {
+  color: #82e3ac;
+}
+.tree summary {
+  cursor: pointer;
+  padding: 5px 0;
+}
+.tree summary::before {
+  content: "+";
+  color: #a4acaa;
+}
+.tree details[open] > summary::before {
+  content: "−";
+}
+.tree ol li {
+  padding: 8px 4px;
+  border-top: 1px solid var(--border);
+}
+.tree button {
+  padding: 3px 0;
+  background: none;
+  border: none;
+  color: var(--green);
+  cursor: pointer;
+  font: inherit;
+  text-decoration: underline;
+}
+.tree[data-expanded="true"] {
+  font-size: 14px;
+  max-width: 680px;
+}
+.tree[data-expanded="true"] strong,
+.tree[data-expanded="true"] .state {
+  font-size: 13px;
+}
+.tree[data-expanded="true"] small {
+  font-size: 12px;
+}
+.tree p {
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.6;
+}

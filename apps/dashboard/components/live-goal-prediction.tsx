@@ -3,6 +3,7 @@ import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import type {
   AgentInputFrame,
+  GoalMemory,
   AgentState,
   GoalModelJob,
   GoalModelSnapshot,
@@ -24,7 +25,9 @@ export function LiveGoalPrediction({
 }) {
   const [models, setModels] = useState<GoalModelJob[]>([]);
   const [selected, setSelected] = useState("");
-  const [frame, setFrame] = useState<AgentInputFrame>();
+  const [frame, setFrame] = useState<
+    AgentInputFrame & { goalMemory?: GoalMemory }
+  >();
   const [prediction, setPrediction] = useState<GoalPrediction>();
   const [error, setError] = useState("");
   const [slot, setSlot] = useState<number>();
@@ -111,16 +114,31 @@ export function LiveGoalPrediction({
           ? {
               objective,
               inventory: live.display,
-              storage_inventories: [],
+              storage_inventories: frame?.goalMemory?.storage ?? [],
               context: {
                 ...worldContext,
+                ...Object.fromEntries(
+                  (frame?.goalMemory?.milestones ?? []).map((id) => [
+                    "completed:" + id,
+                    true,
+                  ]),
+                ),
+                ...Object.fromEntries(
+                  (frame?.goalMemory?.sources ?? [])
+                    .filter((s) => s.seenAt === frame?.at)
+                    .map((s) => ["source:" + s.item, true]),
+                ),
                 health: live.input.context.health,
                 hunger: live.input.context.hunger,
                 exploration_allowed: true,
                 table_accessible: live.input.context.crafting_table_accessible,
-                "source:oak_log": live.input.context.wood_accessible,
-                "source:cobblestone": live.input.context.stone_accessible,
-                "source:raw_iron": live.input.context.iron_accessible,
+                ...(frame?.goalMemory
+                  ? {}
+                  : {
+                      "source:oak_log": live.input.context.wood_accessible,
+                      "source:cobblestone": live.input.context.stone_accessible,
+                      "source:raw_iron": live.input.context.iron_accessible,
+                    }),
               },
             }
           : live.input,
@@ -195,8 +213,9 @@ export function LiveGoalPrediction({
             ))}
           </select>
           <p className="world-help">
-            Storage and historical milestone observations are empty until
-            provided by the agent's memory.
+            {frame?.goalMemory?.storage.length ?? 0} remembered containers ·{" "}
+            {frame?.goalMemory?.milestones.length ?? 0} verified milestones.
+            Only currently open storage is accessible.
           </p>
         </label>
       )}

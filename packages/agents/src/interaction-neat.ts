@@ -21,6 +21,9 @@ function interactionInspection(model: ModelInspection, implementation: string): 
 export class InteractionPolicy implements Policy {
   constructor(private population: MotorNeat, private index: number, private spec: RunSpec) {}
   async reset(_seed: number) { this.population.assign(this.index); }
+  inspectInputs() {
+    return this.population.inspectInputs(this.index);
+  }
   async act(observation: PolicyObservation): Promise<Action> {
     const action = this.population.act(this.index, observation);
     const session = interactionSession(this.spec.interaction!);

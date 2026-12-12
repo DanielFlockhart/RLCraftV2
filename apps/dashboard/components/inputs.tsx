@@ -1,12 +1,28 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
-import { Download } from "lucide-react";
+import Link from "next/link";
+import {
+  ArrowDown,
+  ArrowUpRight,
+  Camera,
+  Code2,
+  Download,
+  Layers3,
+  Radio,
+  Volume2,
+} from "lucide-react";
+import ui from "./workspace.module.css";
+import styles from "./live-inputs.module.css";
+import { Badge } from "./telemetry";
 import { AgentFeed } from "./fabric";
+import { InputChannels, MainInputs, NetworkInputs } from "./input-inspector";
 import {
   defaultInputs,
   inputCatalog,
+  type PreparationState,
   type AgentInputConfig,
   type AgentInputFrame,
+  type AgentInputInspection,
   type AgentState,
 } from "@mlcraft/core";
 function download(value: unknown, name: string) {
@@ -254,10 +270,10 @@ export function InputEditor({
       </details>
       <div className="notice">
         Native vision provides depth and semantic geometry. Server-sound PCM
-        uses vanilla audio assets; prepare them from the Inputs page. Exact RGB
-        is available through the prepared Fabric client backend and its live
-        camera. Mineflayer RGB and complete client audio require an external
-        capture producer. Missing captures remain unavailable.
+        uses vanilla audio assets. Prepare them in Agent fleet → Agent inputs.
+        Exact RGB is available through the prepared Fabric client backend and
+        its live camera. Mineflayer RGB and complete client audio require an
+        external capture producer. Missing captures remain unavailable.
       </div>
     </section>
   );
@@ -286,39 +302,54 @@ function Vision({ frame }: { frame: AgentInputFrame }) {
     context.putImageData(image, 0, 0);
   }, [data]);
   return data?.depth ? (
-    <div className="input-vision">
-      <canvas ref={canvas} width={data.width} height={data.height} />
+    <div className={styles.depth}>
+      <canvas
+        ref={canvas}
+        width={data.width}
+        height={data.height}
+        aria-label="Depth projection"
+      />
       <p>
-        Depth projection · {data.width} × {data.height} · {data.fov}° · purple
-        pixels indicate unknown terrain. This is not a vanilla RGB frame.
+        Depth projection · {data.width} × {data.height}
+        {typeof data.fov === "number" && ` · ${data.fov}°`} · brighter pixels
+        are closer. Purple marks unknown terrain.
       </p>
     </div>
   ) : null;
 }
+export function isConnectedAgent(agent: AgentState) {
+  return ["active", "paused", "dead", "resetting"].includes(agent.status);
+}
+
 export function LiveInputs({
   agents,
   online,
   act,
   selectedAgentId,
   embedded = false,
+  busy = false,
+  onSelectAgent,
+  config,
 }: {
   agents: AgentState[];
   online: boolean;
   act?: (path: string, body?: unknown) => Promise<unknown>;
   selectedAgentId?: string;
   embedded?: boolean;
+  busy?: boolean;
+  onSelectAgent?: (id: string) => void;
+  config?: AgentInputConfig;
 }) {
-  const connected = agents.filter((agent) =>
-    ["active", "paused", "dead", "resetting"].includes(agent.status),
-  );
-  const [selected, setSelected] = useState(""),
-    [frame, setFrame] = useState<AgentInputFrame>(),
+  const connected = agents.filter(isConnectedAgent);
+  const [frame, setFrame] = useState<AgentInputInspection>(),
     [error, setError] = useState(""),
-    [preparation, setPreparation] = useState<any>();
-  const agent = connected.find((a) => a.id === selected) ?? connected[0];
-  useEffect(() => {
-    if (selectedAgentId) setSelected(selectedAgentId);
-  }, [selectedAgentId]);
+    [preparation, setPreparation] = useState<PreparationState>();
+  const [camera, setCamera] = useState(false);
+  const agent = !online
+    ? undefined
+    : selectedAgentId
+      ? connected.find((a) => a.id === selectedAgentId)
+      : connected[0];
   useEffect(() => {
     if (!online || !agent) {
       setFrame(undefined);
@@ -355,7 +386,7 @@ export function LiveInputs({
       controller.abort();
       clearTimeout(timer);
     };
-  }, [agent?.id, agent?.status, online]);
+  }, [agent?.id, agent?.runId, agent?.username, agent?.status, online]);
   useEffect(() => {
     if (!online || embedded) return;
     let stopped = false,
@@ -374,110 +405,226 @@ export function LiveInputs({
       clearTimeout(timer);
     };
   }, [online, embedded]);
+  const samples = Object.entries(frame?.channels ?? {});
+  const ready = samples.filter(
+    ([, sample]) => sample.status === "ready",
+  ).length;
+  const geometry = frame?.channels["vision.geometry"]?.data;
+  const hasDepth = !!(
+    geometry &&
+    typeof geometry === "object" &&
+    "depth" in geometry &&
+    Array.isArray(geometry.depth) &&
+    Array.isArray(geometry.valid) &&
+    typeof geometry.width === "number" &&
+    typeof geometry.height === "number" &&
+    typeof geometry.distance === "number" &&
+    geometry.distance > 0
+  );
+  const tools = (
+    <div className={ui.actions}>
+      {agent && frame?.networkInputs && (
+        <a className={styles.jump} href="#network-inputs">
+          {frame.networkInputs.names.length} network inputs{" "}
+          <ArrowDown size={14} />
+        </a>
+      )}
+      <a className="secondary" href="/api/control/inputs/catalog.json">
+        <Code2 size={15} />
+        JSON catalog
+      </a>
+      <button
+        className="secondary"
+        disabled={!agent || !frame}
+        onClick={() => download(frame, "agent-observation.json")}
+      >
+        <Download size={15} />
+        Export inputs
+      </button>
+    </div>
+  );
   return (
-    <section className="input-live">
-      <div className="panel input-toolbar">
-        {!embedded && (
-          <label>
-            Connected agent
-            <select
-              value={agent?.id ?? ""}
-              onChange={(event) => setSelected(event.target.value)}
-            >
-              {connected.map((a) => (
-                <option key={a.id} value={a.id}>
-                  {a.username} · {a.status}
-                </option>
-              ))}
-            </select>
-          </label>
-        )}
-        <button
-          disabled={!frame}
-          onClick={() => download(frame, "agent-observation.json")}
-        >
-          Export current inputs
-        </button>
-        <a href="/api/control/inputs/catalog.json">Full JSON catalog</a>
-        {!embedded && (
-          <button
-            disabled={!online || !act || preparation?.status === "running"}
-            onClick={async () => {
-              await act?.("inputs/prepare", {});
-            }}
-          >
-            Prepare vanilla audio assets
-          </button>
-        )}
-        {!embedded && (
-          <span>
-            {preparation?.status}
-            {preparation?.error ? ` · ${preparation.error}` : ""}
-          </span>
-        )}
-      </div>
-      {!embedded && agent && (
-        <AgentFeed key={agent.id} agent={agent} online={online} />
+    <div className={ui.workspace}>
+      {embedded ? (
+        tools
+      ) : (
+        <div className={ui.line}>
+          <h2>Live observations</h2>
+          {tools}
+        </div>
+      )}
+      {!embedded && online && connected.length > 0 && (
+        <div className={`panel ${styles.toolbar}`}>
+          <div className={styles.agent}>
+            <label>
+              Connected agent · {connected.length}
+              <select
+                aria-label="Connected agent"
+                value={agent?.id ?? ""}
+                onChange={(event) => onSelectAgent?.(event.target.value)}
+              >
+                {!agent && (
+                  <option disabled value="">
+                    Select an agent
+                  </option>
+                )}
+                {connected.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.username} · {a.runId.slice(0, 8)} · {a.status}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {agent && (
+              <Link
+                href={`/agents/${encodeURIComponent(agent.runId)}/${encodeURIComponent(agent.username)}`}
+                className="secondary"
+                aria-label={`Inspect ${agent.username}`}
+                title="Open agent details"
+              >
+                <ArrowUpRight size={16} />
+              </Link>
+            )}
+          </div>
+          <div>
+            <span>Channels ready</span>
+            <strong>{frame ? `${ready} / ${samples.length}` : "—"}</strong>
+          </div>
+          <div>
+            <span>Training step</span>
+            <strong>{frame?.tick.toLocaleString() ?? "—"}</strong>
+          </div>
+          <div>
+            <span>Frame</span>
+            <strong>{frame?.sequence.toLocaleString() ?? "—"}</strong>
+          </div>
+          <div>
+            <span>Sampled at</span>
+            <strong>
+              {frame ? new Date(frame.at).toLocaleTimeString() : "—"}
+            </strong>
+          </div>
+        </div>
       )}
       {!agent ? (
-        <div className="panel input-note">
-          {embedded
-            ? "This agent is disconnected. Live inputs require an active connection."
-            : "Start a training run to inspect its connected agents. Configure channels in ‘New training run’."}
-        </div>
-      ) : error ? (
-        <div className="panel input-note" role="status">
-          {error}
-        </div>
-      ) : frame ? (
-        <>
-          <div className="panel input-note">
-            Frame {frame.sequence} · training step {frame.tick} ·{" "}
-            {new Date(frame.at).toLocaleTimeString()} · lost events{" "}
-            {frame.diagnostics.droppedEvents} · dropped bytes{" "}
-            {frame.diagnostics.droppedBytes.toLocaleString()}
-          </div>
-          <Vision frame={frame} />
-          <div className="input-live-grid">
-            {Object.entries(frame.channels).map(([id, sample]) => (
-              <details className="panel input-sample" key={id}>
-                <summary>
-                  <strong>
-                    {inputCatalog.channels.find((d) => d.id === id)?.label ??
-                      id}
-                  </strong>
-                  <span>{sample.status}</span>
-                </summary>
-                <p>
-                  {id} · {sample.source} · sampled{" "}
-                  {new Date(sample.sampledAt).toLocaleTimeString()} ·{" "}
-                  {sample.durationMs?.toFixed(1)}ms
-                </p>
-                {sample.reason ? (
-                  <p>{sample.reason}</p>
-                ) : (
-                  <pre>
-                    {JSON.stringify(
-                      id === "vision.rgb" && (sample.data as any)?.frame
-                        ? {
-                            frame: {
-                              ...(sample.data as any).frame,
-                              data: "RGB bytes omitted from preview; export current inputs to inspect.",
-                            },
-                          }
-                        : sample.data,
-                      null,
-                      2,
-                    )}
-                  </pre>
-                )}
-              </details>
-            ))}
-          </div>
-        </>
+        <section className={`panel ${ui.empty} ${styles.idle}`}>
+          <Radio size={26} />
+          <h3>
+            {!online
+              ? "Inputs offline"
+              : selectedAgentId && !embedded
+                ? "Agent disconnected"
+                : "No connected agent"}
+          </h3>
+          <p>
+            {!online
+              ? "Waiting for the control service."
+              : embedded
+                ? "Live inputs require an active connection."
+                : connected.length
+                  ? "Select another connected agent above to see its inputs."
+                  : "Start a training run or open the agent preview to inspect inputs."}
+          </p>
+        </section>
       ) : (
-        <div className="panel input-note">Waiting for agent inputs…</div>
+        <div className={styles.layout} key={agent.id}>
+          <div className={styles.left}>
+            {(!embedded || hasDepth) && (
+              <section className={`panel ${styles.visual}`}>
+                <div className={ui.line}>
+                  <h2>Agent view</h2>
+                  {!embedded && hasDepth && (
+                    <div className={styles.tabs}>
+                      <button
+                        aria-pressed={!camera}
+                        onClick={() => setCamera(false)}
+                      >
+                        <Layers3 size={14} />
+                        Depth
+                      </button>
+                      <button
+                        aria-pressed={camera}
+                        onClick={() => setCamera(true)}
+                      >
+                        <Camera size={14} />
+                        Camera
+                      </button>
+                    </div>
+                  )}
+                </div>
+                {frame && hasDepth && (!camera || embedded) ? (
+                  <Vision frame={frame} />
+                ) : !frame && !error ? (
+                  <p>Loading agent view…</p>
+                ) : (
+                  !embedded && (
+                    <AgentFeed key={agent.id} agent={agent} online={online} />
+                  )
+                )}
+              </section>
+            )}
+            {frame && (
+              <section className={`panel ${styles.health}`}>
+                <h3>Frame diagnostics</h3>
+                {embedded && (
+                  <p>
+                    Frame {frame.sequence} · Step {frame.tick} ·{" "}
+                    {new Date(frame.at).toLocaleTimeString()}
+                  </p>
+                )}
+                <div className={ui.line}>
+                  Lost events{" "}
+                  <strong data-warning={frame.diagnostics.droppedEvents > 0}>
+                    {frame.diagnostics.droppedEvents.toLocaleString()}
+                  </strong>
+                </div>
+                <div className={ui.line}>
+                  Dropped bytes{" "}
+                  <strong data-warning={frame.diagnostics.droppedBytes > 0}>
+                    {frame.diagnostics.droppedBytes.toLocaleString()}
+                  </strong>
+                </div>
+              </section>
+            )}
+          </div>
+          {frame ? (
+            <MainInputs frame={frame} />
+          ) : (
+            <p role="status" className={ui.empty}>
+              {error || "Waiting for agent inputs…"}
+            </p>
+          )}
+        </div>
       )}
-    </section>
+      {agent && frame?.networkInputs && (
+        <NetworkInputs inputs={frame.networkInputs} />
+      )}
+      {(!embedded || (agent && frame)) && (
+        <InputChannels
+          frame={agent ? frame : undefined}
+          config={config}
+          embedded={embedded}
+        />
+      )}
+      {!embedded && (
+        <div className={`panel ${styles.audio}`}>
+          <Volume2 size={18} />
+          <div>
+            <h3>Vanilla audio assets</h3>
+            <p>{preparation?.error || "Used for server sound samples."}</p>
+          </div>
+          {preparation?.status && <Badge status={preparation.status} />}
+          <button
+            className="secondary"
+            disabled={
+              !online || busy || !act || preparation?.status === "running"
+            }
+            onClick={() => act?.("inputs/prepare", {})}
+          >
+            Prepare audio assets
+          </button>
+        </div>
+      )}
+    </div>
   );
 }

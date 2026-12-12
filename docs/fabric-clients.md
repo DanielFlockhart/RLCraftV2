@@ -25,11 +25,11 @@ the same username.
    frames per second, view distance, HUD visibility and whether to show local game
    windows. Selecting Fabric enables the RGB policy channel by default. Its other
    supported inputs are listed in the backend's coverage panel.
-5. In **Agents**, click an agent row/name or **View state & perspective** to open
+5. In **Agent fleet → Roster**, click an agent's name to open
    its dedicated inspector at `/agents/<run-id>/<username>`. It shows health,
    hunger, position, inventory, training progress and selected input channels
    alongside its active first-person feed. You can also select an agent in
-   **Agent inputs**. Pause viewing and change
+   **Agent fleet → Agent inputs**. Pause viewing and change
    viewer refresh independently of training. Offline, unavailable and stale images
    are explicitly shown; old images are not presented as live.
 

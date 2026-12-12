@@ -1,36 +1,31 @@
 "use client";
-import { useEffect, useState, useCallback } from "react";
+import {isCurriculum} from "../../../packages/core/src/curriculum";
+import { Suspense, useEffect, useState, useCallback } from "react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
+import dynamic from "next/dynamic";
+import { useSearchParams } from "next/navigation";
 import {
   ArrowUpRight,
   ChevronRight,
   CircleHelp,
-  Cpu,
   Download,
-  FlaskConical,
-  Pause,
   PanelLeftClose,
   PanelLeftOpen,
   Play,
   Plus,
-  RefreshCw,
-  Search,
-  Server,
   Square,
-  Terminal,
-  Users,
   X,
   Map,
 } from "lucide-react";
-import { Badge, Chart, format } from "../components/telemetry";
-import { TrainingWorlds } from "../components/worlds";
+import { Badge, Chart } from "../components/telemetry";
+import { ServerDashboard } from "../components/server-dashboard";
 import { AgentSetupEditor } from "../components/agent-setup";
-import { ArchiveStatus } from "../components/archive";
+import { Overview } from "../components/overview";
 import { ArenaEditor } from "../components/arenas";
 import { PlaybackSetup, PlaybackControls } from "../components/playback";
 import { TrainingRulesEditor } from "../components/training-rules";
 import { ArchitectureExplorer } from "../components/architecture-explorer";
+import { SkillTraining } from "../components/skill-training";
 import { Progress } from "../components/progress";
 import { Datasets } from "../components/datasets";
 import { GoalModels } from "../components/goal-models";
@@ -39,7 +34,8 @@ import {
   PlannedTrainingStage,
 } from "../components/training-stages";
 import { trainingStages, type TrainingStageId } from "../lib/training-stages";
-import { InputEditor, LiveInputs } from "../components/inputs";
+import { InputEditor, isConnectedAgent } from "../components/inputs";
+import { AgentFleet } from "../components/agent-fleet";
 import { BackendSelector } from "../components/backends";
 import { FabricSettings } from "../components/fabric";
 import { defaultInputs } from "@mlcraft/core";
@@ -48,24 +44,39 @@ import { AgentDetails } from "../components/agent-details";
 import { AgentMinimap } from "../components/agent-minimap";
 import { LocomotionTraining } from "../components/locomotion-training";
 import { MotorTraining } from "../components/motor-training";
+import {CurriculumWorkspace} from "../components/curriculum-workspace";
+import {PlanningWorkspace} from "../components/planning-workspace";
+import {isGoal,isPerception,isMemory} from "../lib/training-progress";
+import {PerceptionTraining} from "../components/perception-training";
 import { SegmentationTraining } from "../components/segmentation-training";
 import { CombatTraining } from "../components/combat-training";
 import { InteractionTraining } from "../components/interaction-training";
 import { trainingPhases } from "../lib/training-stages";
-import type { Snapshot, RunSpec, Run, StageId, LogEntry } from "@mlcraft/core";
-type View =
-  | "overview"
-  | "training"
-  | "agents"
-  | "architecture"
-  | "progress"
-  | "inputs"
-  | "datasets"
-  | "server"
-  | "logs";
+import type { Snapshot, RunSpec, Run, StageId } from "@mlcraft/core";
+const DataScience = dynamic(() => import("../components/data-science"), { loading: () => <p>Loading Data Science…</p> });
+const sections = [
+  { id: "overview", label: "Overview", icon: "compass" },
+  {
+    id: "training",
+    label: "Training stages",
+    icon: "experience_bottle",
+  },
+  { id: "agents", label: "Agent fleet", icon: "crafting_table" },
+  { id: "architecture", label: "Architecture", icon: "diamond" },
+  { id: "progress", label: "Progress", icon: "experience_bottle" },
+  { id: "datasets", label: "Datasets", icon: "book" },
+  { id: "server", label: "Server & logs", icon: "furnace" },
+  { id: "data-science", label: "Data Science", icon: "emerald" },
+] as const;
+type View = (typeof sections)[number]["id"];
 const active = ["running", "paused", "pausing", "queued"];
+function DashboardRoute({ sync }: { sync: (params: URLSearchParams) => void }) {
+  const params = useSearchParams();
+  useEffect(() => sync(params), [params, sync]);
+  return null;
+}
+
 export default function Dashboard() {
-  const router = useRouter();
   const [data, setData] = useState<Snapshot>();
   const [view, setView] = useState<View>("overview");
   const [online, setOnline] = useState(false);
@@ -74,6 +85,10 @@ export default function Dashboard() {
   const [modal, setModal] = useState(false);
   const [selected, setSelected] = useState<string>("");
   const [trainingStage, setTrainingStage] = useState<TrainingStageId>();
+  const [trainingFilters, setTrainingFilters] = useState({
+    roadmap: false,
+    search: "",
+  });
   const [completedStages, setCompletedStages] = useState<TrainingStageId[]>([]);
   const [minimapOpen, setMinimapOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -176,34 +191,39 @@ export default function Dashboard() {
   const selectedTrainingStage = trainingStages.find(
     (stage) => stage.id === trainingStage,
   );
-  const phaseGoalStage = view === "training" && trainingStage === "phase1a";
-  useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    if (params.get("view") === "agents") setView("agents");
-    if (params.get("view") === "datasets") setView("datasets");
-    if (params.get("view") === "goal-models") {
+  const phaseGoalStage = view === "training" && isGoal(trainingStage);
+  const [minecraftLogs, setMinecraftLogs] = useState(false);
+  const syncRoute = useCallback((params: URLSearchParams) => {
+    const requested = params.get("view");
+    if (requested === "server" || requested === "logs") {
+      setView("server");
+      setSelected(params.get("run") ?? "");
+      setMinecraftLogs(params.get("source") === "minecraft");
+    } else if (requested === "inputs" || requested === "agents") {
+      setView("agents");
+      setSelected("");
+    } else if (requested === "goal-models") {
       setView("training");
       setTrainingStage("phase1a");
-    }
-    if (params.get("view") === "training") {
+    } else if (requested === "training") {
       setView(params.get("run") ? "overview" : "training");
       setSelected(params.get("run") ?? "");
       const stage = trainingStages.find(
         (entry) => entry.id === params.get("stage"),
       );
-      if (stage) setTrainingStage(stage.id);
+      setTrainingStage(stage?.id);
+    } else {
+      const destination = sections.find((section) => section.id === requested);
+      setView(destination?.id ?? "overview");
     }
   }, []);
+  const [detailFailed, setDetailFailed] = useState(false);
   const [detail, setDetail] = useState<{
     run: Run;
     metrics: Snapshot["metrics"];
     agents: Snapshot["agents"];
     logs: Snapshot["logs"];
   }>();
-  const [query, setQuery] = useState("");
-  const [level, setLevel] = useState("all");
-  const [command, setCommand] = useState("");
-  const [sourceJar, setSourceJar] = useState("");
   const [spec, setSpec] = useState<RunSpec>({
     stage: "movement",
     mode: "minecraft",
@@ -249,14 +269,25 @@ export default function Dashboard() {
     let stopped = false;
     async function poll() {
       try {
-        const r = await fetch(`/api/control/runs/${selected}`, {
-          signal: controller.signal,
-        });
-        if (r.ok) setDetail(await r.json());
-      } catch {}
+        const r = await fetch(
+          `/api/control/runs/${encodeURIComponent(selected)}`,
+          {
+            signal: controller.signal,
+          },
+        );
+        if (!r.ok) throw new Error("Run unavailable");
+        const next = await r.json();
+        if (!stopped) {
+          setDetail(next);
+          setDetailFailed(false);
+        }
+      } catch {
+        if (!stopped) setDetailFailed(true);
+      }
       if (!stopped) timer = setTimeout(poll, 2000);
     }
     setDetail(undefined);
+    setDetailFailed(false);
     void poll();
     return () => {
       stopped = true;
@@ -292,17 +323,6 @@ export default function Dashboard() {
     (agent) => agent.runId === previewRun?.id,
   );
   const serverStatus = online ? data?.server.status : undefined;
-  const serverStatusLabel = !serverStatus
-    ? "Unknown"
-    : serverStatus === "running"
-      ? "Online"
-      : serverStatus === "starting"
-        ? "Starting…"
-        : serverStatus === "stopping"
-          ? "Stopping…"
-          : serverStatus === "failed"
-            ? "Offline · failed"
-            : "Offline";
   const canStartServer =
     !busy &&
     online &&
@@ -312,160 +332,26 @@ export default function Dashboard() {
     data?.agents.filter((a) =>
       active.includes(runs.find((r) => r.id === a.runId)?.status ?? ""),
     ) ?? [];
-  const liveAgentCount = agents.filter((agent) =>
-    ["active", "paused", "resetting", "dead"].includes(agent.status),
-  ).length;
+  const liveAgentCount = online ? agents.filter(isConnectedAgent).length : 0;
   const focus = selected
-    ? (detail?.run ?? runs.find((r) => r.id === selected))
+    ? detail?.run.id === selected
+      ? detail.run
+      : runs.find((r) => r.id === selected)
     : (runs.find((r) => r.status === "running") ?? runs[0]);
   const metrics = selected
-    ? (detail?.metrics ?? [])
+    ? detail?.run.id === selected
+      ? detail.metrics
+      : []
     : (data?.metrics.filter((m) => m.runId === focus?.id) ?? []);
-  const last = metrics.at(-1);
-  const host = data?.hostMetrics.at(-1);
-  const logs = (selected ? detail?.logs : data?.logs) ?? [];
-  const filteredLogs = logs.filter(
-    (l) =>
-      (level === "all" || l.level === level) &&
-      `${l.source} ${l.message}`.toLowerCase().includes(query.toLowerCase()),
-  );
   function newRun(stage?: StageId) {
     setSpec((s) => ({ ...s, stage: stage ?? s.stage }));
     setModal(true);
   }
-  function runTable() {
-    const tableRuns = runs;
-    return (
-      <div className="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Run / stage</th>
-              <th>Status</th>
-              <th>Progress</th>
-              <th>Agents</th>
-              <th>Mode</th>
-              <th>Actions</th>
-            </tr>
-          </thead>
-          <tbody>
-            {tableRuns.map((run) => (
-              <tr
-                key={run.id}
-                className={selected === run.id ? "selected" : ""}
-              >
-                <td>
-                  <button
-                    className="run-link"
-                    onClick={() => setSelected(run.id)}
-                  >
-                    {run.spec.stage.replaceAll("_", " ")}{" "}
-                    <ArrowUpRight size={13} />
-                  </button>
-                  <small className="mono">
-                    {run.id.slice(0, 8)} · {run.spec.component}
-                  </small>
-                </td>
-                <td>
-                  <Badge status={run.status} />
-                </td>
-                <td>
-                  <div className="progress">
-                    <i style={{ width: `${run.progress * 100}%` }} />
-                  </div>
-                  <small>
-                    Episode {run.episode}/{run.spec.episodes} ·{" "}
-                    {format(run.progress * 100, 0)}%
-                  </small>
-                </td>
-                <td>{run.spec.agents}</td>
-                <td>
-                  <span className="mode-tag">{run.spec.mode}</span>
-                </td>
-                <td>
-                  <div className="actions">
-                    {run.status === "running" && (
-                      <button
-                        disabled={busy || !online}
-                        title="Pause run"
-                        aria-label="Pause run"
-                        onClick={() => act(`runs/${run.id}/pause`)}
-                      >
-                        <Pause size={14} />
-                      </button>
-                    )}
-                    {run.status === "paused" && (
-                      <button
-                        disabled={busy || !online}
-                        title="Resume run"
-                        aria-label="Resume run"
-                        onClick={() => act(`runs/${run.id}/resume`)}
-                      >
-                        <Play size={14} />
-                      </button>
-                    )}
-                    {active.includes(run.status) ? (
-                      <button
-                        disabled={busy || !online}
-                        title="Cancel run"
-                        aria-label="Cancel run"
-                        onClick={() => act(`runs/${run.id}/cancel`)}
-                      >
-                        <Square size={14} />
-                      </button>
-                    ) : (
-                      <button
-                        disabled={busy || !online}
-                        title="Rerun with same configuration"
-                        aria-label="Rerun"
-                        onClick={() => act(`runs/${run.id}/rerun`)}
-                      >
-                        <RefreshCw size={14} />
-                      </button>
-                    )}
-                  </div>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-        {!tableRuns.length && (
-          <div className="empty">
-            <FlaskConical size={28} />
-            <h3>Your first experiment starts here</h3>
-            <p>Choose a stage and run the simulator to verify your pipeline.</p>
-            <button
-              className="primary"
-              disabled={!online}
-              onClick={() => newRun()}
-            >
-              <Plus size={15} /> Create run
-            </button>
-          </div>
-        )}
-      </div>
-    );
-  }
-  function logPanel() {
-    return (
-      <div className="log-panel">
-        {filteredLogs.length ? (
-          filteredLogs.slice(-120).map((log: LogEntry) => (
-            <div className="log-line" key={log.id}>
-              <time>{new Date(log.at).toLocaleTimeString()}</time>
-              <span className={`log-level ${log.level}`}>{log.level}</span>
-              <span className="log-source">{log.source}</span>
-              <span>{log.message}</span>
-            </div>
-          ))
-        ) : (
-          <p className="muted">No matching log entries.</p>
-        )}
-      </div>
-    );
-  }
   return (
     <div className="shell">
+      <Suspense fallback={null}>
+        <DashboardRoute sync={syncRoute} />
+      </Suspense>
       <aside
         className={`sidebar${sidebarCollapsed ? " sidebar--collapsed" : ""}`}
       >
@@ -510,23 +396,7 @@ export default function Dashboard() {
           WORKSPACE <span>LOCAL</span>
         </div>
         <nav id="dashboard-navigation" aria-label="Dashboard sections">
-          {(
-            [
-              { id: "overview", label: "Overview", icon: "compass" },
-              {
-                id: "training",
-                label: "Training stages",
-                icon: "experience_bottle",
-              },
-              { id: "agents", label: "Agent fleet", icon: "crafting_table" },
-              { id: "architecture", label: "Architecture", icon: "diamond" },
-              { id: "progress", label: "Progress", icon: "experience_bottle" },
-              { id: "inputs", label: "Agent inputs", icon: "compass" },
-              { id: "datasets", label: "Datasets", icon: "book" },
-              { id: "server", label: "Minecraft server", icon: "furnace" },
-              { id: "logs", label: "Activity & logs", icon: "book" },
-            ] as const
-          ).map((item) => (
+          {sections.map((item) => (
             <button
               key={item.id}
               className={view === item.id ? "nav-active" : ""}
@@ -534,13 +404,17 @@ export default function Dashboard() {
               aria-current={view === item.id ? "page" : undefined}
               title={sidebarCollapsed ? item.label : undefined}
               onClick={() => {
+                window.history.replaceState(
+                  null,
+                  "",
+                  item.id === "overview" ? "/" : `/?view=${item.id}`,
+                );
                 setView(item.id);
-                if (item.id === "training") {
+                if (item.id === "training" || item.id === "server" || item.id === "data-science") {
                   setTrainingStage(undefined);
                   setSelected("");
-                  window.history.replaceState(null, "", "/?view=training");
+                  setMinecraftLogs(false);
                 }
-                setQuery("");
               }}
             >
               <MinecraftIcon name={item.icon} size={24} />
@@ -564,45 +438,7 @@ export default function Dashboard() {
             </button>
           ))}
         </nav>
-        <section className="sidebar-server" aria-label="Minecraft server">
-          <div className="sidebar-server-heading">
-            <MinecraftIcon name="furnace" size={24} />
-            <strong>Minecraft server</strong>
-          </div>
-          <p className="sidebar-server-status" role="status">
-            <span
-              className={`dot ${serverStatus === "running" ? "live" : serverStatus === "starting" || serverStatus === "stopping" ? "pending" : serverStatus ? "offline" : ""}`}
-              aria-hidden="true"
-            />
-            {serverStatusLabel}
-          </p>
-          <button
-            className="primary"
-            disabled={!canStartServer}
-            onClick={() => act("server/start")}
-          >
-            <Play size={14} aria-hidden="true" />
-            {serverStatus === "running"
-              ? "Server online"
-              : serverStatus === "starting"
-                ? "Starting server…"
-                : serverStatus === "stopping"
-                  ? "Stopping server…"
-                  : "Start server"}
-          </button>
-          {!online && <p>Waiting for control service.</p>}
-          {online && data?.preparation?.status === "running" && (
-            <p>Server preparation in progress.</p>
-          )}
-        </section>
         <div className="sidebar-bottom">
-          <div className="local-card">
-            <span className={`dot ${online ? "live" : ""}`} />
-            <strong>
-              {online ? "Control service online" : "Control service offline"}
-            </strong>
-            <p>127.0.0.1 · private workspace</p>
-          </div>
           <div className="build-label">
             <CircleHelp size={14} /> Infrastructure v0.1 <span>Node 24</span>
           </div>
@@ -612,25 +448,7 @@ export default function Dashboard() {
         <header className="topbar">
           <div className="breadcrumbs">
             Workspace <ChevronRight size={13} />{" "}
-            <b>
-              {view === "overview"
-                ? "Overview"
-                : view === "training"
-                  ? "Training stages"
-                  : view === "agents"
-                    ? "Agent fleet"
-                    : view === "server"
-                      ? "Minecraft server"
-                      : view === "architecture"
-                        ? "Architecture"
-                        : view === "inputs"
-                          ? "Agent inputs"
-                          : view === "datasets"
-                            ? "Datasets"
-                            : view === "progress"
-                              ? "Progress"
-                              : "Activity & logs"}
-            </b>
+            <b>{sections.find((section) => section.id === view)?.label}</b>
           </div>
           <div className="top-status">
             {serverStatus === "running" && (
@@ -647,49 +465,15 @@ export default function Dashboard() {
           </div>
         </header>
         <div className="content">
-          <div className="page-heading">
-            <div>
-              <div className="eyebrow">CONTROL ROOM / {view.toUpperCase()}</div>
-              <h1>
-                {view === "overview"
-                  ? "A better place to train."
-                  : view === "training"
-                    ? "Build skills. Then combine them."
-                    : view === "agents"
-                      ? "Your agent fleet."
-                      : view === "server"
-                        ? "The world behind your runs."
-                        : view === "architecture"
-                          ? "How the learning system fits together."
-                          : view === "inputs"
-                            ? "What your agents can perceive."
-                            : view === "datasets"
-                              ? "Data for each training stage."
-                              : view === "progress"
-                                ? "Every milestone on the way to the End."
-                                : "Every event, in context."}
-              </h1>
-              <p>
-                {view === "overview"
-                  ? "Orchestrate agents, run experiments, and see what happens."
-                  : view === "training"
-                    ? "The training roadmap, from state representations to full-game reinforcement learning."
-                    : view === "agents"
-                      ? "Agents belong to isolated run workers and share a bounded capacity."
-                      : view === "server"
-                        ? "Manage the local Java process and inspect its console output."
-                        : view === "architecture"
-                          ? "Explore every component, its model records and measured performance."
-                          : view === "inputs"
-                            ? "Inspect selected, realtime inputs from each player connection."
-                            : view === "datasets"
-                              ? "Run generators, expand datasets, and download versioned results."
-                              : view === "progress"
-                                ? "Track survival routes, required resources and the first agent to reach each checkpoint."
-                                : "Persistent, structured logs from the control service, workers, and server."}
-              </p>
-            </div>
-            {view !== "training" && (
+          {view === "progress" && (
+            <div className="page-heading">
+              <div>
+                <h1>Progress</h1>
+                <p>
+                  Track survival routes, required resources and the first agent
+                  to reach each checkpoint.
+                </p>
+              </div>
               <button
                 className="primary"
                 disabled={!online || busy}
@@ -697,8 +481,8 @@ export default function Dashboard() {
               >
                 <Plus size={16} /> New training run
               </button>
-            )}
-          </div>
+            </div>
+          )}
           {!online && (
             <div className="notice warn">
               Control service unavailable. Run <code>npm run dev</code> from the
@@ -713,214 +497,50 @@ export default function Dashboard() {
               </button>
             </div>
           )}
-          {view !== "training" && (
-            <div className="notice">
-              <FlaskConical size={16} />
-              <span>
-                Live agent policies and skill trainers are placeholders;
-                simulator runs verify plumbing. Train supervised Phase 1A models
-                in{" "}
-                <Link href="/?view=training&stage=phase1a">
-                  Training stages / Phase 1A
-                </Link>
-                .
-              </span>
-              <span className="notice-tag">AI EXTENSION POINTS</span>
-            </div>
-          )}
-          {(view === "overview" || view === "agents") && (
-            <div className="stats">
-              {[
-                {
-                  label: "Minecraft server",
-                  value: data?.server.status ?? "offline",
-                  sub: data?.server.pid
-                    ? `Process ${data.server.pid}`
-                    : "Managed Java process",
-                  icon: Server,
-                },
-                {
-                  label: "Active agents",
-                  value: String(data?.capacity.activeAgents ?? 0),
-                  sub: `of ${data?.capacity.maxAgents ?? 64} available slots`,
-                  icon: Users,
-                },
-                {
-                  label: "Running experiments",
-                  value: String(data?.capacity.activeRuns ?? 0),
-                  sub: `${runs.filter((r) => r.status === "queued").length} queued · ${data?.capacity.maxRuns ?? 2} worker slots`,
-                  icon: FlaskConical,
-                },
-                {
-                  label: "Control memory",
-                  value: host ? `${format(host.memoryMb, 0)} MB` : "—",
-                  sub: host
-                    ? `${format(host.cpuPercent)}% CPU · control process`
-                    : "Waiting for telemetry",
-                  icon: Cpu,
-                },
-              ].map((stat) => (
-                <div className="stat" key={stat.label}>
-                  <div>
-                    {stat.label}
-                    <stat.icon size={17} />
-                  </div>
-                  <strong
-                    className={
-                      stat.label === "Minecraft server" ? "status-value" : ""
-                    }
-                  >
-                    {stat.value}
-                  </strong>
-                  <small>{stat.sub}</small>
-                </div>
-              ))}
-            </div>
-          )}
-          {view === "overview" && (
-            <>
-              <div className="section-heading">
-                <h2>
-                  Performance <span className="live-pill">LIVE</span>
-                </h2>
-                <div className="performance-selector">
-                  <select
-                    aria-label="Performance run"
-                    value={selected}
-                    onChange={(e) => setSelected(e.target.value)}
-                  >
-                    <option value="">Latest active run</option>
-                    {runs.map((r) => (
-                      <option key={r.id} value={r.id}>
-                        {r.spec.stage} · {r.id.slice(0, 8)}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-              <div className="chart-grid">
-                <section className="panel">
-                  <div className="panel-heading">
-                    <div>
-                      <h3>Agent throughput</h3>
-                      <p>
-                        Completed agent steps per second ·{" "}
-                        {focus?.spec.mode ?? "no run"}
-                      </p>
-                    </div>
-                    <strong>
-                      {last ? format(last.stepsPerSecond) : "—"}{" "}
-                      <small>steps/s</small>
-                    </strong>
-                  </div>
-                  <Chart
-                    data={metrics as unknown as Array<Record<string, number>>}
-                    field="stepsPerSecond"
-                    label="Steps / second"
-                  />
-                </section>
-                <section className="panel">
-                  <div className="panel-heading">
-                    <div>
-                      <h3>Control process health</h3>
-                      <p>CPU utilization · control service only</p>
-                    </div>
-                    <strong>
-                      {host ? format(host.cpuPercent) : "—"}{" "}
-                      <small>% CPU</small>
-                    </strong>
-                  </div>
-                  <Chart
-                    data={
-                      (data?.hostMetrics ?? []) as unknown as Array<
-                        Record<string, number>
-                      >
-                    }
-                    field="cpuPercent"
-                    color="#b4a0f5"
-                    label="CPU percent"
-                  />
-                </section>
-              </div>
-              <div className="section-heading">
-                <h2>
-                  Training runs <span className="count">{runs.length}</span>
-                </h2>
-                <button
-                  className="text-button"
-                  onClick={() => setView("training")}
-                >
-                  Explore stages <ArrowUpRight size={14} />
-                </button>
-              </div>
-              <section className="panel">{runTable()}</section>
-              <ArchiveStatus
-                state={data?.archive}
-                disabled={!online || busy}
-                sync={() => act("archive/sync")}
-              />
-            </>
-          )}
           {view === "training" && (
             <>
               {trainingStage && (
                 <div className="stage-detail-heading">
-                  <button
-                    onClick={() => {
-                      setTrainingStage(undefined);
-                      setSelected("");
-                      window.history.replaceState(null, "", "/?view=training");
-                    }}
-                  >
-                    Back to training stages
-                  </button>
-                  <h2>
-                    <label className="phase-check">
-                      <input
-                        type="checkbox"
-                        checked={
-                          !!trainingStage && completedStages.includes(trainingStage)
-                        }
-                        onChange={() => {
-                          if (trainingStage) toggleStage(trainingStage);
-                        }}
-                      />
-                      Phase {selectedTrainingStage?.code} ·{" "}
-                      {selectedTrainingStage?.name}
-                    </label>
-                  </h2>
+                  <Link className="secondary" href="/?view=training">
+                    ← Training overview
+                  </Link>
+                  <h1>
+                    {trainingStage === "phase0"
+                      ? "Agent preview"
+                      : selectedTrainingStage?.name}
+                  </h1>
+                  <label className="phase-check">
+                    <input
+                      type="checkbox"
+                      checked={completedStages.includes(trainingStage)}
+                      onChange={() => toggleStage(trainingStage)}
+                    />
+                    Phase {selectedTrainingStage?.code} complete
+                  </label>
                 </div>
               )}
               {!trainingStage && (
                 <TrainingStages
                   runs={runs}
+                  metrics={data?.metrics ?? []}
                   online={online}
+                  filters={trainingFilters}
+                  onFilter={setTrainingFilters}
                   completedStages={completedStages}
                   completedPhases={completedPhases}
                   onTogglePhase={togglePhase}
                   onToggleStage={toggleStage}
-                  onViewRun={(id) => {
-                    setSelected(id);
-                    setView("overview");
-                    window.history.replaceState(
-                      null,
-                      "",
-                      `/?view=training&run=${id}`,
-                    );
-                  }}
-                  onOpen={(id) => {
-                    setTrainingStage(id);
-                    setSelected("");
-                    window.history.replaceState(
-                      null,
-                      "",
-                      `/?view=training&stage=${id}`,
-                    );
-                  }}
                 />
               )}
-              {phaseGoalStage && <GoalModels online={online} />}
-              {trainingStage === "phase2b" && <SegmentationTraining online={online} />}
+              {isCurriculum(trainingStage)&&<CurriculumWorkspace key={trainingStage} stage={trainingStage} online={online} agents={data?.agents??[]} runs={runs}/>}
+              {isMemory(trainingStage) && <PlanningWorkspace stage={trainingStage} runs={runs} agents={data?.agents??[]} online={online}/>}
+              {phaseGoalStage && <GoalModels key={trainingStage} stage={trainingStage} online={online} agents={data?.agents ?? []} runs={runs} />}
+              {isPerception(trainingStage) && <PerceptionTraining agents={data?.agents??[]} stage={trainingStage} key={trainingStage} online={online}/> }
+              {trainingStage === "phase2b" && (
+                <SegmentationTraining online={online} />
+              )}
+              {selectedTrainingStage?.phase===3 && trainingStage && /^phase3[a-d]$/.test(trainingStage) &&
+                <a className="secondary" href="#specialists">Individual skill networks</a>}
               {trainingStage === "phase3a" && (
                 <MotorTraining
                   runs={runs}
@@ -929,14 +549,34 @@ export default function Dashboard() {
                   maxAgents={data?.capacity.maxAgents ?? 64}
                 />
               )}
-              {trainingStage === "phase3b" && <LocomotionTraining runs={runs} online={online} act={act} maxAgents={data?.capacity.maxAgents ?? 64} />}
+              {trainingStage === "phase3b" && (
+                <LocomotionTraining
+                  runs={runs}
+                  online={online}
+                  act={act}
+                  maxAgents={data?.capacity.maxAgents ?? 64}
+                />
+              )}
               {trainingStage === "phase3d" && (
-                <CombatTraining runs={runs} online={online} act={act}
-                  maxAgents={data?.capacity.maxAgents ?? 64} />
+                <CombatTraining
+                  runs={runs}
+                  online={online}
+                  act={act}
+                  maxAgents={data?.capacity.maxAgents ?? 64}
+                />
               )}
               {trainingStage === "phase3c" && (
-                <InteractionTraining runs={runs} online={online} act={act}
-                  maxAgents={data?.capacity.maxAgents ?? 64} />
+                <InteractionTraining
+                  runs={runs}
+                  online={online}
+                  act={act}
+                  maxAgents={data?.capacity.maxAgents ?? 64}
+                />
+              )}
+              {trainingStage && selectedTrainingStage?.phase===3 && (
+                <SkillTraining key={trainingStage} stage={trainingStage} runs={runs} available={data?.stages.some(s=>s.id==="skill")??false}
+                  online={online} act={act} maxAgents={data?.capacity.maxAgents??64}
+                  metrics={data?.metrics??[]} />
               )}
               {trainingStage === "phase0" && (
                 <section className="phase-zero-preview">
@@ -1039,471 +679,218 @@ export default function Dashboard() {
                   )}
                 </section>
               )}
-              {trainingStage &&
-                !phaseGoalStage &&
-                trainingStage !== "phase0" &&
-                trainingStage !== "phase2b" &&
-                trainingStage !== "phase3a" &&
-                trainingStage !== "phase3b" &&
-                trainingStage !== "phase3c" &&
-                trainingStage !== "phase3d" && (
-                  <PlannedTrainingStage id={trainingStage} />
-                )}
+              {trainingStage && <PlannedTrainingStage id={trainingStage} />}
             </>
           )}
-          {selected && view === "overview" && focus && (
-            <section className="panel detail">
-              <div className="panel-heading">
-                <div>
-                  <h3>
-                    {focus.spec.stage.replaceAll("_", " ")}{" "}
-                    <span className="mono">{focus.id.slice(0, 8)}</span>
-                  </h3>
-                  <p>
-                    {focus.spec.component} · seed {focus.spec.seed} ·{" "}
-                    {focus.spec.tickMs}ms cadence ·{" "}
-                    <Badge status={focus.status} />
-                  </p>
-                </div>
-                <button
-                  aria-label="Close run details"
-                  onClick={() => setSelected("")}
-                >
-                  <X size={18} />
-                </button>
-              </div>
-              {focus.error && <div className="notice error">{focus.error}</div>}
-              <PlaybackControls
-                key={focus.id}
-                run={focus}
-                act={async (path, body) => {
-                  const result = await act(path, body);
-                  if (result?.id === focus.id)
-                    setDetail((previous) =>
-                      previous ? { ...previous, run: result } : previous,
-                    );
-                  return result;
-                }}
-                busy={busy}
-                online={online}
-              />
-              {focus.spec.mode === "minecraft" &&
-                active.includes(focus.status) && (
-                  <div className="notice">
+          {view === "overview" && (
+            <Overview
+              data={data}
+              selected={selected}
+              setSelected={setSelected}
+              focus={focus}
+              metrics={metrics}
+              online={online}
+              busy={busy}
+              newRun={() => newRun()}
+              act={act}
+            >
+              {selected && focus && (
+                <section className="panel detail">
+                  <div className="panel-heading">
                     <div>
-                      Join Minecraft as ChilledVibe, then watch an agent. Agents
-                      remain idle until you implement their policy.
+                      <h3>
+                        {focus.spec.stage.replaceAll("_", " ")}{" "}
+                        <span className="mono">{focus.id.slice(0, 8)}</span>
+                      </h3>
+                      <p>
+                        {focus.spec.component} · seed {focus.spec.seed} ·{" "}
+                        {focus.spec.tickMs}ms cadence ·{" "}
+                        <Badge status={focus.status} />
+                      </p>
                     </div>
-                    <div className="agent-watch-list">
-                      {(data?.agents ?? [])
-                        .filter((agent) => agent.runId === focus.id)
-                        .map((agent) => (
-                          <button
-                            key={agent.id}
-                            className="run-link"
-                            disabled={
-                              busy ||
-                              !online ||
-                              !["active", "paused"].includes(agent.status)
-                            }
-                            onClick={() =>
-                              void act(`runs/${focus.id}/watch`, {
-                                username: agent.username,
-                              })
-                            }
-                          >
-                            Watch {agent.username} · {agent.status}
-                          </button>
-                        ))}
+                    <Link
+                      className="secondary"
+                      href={`/?view=server&run=${focus.id}`}
+                    >
+                      View logs <ArrowUpRight size={14} />
+                    </Link>
+                    <button
+                      aria-label="Close run details"
+                      onClick={() => setSelected("")}
+                    >
+                      <X size={18} />
+                    </button>
+                  </div>
+                  {focus.error && (
+                    <div className="notice error">{focus.error}</div>
+                  )}
+                  <PlaybackControls
+                    key={focus.id}
+                    run={focus}
+                    act={async (path, body) => {
+                      const result = await act(path, body);
+                      if (result?.id === focus.id)
+                        setDetail((previous) =>
+                          previous ? { ...previous, run: result } : previous,
+                        );
+                      return result;
+                    }}
+                    busy={busy}
+                    online={online}
+                  />
+                  {focus.spec.mode === "minecraft" &&
+                    active.includes(focus.status) && (
+                      <div className="notice">
+                        <div>
+                          Join Minecraft as ChilledVibe, then select an agent to
+                          watch.
+                        </div>
+                        <div className="agent-watch-list">
+                          {(data?.agents ?? [])
+                            .filter((agent) => agent.runId === focus.id)
+                            .map((agent) => (
+                              <button
+                                key={agent.id}
+                                className="run-link"
+                                disabled={
+                                  busy ||
+                                  !online ||
+                                  !["active", "paused"].includes(agent.status)
+                                }
+                                onClick={() =>
+                                  void act(`runs/${focus.id}/watch`, {
+                                    username: agent.username,
+                                  })
+                                }
+                              >
+                                Watch {agent.username} · {agent.status}
+                              </button>
+                            ))}
+                        </div>
+                      </div>
+                    )}
+                  {focus.world && (
+                    <div className="notice">
+                      World: <code>{focus.world.levelName}</code> ·{" "}
+                      {focus.world.settings.type} · seed{" "}
+                      {focus.world.settings.seed || "unrecorded"}
+                    </div>
+                  )}
+                  {focus.spec.rules && (
+                    <div className="notice">
+                      Rules: inventory on death{" "}
+                      {focus.spec.rules.keepInventory ? "kept" : "dropped"} ·
+                      hunger loss {focus.spec.rules.noHungerLoss ? "off" : "on"}{" "}
+                      · creeper block damage{" "}
+                      {focus.spec.rules.creeperBlockDamage ? "world" : "off"} ·
+                      difficulty {focus.spec.rules.difficulty}. Full rules are
+                      recorded in config.json.
+                    </div>
+                  )}
+                  {focus.spec.setup && (
+                    <div className="notice">
+                      Starting setup: {focus.spec.setup.items.length} configured
+                      slots ·{" "}
+                      {focus.spec.setup.applyEachEpisode
+                        ? "each episode"
+                        : "once per run"}{" "}
+                      ·{" "}
+                      {focus.spec.setup.items
+                        .map(
+                          (item) =>
+                            `${item.item.replace("minecraft:", "")} ×${item.count}`,
+                        )
+                        .join(", ") || "empty inventory"}
+                    </div>
+                  )}
+                  {focus.spec.arena && (
+                    <p className="world-help">
+                      Training arena: {focus.spec.arena.blueprint.width} ×{" "}
+                      {focus.spec.arena.blueprint.depth} ×{" "}
+                      {focus.spec.arena.blueprint.height} interior ·{" "}
+                      {focus.spec.arena.layout === "shared"
+                        ? "shared"
+                        : "one cell per agent"}{" "}
+                      ·{" "}
+                      {focus.spec.arena.resetEachEpisode
+                        ? "rebuild each episode"
+                        : "build once"}{" "}
+                      · origin {focus.spec.arena.origin.x},{" "}
+                      {focus.spec.arena.origin.y}, {focus.spec.arena.origin.z}.
+                      Full blueprint is saved in config.json.
+                    </p>
+                  )}
+                  <div className="chart-grid">
+                    <div>
+                      <h3>Mean cumulative reward</h3>
+                      <Chart
+                        data={
+                          metrics as unknown as Array<Record<string, number>>
+                        }
+                        field="reward"
+                        label="Reward"
+                      />
+                    </div>
+                    <div>
+                      <h3>Worker memory (MB)</h3>
+                      <Chart
+                        data={
+                          metrics as unknown as Array<Record<string, number>>
+                        }
+                        field="workerMemoryMb"
+                        color="#e8b875"
+                        label="Worker memory MB"
+                      />
                     </div>
                   </div>
-                )}
-              {focus.world && (
-                <div className="notice">
-                  World: <code>{focus.world.levelName}</code> ·{" "}
-                  {focus.world.settings.type} · seed{" "}
-                  {focus.world.settings.seed || "unrecorded"}
-                </div>
+                  <div className="artifacts">
+                    {[
+                      "config.json",
+                      "metrics.jsonl",
+                      "episodes.jsonl",
+                      ...(focus.status === "completed"
+                        ? ["checkpoint.json"]
+                        : []),
+                    ].map((name) => (
+                      <a
+                        key={name}
+                        href={`/api/control/runs/${focus.id}/artifacts/${name}`}
+                      >
+                        <Download size={14} />
+                        {name}
+                      </a>
+                    ))}
+                  </div>
+                </section>
               )}
-              {focus.spec.rules && (
-                <div className="notice">
-                  Rules: inventory on death{" "}
-                  {focus.spec.rules.keepInventory ? "kept" : "dropped"} · hunger
-                  loss {focus.spec.rules.noHungerLoss ? "off" : "on"} · creeper
-                  block damage{" "}
-                  {focus.spec.rules.creeperBlockDamage ? "world" : "off"} ·
-                  difficulty {focus.spec.rules.difficulty}. Full rules are
-                  recorded in config.json.
-                </div>
-              )}
-              {focus.spec.setup && (
-                <div className="notice">
-                  Starting setup: {focus.spec.setup.items.length} configured
-                  slots ·{" "}
-                  {focus.spec.setup.applyEachEpisode
-                    ? "each episode"
-                    : "once per run"}{" "}
-                  ·{" "}
-                  {focus.spec.setup.items
-                    .map(
-                      (item) =>
-                        `${item.item.replace("minecraft:", "")} ×${item.count}`,
-                    )
-                    .join(", ") || "empty inventory"}
-                </div>
-              )}
-              {focus.spec.arena && (
-                <p className="world-help">
-                  Training arena: {focus.spec.arena.blueprint.width} ×{" "}
-                  {focus.spec.arena.blueprint.depth} ×{" "}
-                  {focus.spec.arena.blueprint.height} interior ·{" "}
-                  {focus.spec.arena.layout === "shared"
-                    ? "shared"
-                    : "one cell per agent"}{" "}
-                  ·{" "}
-                  {focus.spec.arena.resetEachEpisode
-                    ? "rebuild each episode"
-                    : "build once"}{" "}
-                  · origin {focus.spec.arena.origin.x},{" "}
-                  {focus.spec.arena.origin.y}, {focus.spec.arena.origin.z}. Full
-                  blueprint is saved in config.json.
-                </p>
-              )}
-              <div className="chart-grid">
-                <div>
-                  <h3>Mean cumulative reward</h3>
-                  <Chart
-                    data={metrics as unknown as Array<Record<string, number>>}
-                    field="reward"
-                    label="Reward"
-                  />
-                </div>
-                <div>
-                  <h3>Worker memory (MB)</h3>
-                  <Chart
-                    data={metrics as unknown as Array<Record<string, number>>}
-                    field="workerMemoryMb"
-                    color="#e8b875"
-                    label="Worker memory MB"
-                  />
-                </div>
-              </div>
-              <div className="artifacts">
-                {[
-                  "config.json",
-                  "metrics.jsonl",
-                  "episodes.jsonl",
-                  ...(focus.status === "completed" ? ["checkpoint.json"] : []),
-                ].map((name) => (
-                  <a
-                    key={name}
-                    href={`/api/control/runs/${focus.id}/artifacts/${name}`}
-                  >
-                    <Download size={14} />
-                    {name}
-                  </a>
-                ))}
-              </div>
-              <p className="muted">
-                Checkpoints contain metadata until you implement a trainer.
-                Metrics measure infrastructure performance.
-              </p>
-            </section>
+            </Overview>
           )}
           {view === "agents" && (
-            <section className="panel">
-              <div className="panel-heading">
-                <div>
-                  <h3>Active agents</h3>
-                  <p>
-                    Click an agent to inspect its state and perspective. Pause
-                    or cancel a run to control its agents together.
-                  </p>
-                </div>
-                <Badge status={`${agents.length} agents`} />
-              </div>
-              <div className="table-wrap">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>Agent</th>
-                      <th>Run</th>
-                      <th>Status</th>
-                      <th>Ticks</th>
-                      <th>Reward</th>
-                      <th>Health</th>
-                      <th>Hunger</th>
-                      <th>Inventory</th>
-                      <th>Position</th>
-                      <th>Inspector</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {agents.map((a) => (
-                      <tr
-                        key={a.id}
-                        className="agent-fleet-row"
-                        onClick={(event) => {
-                          if (
-                            !(event.target as HTMLElement).closest(
-                              "a, button, input, select",
-                            )
-                          )
-                            router.push(
-                              `/agents/${encodeURIComponent(a.runId)}/${encodeURIComponent(a.username)}`,
-                            );
-                        }}
-                      >
-                        <td className="mono">
-                          <Link
-                            className="run-link"
-                            href={`/agents/${encodeURIComponent(a.runId)}/${encodeURIComponent(a.username)}`}
-                            aria-label={`Inspect ${a.username}`}
-                          >
-                            {a.username}
-                          </Link>
-                        </td>
-                        <td>
-                          <button
-                            className="run-link"
-                            onClick={() => {
-                              setSelected(a.runId);
-                              setView("overview");
-                            }}
-                          >
-                            {a.runId.slice(0, 8)} <ArrowUpRight size={12} />
-                          </button>
-                        </td>
-                        <td>
-                          <Badge status={a.status} />
-                        </td>
-                        <td>{a.ticks}</td>
-                        <td>{format(a.reward)}</td>
-                        <td>{a.health}/20</td>
-                        <td>{a.food === undefined ? "—" : `${a.food}/20`}</td>
-                        <td
-                          title={Object.entries(a.inventory ?? {})
-                            .map(([item, count]) => `${item} ×${count}`)
-                            .join(", ")}
-                        >
-                          {Object.entries(a.inventory ?? {})
-                            .slice(0, 4)
-                            .map(([item, count]) => `${item} ×${count}`)
-                            .join(", ") || "Empty"}
-                          {Object.keys(a.inventory ?? {}).length > 4
-                            ? " …"
-                            : ""}
-                        </td>
-                        <td className="mono">
-                          {a.position
-                            ? [a.position.x, a.position.y, a.position.z]
-                                .map((coordinate) => coordinate.toFixed(1))
-                                .join(", ")
-                            : "—"}
-                        </td>
-                        <td>
-                          <button
-                            className="run-link"
-                            disabled={
-                              busy ||
-                              !online ||
-                              !["active", "paused"].includes(a.status) ||
-                              data?.runs.find((run) => run.id === a.runId)?.spec
-                                .mode !== "minecraft"
-                            }
-                            onClick={() =>
-                              void act(`runs/${a.runId}/watch`, {
-                                username: a.username,
-                              })
-                            }
-                          >
-                            Watch as ChilledVibe
-                          </button>
-                          <Link
-                            className="run-link"
-                            href={`/agents/${encodeURIComponent(a.runId)}/${encodeURIComponent(a.username)}`}
-                          >
-                            View state & perspective <ArrowUpRight size={12} />
-                          </Link>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-                {!agents.length && (
-                  <div className="empty">
-                    <Users size={28} />
-                    <h3>No agents running</h3>
-                    <p>
-                      Agents are created automatically when a queued run starts.
-                    </p>
-                  </div>
-                )}
-              </div>
-            </section>
+            <AgentFleet
+              agents={agents}
+              data={data}
+              online={online}
+              busy={busy}
+              act={act}
+              newRun={() => newRun()}
+            />
           )}
           {view === "server" && (
-            <>
-              <section className="panel server-panel">
-                <div className="server-visual">
-                  <MinecraftIcon name="furnace" size={54} />
-                </div>
-                <div>
-                  <h2>Managed Minecraft server</h2>
-                  <p>Isolated managed runtime</p>
-                  <Badge status={data?.server.status ?? "stopped"} />
-                  {data?.server.error && (
-                    <p className="error-text">{data.server.error}</p>
-                  )}
-                </div>
-                <div className="server-actions">
-                  <button
-                    className="primary"
-                    disabled={!canStartServer}
-                    onClick={() => act("server/start")}
-                  >
-                    <Play size={14} /> Start server
-                  </button>
-                  <button
-                    className="secondary"
-                    disabled={
-                      busy ||
-                      !online ||
-                      !["running", "starting"].includes(
-                        data?.server.status ?? "",
-                      )
-                    }
-                    onClick={() => act("server/stop")}
-                  >
-                    <Square size={14} /> Stop server
-                  </button>
-                </div>
-              </section>
-              <div className="notice">
-                Prepare with <code>npm run server:prepare</code>, then accept
-                the EULA in <code>runtime/server/eula.txt</code>. The original
-                server and worlds remain separate.
-              </div>
-              <TrainingWorlds
-                online={online}
-                serverStatus={data?.server.status}
-                act={act}
-              />
-              <section className="panel world-panel">
-                <div className="panel-heading">
-                  <div>
-                    <h3>Prepare server and training plugin</h3>
-                    <p>
-                      Install or update the viewer protection and inventory
-                      setup plugin while Minecraft is stopped.
-                    </p>
-                  </div>
-                </div>
-                <div className="form-grid">
-                  <label>
-                    Optional source Paper jar path
-                    <input
-                      value={sourceJar}
-                      onChange={(e) => setSourceJar(e.target.value)}
-                      placeholder="Use the existing runtime jar or default source"
-                    />
-                  </label>
-                </div>
-                <p className="world-help">
-                  The source path is on the runtime machine and is used only
-                  when its server jar is missing. Existing worlds and EULA
-                  acceptance are preserved.
-                </p>
-                <div className="world-actions">
-                  <button
-                    className="secondary"
-                    disabled={
-                      busy ||
-                      !online ||
-                      data?.preparation?.status === "running" ||
-                      ["running", "starting", "stopping"].includes(
-                        data?.server.status ?? "",
-                      )
-                    }
-                    onClick={() =>
-                      act(
-                        "server/prepare",
-                        sourceJar.trim() ? { sourceJar: sourceJar.trim() } : {},
-                      )
-                    }
-                  >
-                    Prepare/update server
-                  </button>
-                  <span className="muted">
-                    {data?.preparation?.status ?? "idle"}
-                  </span>
-                </div>
-                {data?.preparation?.error && (
-                  <p className="error-text">{data.preparation.error}</p>
-                )}
-                <p className="world-help">
-                  Follow preparation messages in Logs. Start Minecraft after
-                  completion to load the plugin. Starting inventory support:{" "}
-                  {data?.server.setupReady ? "ready" : "not loaded"}. Arena
-                  support: {data?.server.arenaReady ? "ready" : "not loaded"}.
-                  Training rules support:{" "}
-                  {data?.server.rulesReady ? "ready" : "not loaded"}.
-                </p>
-              </section>
-              <section className="panel">
-                <div className="panel-heading">
-                  <div>
-                    <h3>Server console</h3>
-                    <p>
-                      TPS{" "}
-                      {data?.server.tps !== undefined
-                        ? format(data.server.tps)
-                        : "unavailable"}{" "}
-                      · send <code>tps</code> to sample Paper TPS.
-                    </p>
-                  </div>
-                  <Terminal size={18} />
-                </div>
-                <div className="log-panel">
-                  {(
-                    data?.logs.filter((l) => l.source === "minecraft") ?? []
-                  ).map((l) => (
-                    <div className="log-line" key={l.id}>
-                      <time>{new Date(l.at).toLocaleTimeString()}</time>
-                      <span>{l.message}</span>
-                    </div>
-                  ))}
-                </div>
-                <form
-                  className="console-input"
-                  onSubmit={async (e) => {
-                    e.preventDefault();
-                    if (await act("server/command", { command }))
-                      setCommand("");
-                  }}
-                >
-                  <ChevronRight size={16} />
-                  <input
-                    aria-label="Minecraft console command"
-                    placeholder="Enter a server command…"
-                    value={command}
-                    onChange={(e) => setCommand(e.target.value)}
-                    maxLength={1000}
-                  />
-                  <button
-                    className="secondary"
-                    disabled={
-                      busy ||
-                      !online ||
-                      data?.server.status !== "running" ||
-                      !command.trim()
-                    }
-                  >
-                    Send command
-                  </button>
-                </form>
-              </section>
-            </>
+            <ServerDashboard
+              data={data}
+              online={online}
+              busy={busy}
+              canStartServer={canStartServer}
+              act={act}
+              scope={selected || (minecraftLogs ? "minecraft" : "all")}
+              runLogs={
+                detailFailed
+                  ? null
+                  : detail?.run.id === selected
+                    ? detail.logs
+                    : undefined
+              }
+            />
           )}
           {view === "architecture" && (
             <ArchitectureExplorer
@@ -1513,49 +900,9 @@ export default function Dashboard() {
             />
           )}
           {view === "datasets" && <Datasets online={online} />}
+          {view === "data-science" && <DataScience />}
           {view === "progress" && (
             <Progress runs={data?.runs ?? []} online={online} />
-          )}
-          {view === "inputs" && (
-            <LiveInputs agents={data?.agents ?? []} online={online} act={act} />
-          )}
-          {view === "logs" && (
-            <section className="panel">
-              <div className="panel-heading">
-                <div>
-                  <h3>Activity stream</h3>
-                  <p>
-                    {selected ? `Run ${selected.slice(0, 8)}` : "All sources"} ·
-                    latest 150 entries
-                  </p>
-                </div>
-                <div className="log-filters">
-                  <label>
-                    <Search size={14} />
-                    <input
-                      aria-label="Search logs"
-                      placeholder="Search logs…"
-                      value={query}
-                      onChange={(e) => setQuery(e.target.value)}
-                    />
-                  </label>
-                  <select
-                    aria-label="Log level"
-                    value={level}
-                    onChange={(e) => setLevel(e.target.value)}
-                  >
-                    <option value="all">All levels</option>
-                    <option value="info">Info</option>
-                    <option value="warn">Warning</option>
-                    <option value="error">Error</option>
-                  </select>
-                  <button className="secondary" onClick={() => setSelected("")}>
-                    All runs
-                  </button>
-                </div>
-              </div>
-              {logPanel()}
-            </section>
           )}
           <footer>
             <span>
@@ -1612,7 +959,7 @@ export default function Dashboard() {
                       setSpec({ ...spec, stage: e.target.value as StageId })
                     }
                   >
-                    {(data?.stages ?? []).map((s) => (
+                    {(data?.stages ?? []).filter(s=>s.id!=="skill").map((s) => (
                       <option key={s.id} value={s.id}>
                         {s.name}
                       </option>
@@ -1808,6 +1155,7 @@ export default function Dashboard() {
       )}
       {minimapOpen && (
         <AgentMinimap
+          runs={runs}
           agents={
             online && serverStatus === "running"
               ? agents.filter(

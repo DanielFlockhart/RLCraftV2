@@ -16,6 +16,7 @@ import { chooseMiningTool, INTERACTION_TARGET_LOAD_TIMEOUT_MS, skillAffordance }
 import type { InteractionTargetState, SkillRequest, SkillResult } from "../../../core/src/interaction.js";
 import { Vec3 } from "vec3";
 import { MinecraftInputs } from "../inputs/minecraft.js";
+import { sampleTerrain } from "../terrain.js";
 import {
   COMBAT_MEMORY_TICKS, COMBAT_REACH, combatAttackTicks, combatItem,
   combatSight, combatTargetSight, projectileIntercept,
@@ -68,6 +69,9 @@ export class MinecraftEnvironment implements Environment {
   }
   private sensors?: MinecraftInputs;
   private bot?: Bot;
+  async terrain(layer: import("@mlcraft/core").TerrainLayer) {
+    if (this.bot?.entity?.position) return sampleTerrain(this.bot, layer);
+  }
   private failure?: Error;
   private initialPosition?: ArenaPoint;
   private resetPosition?: ArenaPoint;

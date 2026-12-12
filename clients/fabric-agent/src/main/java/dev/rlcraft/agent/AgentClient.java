@@ -24,6 +24,7 @@ import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.util.hit.HitResult;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.registry.Registry;
+import net.minecraft.world.Heightmap;
 import org.lwjgl.glfw.GLFW;
 
 /** One ordinary Minecraft player connection. All world/control work stays on
@@ -94,6 +95,48 @@ public final class AgentClient implements ClientModInitializer {
         }
         return line.length() == 0 ? null : line.toString();
     }
+    // Keep this separate from snapshot(), which consumes policy and progress events.
+    private JsonObject terrain(MinecraftClient c, boolean underground) {
+        requirePlayer(c);
+        BlockPos center = c.player.getBlockPos();
+        int radius = 32;
+        int bottom = underground ? Math.max(c.world.getBottomY(), center.getY() - 12) : c.world.getBottomY();
+        Map<String, Integer> palette = new LinkedHashMap<>();
+        palette.put("unknown", 0);
+        palette.put("air", 1);
+        JsonArray blocks = new JsonArray(), heights = new JsonArray();
+        BlockPos.Mutable pos = new BlockPos.Mutable();
+        for (int z = center.getZ() - radius; z <= center.getZ() + radius; z++) {
+            for (int x = center.getX() - radius; x <= center.getX() + radius; x++) {
+                if (!c.world.isChunkLoaded(pos.set(x, center.getY(), z))) {
+                    blocks.add(0);
+                    heights.add(0);
+                    continue;
+                }
+                int y = underground ? Math.min(center.getY(), c.world.getTopY() - 1)
+                    : c.world.getTopY(Heightmap.Type.WORLD_SURFACE, x, z) - 1;
+                int index = 1;
+                for (; y >= bottom; y--) {
+                    var state = c.world.getBlockState(pos.set(x, y, z));
+                    if (state.isAir()) continue;
+                    String name = Registry.BLOCK.getId(state.getBlock()).getPath();
+                    index = palette.computeIfAbsent(name, key -> palette.size());
+                    break;
+                }
+                blocks.add(index);
+                heights.add(y);
+            }
+        }
+        JsonObject frame = new JsonObject();
+        frame.add("position", vector(c.player.getX(), c.player.getY(), c.player.getZ()));
+        frame.addProperty("yaw", Math.toRadians(180 - c.player.getYaw()));
+        frame.addProperty("dimension", c.world.getRegistryKey().getValue().toString().replaceFirst("^minecraft:", ""));
+        frame.addProperty("radius", radius);
+        frame.add("palette", GSON.toJsonTree(palette.keySet()));
+        frame.add("blocks", blocks);
+        frame.add("heights", heights);
+        return frame;
+    }
     private JsonElement handle(String method, JsonObject params) {
         MinecraftClient c = MinecraftClient.getInstance();
         switch (method) {
@@ -112,6 +155,7 @@ public final class AgentClient implements ClientModInitializer {
                 status.addProperty("renderError", renderError); return status;
             }
             case "observe": return snapshot(c, params.get("tick").getAsInt());
+            case "terrain": return terrain(c, params.get("layer").getAsString().equals("underground"));
             case "setup-state": {
                 requirePlayer(c); JsonObject state = new JsonObject(); JsonArray slots = new JsonArray();
                 for(int i=0;i<c.player.getInventory().size();i++) {ItemStack stack=c.player.getInventory().getStack(i); JsonObject item=new JsonObject();item.addProperty("name",stack.isEmpty()?"air":Registry.ITEM.getId(stack.getItem()).getPath());item.addProperty("count",stack.getCount());slots.add(item);}

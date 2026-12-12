@@ -4,7 +4,7 @@ import Link from "next/link";
 import { ArrowLeft, ArrowUpRight } from "lucide-react";
 import type { AgentState, LogEntry, Run } from "@mlcraft/core";
 import { AgentFeed } from "./fabric";
-import { LiveInputs } from "./inputs";
+import { isConnectedAgent, LiveInputs } from "./inputs";
 import { Badge, format } from "./telemetry";
 import { MinecraftIcon, stageIcons } from "./minecraft-icon";
 import { LiveGoalPrediction } from "./live-goal-prediction";
@@ -68,8 +68,7 @@ export function AgentDetails({
     (entry) => entry.runId === runId && entry.username === username,
   );
   const run = detail?.run;
-  const connected =
-    !!agent && ["active", "paused", "dead", "resetting"].includes(agent.status);
+  const connected = !!agent && isConnectedAgent(agent);
   return (
     <div className={embedded ? "agent-detail-embedded" : "agent-detail-page"}>
       {!embedded && (
@@ -225,6 +224,7 @@ export function AgentDetails({
               agents={[agent]}
               online={online}
               selectedAgentId={agent.id}
+              config={run.spec.inputs}
               embedded
             />
           </section>

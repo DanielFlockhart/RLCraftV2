@@ -267,7 +267,10 @@ export async function loadBackendRegistry(
     descriptor,
     async (context) => {
       const { MinecraftEnvironment } = await import("./mineflayer.js");
-      return new MinecraftEnvironment(
+      const EnvironmentClass = context.skillTrial
+        ? (await import("./skill-trial.js")).SkillMinecraftEnvironment
+        : MinecraftEnvironment;
+      return new EnvironmentClass(
         context.username,
         context.connection,
         context.managed.applySetup,

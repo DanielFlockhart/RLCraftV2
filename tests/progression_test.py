@@ -19,6 +19,47 @@ def example(objective="table", items=None, stores=None, context=None):
 
 
 class ProgressionTests(unittest.TestCase):
+    def test_decision_policy_and_balancing(self):
+        import torch
+        sys.path.insert(0, str(ROOT / "scripts/learning"))
+        from goal_policy import select, difficulty_loss, challenge
+        scores = torch.tensor([[8., 3., 2.]] * 5, requires_grad=True)
+        legal = torch.tensor([[True, True, True], [True, True, False], [True, False, False],
+                              [False, False, False], [False, True, False]])
+        failed = torch.tensor([[0, 2, 0], [0, 2, 0], [0, 0, 0], [0, 0, 0], [0, 2, 0]])
+        self.assertEqual(select(scores, legal, 0, failed).int().tolist(),
+                         [[0,0,1], [1,0,0], [1,0,0], [0,0,0], [0,1,0]])
+        labels = torch.tensor([1,1,0,-1,1])
+        loss = difficulty_loss(scores, labels, legal.float(), legal, 1.)
+        loss.backward()
+        self.assertTrue(torch.isfinite(scores.grad).all())
+        self.assertGreater(abs(scores.grad[0,0]), abs(scores.grad[1,0]))
+        self.assertEqual(float(scores.grad[3].abs().sum()), 0.)
+        row = example(stores=[{"id":"box","accessible":True,**t.pack({"crafting_table":1},random.Random(2),27)}],
+                      context={"exploration_allowed": True})
+        self.assertIsNone(t.teach(challenge(row,"locked"))["goal"])
+        self.assertEqual(t.teach(row)["goal"], "retrieve:crafting_table")
+
+    def test_multi_encoder_covers_every_feature_and_trains_four_heads(self):
+        import torch
+        sys.path.insert(0, str(ROOT / "scripts/learning"))
+        from progression import Encoder, network
+        from goal_policy import auxiliary_loss
+        enc = Encoder(t, True)
+        self.assertEqual(len(enc.groups), 7)
+        self.assertEqual(sorted(i for ids in enc.groups.values() for i in ids), list(range(enc.size)))
+        row = example()
+        base = enc.features(row)
+        row["outcomes"] = [{"goal":"acquire:oak_log","failures":2}]
+        self.assertNotEqual(base, enc.features(row))
+        self.assertEqual(len(base), enc.size)
+        model = network(enc, {"width":16,"layers":1,"dropout":0})
+        out = model(torch.tensor([base,enc.features(row)]))
+        self.assertEqual([tuple(v.shape) for v in out], [(2,len(t.GOALS)),(2,), (2,len(t.GOALS)),(2,len(t.GOALS))])
+        (out[0].sum()+out[1].sum()+auxiliary_loss(out, torch.ones_like(out[0],dtype=torch.bool),
+                                                 torch.zeros_like(out[0]),torch.zeros_like(out[0]))).backward()
+        self.assertTrue(all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters()))
+
     def test_catalog_matches_all_application_milestones(self):
         catalog = json.loads((ROOT / "packages/core/src/progression-catalog.json").read_text(encoding="utf8"))
         self.assertEqual(t.MILESTONES, [{k: s[k] for k in ("id", "title", "group", "rules")} for s in catalog["steps"]])

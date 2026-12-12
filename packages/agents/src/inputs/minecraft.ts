@@ -499,6 +499,7 @@ export class MinecraftInputs {
                 "id",
                 "type",
                 "title",
+                "position",
                 "inventoryStart",
                 "inventoryEnd",
               ]),

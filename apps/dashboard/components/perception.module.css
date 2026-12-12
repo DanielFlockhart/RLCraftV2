@@ -1,0 +1,70 @@
+.lab,
+.grid,
+.records {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+.grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
+  align-items: start;
+}
+.lab section {
+  min-width: 0;
+  padding: 22px;
+}
+.lab h2,
+.lab h3,
+.lab h4 {
+  margin: 8px 0 14px;
+}
+.lab small {
+  font-weight: 700;
+  letter-spacing: 0.09em;
+}
+.lab p,
+.records {
+  font-size: 14px;
+  line-height: 1.55;
+}
+.lab label {
+  display: grid;
+  gap: 6px;
+  margin: 12px 0;
+}
+.sources {
+  max-height: 225px;
+  overflow: auto;
+  margin-bottom: 16px;
+}
+.sources label {
+  display: flex;
+  align-items: center;
+  font-size: 13px;
+}
+.sources input {
+  width: auto;
+}
+.records {
+  margin-top: 16px;
+  gap: 8px;
+}
+.records details {
+  min-width: 0;
+  border-top: 1px solid #8498a844;
+  padding: 10px 0;
+}
+.records summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.records pre {
+  overflow: auto;
+  max-height: 360px;
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.lab [role="alert"] {
+  color: #d66049;
+}

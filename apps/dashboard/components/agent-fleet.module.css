@@ -1,0 +1,160 @@
+.tabs,
+.tabs a,
+.run header,
+.run a,
+.actions,
+.actions button,
+.vitals span {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.tabs {
+  flex-direction: row;
+  border-bottom: 1px solid var(--edge);
+  gap: 22px;
+  margin-top: -8px;
+}
+.tabs a {
+  padding: 10px 3px 13px;
+  color: var(--quiet);
+  border-bottom: 2px solid transparent;
+  font-weight: 600;
+}
+.tabs a[aria-current] {
+  color: var(--green);
+  border-color: currentColor;
+}
+.tabs a:hover,
+.run a:hover {
+  color: var(--green);
+}
+.run {
+  border-radius: 12px;
+}
+.run + .run {
+  margin-top: 16px;
+}
+.run header {
+  background: #15231b;
+  padding: 14px 18px;
+  gap: 12px;
+  flex-wrap: wrap;
+  color: var(--quiet);
+  font-size: 12px;
+}
+.run h3 {
+  color: var(--text);
+  text-transform: capitalize;
+}
+.run header a {
+  color: var(--green);
+  margin-left: auto;
+}
+.row {
+  display: grid;
+  grid-template-columns:
+    minmax(145px, 1.2fr) 90px minmax(100px, 0.8fr) minmax(160px, 1.4fr)
+    170px;
+  gap: 16px;
+  padding: 14px 18px;
+  align-items: center;
+  position: relative;
+  border-top: 1px solid var(--edge);
+  font-size: 12px;
+}
+.row:hover,
+.row:focus-within {
+  background: #17291e;
+}
+.row > div:not(.actions) {
+  display: grid;
+  justify-items: start;
+  gap: 5px;
+  min-width: 0;
+}
+.identity a {
+  overflow-wrap: anywhere;
+  color: #d3ecd9;
+  font-size: 13px;
+  font-weight: 600;
+}
+.identity a::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+}
+.identity svg {
+  flex: none;
+}
+.row > div > span:not(:first-child):not(:global(.badge)) {
+  color: var(--quiet);
+}
+.vitals svg {
+  color: #f59a96;
+}
+.vitals span + span svg {
+  color: #eabd80;
+}
+.location span {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.actions {
+  position: relative;
+  justify-content: flex-end;
+}
+.actions a,
+.actions button {
+  border: 1px solid #344b3b;
+  padding: 7px 10px;
+  border-radius: 6px;
+  color: #c8dace;
+}
+.actions a {
+  background: #193223;
+  color: var(--green);
+}
+.actions :is(a, button):hover {
+  border-color: #609875;
+}
+@container (max-width: 780px) {
+  .row {
+    grid-template-columns: minmax(0, 1fr) 90px minmax(0, 1fr);
+    padding: 14px;
+    gap: 14px;
+  }
+  .location {
+    grid-column: 1 / 3;
+  }
+  .actions {
+    justify-self: end;
+  }
+}
+@container (max-width: 530px) {
+  .run header {
+    gap: 8px;
+    padding: 12px 14px;
+  }
+  .run header > span:last-of-type {
+    flex-basis: 55%;
+  }
+  .row {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 12px;
+  }
+  .row .identity,
+  .row .actions {
+    grid-column: 1/-1;
+  }
+  .row > .identity:not(.actions) {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .actions:empty {
+    display: none;
+  }
+}

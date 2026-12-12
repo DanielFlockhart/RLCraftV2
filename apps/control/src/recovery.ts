@@ -11,7 +11,7 @@ export function recoverySpec(
   if (
     run.spec.component !== "pipeline" ||
     run.spec.preview ||
-    !["motor", "pvp", "interaction"].includes(run.spec.stage)
+    !["motor", "pvp", "interaction", "skill"].includes(run.spec.stage)
   )
     throw new Error(
       "This stage has no automatic checkpoint continuation; rerun it manually.",
@@ -29,6 +29,8 @@ export function recoverySpec(
   const spec = { ...run.spec, startPaused: run.recovery?.wasPaused ?? false };
   // Learner validation compares the original run settings. Runtime playback is
   // restored after admission instead of silently changing the checkpoint contract.
+  if (spec.skill) spec.skill={...spec.skill,source:undefined,resume:run.id,transfer:false};
+  if (spec.stage === "skill") return spec;
   if (spec.stage === "interaction") {
     spec.interactionResume = run.id;
     spec.interactionTransfer = false;

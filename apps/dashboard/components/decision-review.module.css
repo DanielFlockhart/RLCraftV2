@@ -1,0 +1,84 @@
+.block {
+  display: grid;
+  min-width: 0;
+  gap: 14px;
+  background: var(--panel, rgba(120, 154, 168, 0.045));
+  border: 1px solid var(--line, rgba(130, 158, 170, 0.28));
+  border-radius: 14px;
+  padding: clamp(12px, 2vw, 22px);
+  margin: 12px 0 20px;
+  overflow-wrap: anywhere;
+}
+.block :is(h3, h4, p) {
+  margin: 0;
+}
+.block p,
+.block small {
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--muted, inherit);
+}
+.block summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.block details,
+.example {
+  min-width: 0;
+}
+.block :is(input, select) {
+  max-width: 100%;
+}
+.row,
+.diagram {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.row {
+  justify-content: space-between;
+}
+.row label {
+  min-width: 0;
+  max-width: 100%;
+}
+.diagram span,
+.cards > div,
+.example {
+  border-radius: 9px;
+  padding: 12px;
+  background: rgba(107, 166, 177, 0.09);
+}
+.diagram span {
+  text-align: center;
+  flex: 1 1 94px;
+  font-size: 13px;
+}
+.trunk {
+  text-align: center;
+  font-weight: 600;
+}
+.cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(140px, 100%), 1fr));
+  gap: 10px;
+}
+.cards strong {
+  display: block;
+  font-size: 1.35rem;
+  font-variant-numeric: tabular-nums;
+}
+.example {
+  display: grid;
+  gap: 12px;
+  overflow: auto;
+}
+.block [aria-pressed="true"] {
+  outline: 2px solid currentColor;
+}
+.block :global(.table-wrap) {
+  max-height: 340px;
+  overflow: auto;
+  min-width: 0;
+}

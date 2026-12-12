@@ -414,10 +414,10 @@ test("motor evolution carries 20 species and all 64 genomes into the next stage"
     assert.equal(evolved.speciesHistory.at(-1)?.species.length, 20);
     assert.equal(evolved.population.length, 64);
     assert.equal(evolved.species, 20);
-    assert.equal(evolved.resumeState.compatibilityThreshold, 0.03);
-    for (let group = 0; group < 20; group++)
-      assert.ok(evolved.population.some((genome) =>
-        genome.connections[0].weight === group * 0.25));
+    // Combat's adaptive threshold rises when 20 species exceed the 64-genome target.
+    assert.equal(evolved.resumeState.compatibilityThreshold, 0.0315);
+    assert.equal(evolved.resumeState.diversity?.history.length,1);
+    assert.ok(evolved.resumeState.diversity?.archive.length);
     writeFileSync(join(root, sourceId, "checkpoint.json"),
       JSON.stringify({ ...evolved, seed: 42 }));
     const transferred = new MotorNeat({ ...spec, motor: "M4", seed: 43,
@@ -448,7 +448,7 @@ test("transferred motor populations retain multiple species and fresh explorers"
       ...base, motor: "M3", motorSource: sourceId,
     }, root);
     const initial = population.checkpoint();
-    assert.equal(initial.resumeState.evolutionVersion, 2);
+    assert.equal(initial.resumeState.evolutionVersion, 3);
     assert.equal(initial.resumeState.compatibilityThreshold, 0.12);
     assert.ok(new Set(initial.population.map((genome) =>
       genome.connections.map((edge) => edge.innovation).join(","))).size >= 8);
@@ -606,7 +606,7 @@ test("motor checkpoints with earlier input and output layouts migrate the full p
       writeFileSync(join(root, id, "checkpoint.json"), JSON.stringify(old));
       const restored = new MotorNeat({ ...spec, motorResume: id }, root);
       const saved = restored.checkpoint();
-      assert.equal(saved.resumeState.evolutionVersion, 1);
+      assert.equal(saved.resumeState.evolutionVersion, 3);
       assert.deepEqual(saved.inputs, current.inputs);
       assert.deepEqual(saved.outputs, current.outputs);
       assert.equal(saved.population.length, 8);
@@ -686,7 +686,7 @@ test("motor genomes start with varied topologies and the inspector reports each 
   const hiddenCounts = new Set(initial.map((genome) =>
     genome.nodes.filter(({ depth }) => depth > 0 && depth < 1).length));
   assert.ok(hiddenCounts.size > 15);
-  assert.ok([...hiddenCounts].every((count) => count <= 32));
+  assert.ok([...hiddenCounts].every((count) => count <= 256));
   const policies = Array.from({ length: 64 }, (_, index) => {
     population.assign(index);
     return {
@@ -699,7 +699,7 @@ test("motor genomes start with varied topologies and the inspector reports each 
   assert.equal(first.hyperparameters.genomeIndex, 0);
   assert.equal(second.hyperparameters.genomeIndex, 1);
   assert.equal(first.nodes.length, initial[0].nodes.length);
-  assert.equal(first.edges.length, initial[0].connections.length);
+  assert.equal(first.edges.length, Math.min(560,initial[0].connections.length));
   const ids = new Set(first.nodes.map((node) => node.id));
   assert.ok(
     first.edges.every((edge) => ids.has(edge.from) && ids.has(edge.to)),

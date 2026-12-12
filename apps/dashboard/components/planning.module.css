@@ -1,0 +1,129 @@
+.workspace,
+.columns,
+.form {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+.workspace {
+  grid-template-columns: minmax(0, 1fr);
+  font-size: 14px;
+  color: #e8eaf2;
+}
+.columns {
+  grid-template-columns: repeat(auto-fit, minmax(min(420px, 100%), 1fr));
+  align-items: start;
+}
+.panel {
+  background: #171d26;
+  border: 1px solid #343e50;
+  border-radius: 16px;
+  padding: 20px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.panel h2,
+.panel h3,
+.panel h4 {
+  margin: 6px 0 12px;
+  letter-spacing: -0.02em;
+}
+.panel small {
+  color: #91dfc1;
+  letter-spacing: 0.11em;
+  font-weight: 700;
+}
+.panel p,
+.panel label {
+  color: #bcc8d7;
+  font-size: 13px;
+  line-height: 1.55;
+  margin: 7px 0;
+}
+.panel nav,
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin: 10px 0;
+}
+.panel a {
+  color: #94e2c2;
+  text-decoration: none;
+}
+.panel nav a {
+  padding: 8px 14px;
+  border-radius: 8px;
+  background: #232c3a;
+}
+.panel nav a[aria-current] {
+  background: #a7e6ca;
+  color: #162622;
+}
+.form {
+  grid-template-columns: repeat(auto-fit, minmax(min(168px, 100%), 1fr));
+  gap: 12px;
+}
+.panel label {
+  display: grid;
+  gap: 4px;
+}
+.panel select,
+.panel input,
+.panel button {
+  border: 1px solid #39495d;
+  background: #202a38;
+  color: #edf5ff;
+  border-radius: 8px;
+  padding: 9px;
+  max-width: 100%;
+  min-width: 0;
+  font: inherit;
+}
+.panel button {
+  cursor: pointer;
+  color: #a5edc9;
+}
+.panel button:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+.panel button:hover:not(:disabled) {
+  border-color: #98e1c2;
+}
+.panel details {
+  border-top: 1px solid #354151;
+  padding: 12px 0;
+}
+.panel summary {
+  cursor: pointer;
+  line-height: 1.5;
+}
+.step {
+  margin-left: 15px;
+  font-size: 13px;
+}
+.panel pre,
+.list {
+  max-height: 330px;
+  overflow: auto;
+  font-size: 12px;
+  scrollbar-width: thin;
+}
+.panel pre {
+  white-space: pre-wrap;
+  background: #10151d;
+  border-radius: 8px;
+  padding: 12px;
+}
+.map {
+  background: #0c121a;
+  border-radius: 10px;
+  touch-action: none;
+  width: 100%;
+  cursor: grab;
+}
+.panel [role="alert"] {
+  color: #ffb395;
+}

@@ -1,0 +1,223 @@
+.dialog {
+  margin: auto;
+  width: min(850px, 96vw);
+  max-width: 96vw;
+  max-height: 94dvh;
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid #405548;
+  border-radius: 12px;
+  color: var(--text);
+  background: var(--panel);
+  box-shadow: 0 24px 96px #000a;
+  padding: 0;
+}
+.dialog::backdrop {
+  background: #020907c9;
+}
+.body {
+  padding: clamp(12px, 3vw, 22px);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+}
+.heading,
+.toolbar,
+.controls,
+.switcher,
+.legend,
+.legend span,
+.dialog button {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.heading,
+.toolbar {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.heading h2 {
+  font-size: 20px;
+  font-weight: 650;
+  margin: 0 0 4px;
+}
+.heading p,
+.note {
+  margin: 0;
+  color: #abc0b2;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.heading > div {
+  flex: 1;
+  min-width: 0;
+}
+.dialog button {
+  padding: 8px 10px;
+  min-height: 34px;
+  justify-content: center;
+  border: 1px solid #344d3e;
+  background: #17261f;
+  color: #d6e7da;
+  border-radius: 6px;
+  font-size: 12px;
+}
+.dialog button[aria-pressed="true"] {
+  background: #224632;
+  border-color: #51976d;
+  color: #b1f4c6;
+}
+.controls,
+.switcher {
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.plot {
+  height: clamp(260px, 50dvh, 490px);
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  border-radius: 7px;
+  border: 1px solid #446151;
+}
+.plot canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  cursor: grab;
+  touch-action: none;
+  outline-offset: -3px;
+}
+.plot canvas:active {
+  cursor: grabbing;
+}
+.plot .marker {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  padding: 0;
+  min-height: 0;
+  width: 25px;
+  height: 25px;
+  border: 2px solid #12231f;
+  border-radius: 50%;
+  color: white;
+  background: #1964a1;
+  box-shadow: 0 1px 4px #000a;
+}
+.marker[data-active="true"] {
+  background: #eeae42;
+  color: #142016;
+  z-index: 1;
+}
+.marker svg {
+  width: 20px;
+  height: 20px;
+  fill: currentColor;
+}
+.marker i {
+  background: currentColor;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+}
+.marker span,
+.north,
+.readout,
+.empty {
+  position: absolute;
+  color: #fff;
+  background: #07120feb;
+  font:
+    12px Consolas,
+    monospace;
+  padding: 5px 8px;
+  border-radius: 4px;
+  pointer-events: none;
+}
+.marker span {
+  top: calc(100% + 4px);
+  left: 50%;
+  transform: translateX(-50%);
+  font-size: 11px;
+}
+.plot .marker:hover,
+.plot .marker:focus {
+  z-index: 3;
+}
+.north {
+  right: 12px;
+  top: 12px;
+  font-weight: bold;
+}
+.readout {
+  bottom: 10px;
+  left: 10px;
+  max-width: calc(100% - 20px);
+  overflow-wrap: anywhere;
+  z-index: 2;
+}
+.empty {
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  text-align: center;
+  min-width: 70%;
+}
+.legend {
+  gap: 6px 16px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: #d6e7da;
+}
+.legend i {
+  width: 11px;
+  height: 11px;
+  box-shadow: inset 0 0 0 1px #ffffff26;
+  border-radius: 2px;
+}
+.list {
+  display: grid;
+  gap: 5px;
+  max-height: 140px;
+  overflow: auto;
+}
+.list:empty {
+  display: none;
+}
+.list button {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  text-align: left;
+  gap: 4px 16px;
+  width: 100%;
+  overflow-wrap: anywhere;
+}
+.list strong {
+  color: var(--green);
+}
+.list span {
+  color: #b4cbbb;
+}
+.list span:last-child {
+  font-family: Consolas, monospace;
+  color: var(--text);
+}
+@media (max-width: 620px) {
+  .list button {
+    grid-template-columns: auto 1fr;
+  }
+  .list span:last-child {
+    grid-column: 1/-1;
+  }
+  .body {
+    gap: 10px;
+  }
+  .legend {
+    gap: 5px 10px;
+    font-size: 11px;
+  }
+  .dialog button:not(.marker) {
+    padding: 6px 8px;
+  }
+}

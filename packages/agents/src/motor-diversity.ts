@@ -47,7 +47,7 @@ export class MotorTrialBehavior {
     this.steps++;
     this.lateral += Number(!!(action.controls?.left || action.controls?.right));
     this.jump += Number(!!action.controls?.jump);
-    this.sprintOrDig += Number(!!(observation.interaction ? action.dig : action.controls?.sprint));
+    this.sprintOrDig += Number(!!(observation.skill ? action.operation : observation.interaction ? action.dig : action.controls?.sprint));
     this.won ||= transition.won === true;
   }
 

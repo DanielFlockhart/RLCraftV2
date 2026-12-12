@@ -1,4 +1,5 @@
 "use client";
+import { goalNetworks } from "../lib/training-progress";
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import {
@@ -18,7 +19,14 @@ import type {
   GoalSelectionExample,
   DatasetSplit,
   GoalModelJob,
+  AgentState,
+  Run,
 } from "@mlcraft/core";
+import {
+  DecisionReview,
+  LiveValidation,
+  EncoderDiagram,
+} from "./decision-review";
 import { PlayerInventory } from "./player-inventory";
 import { KnownStorageInventories } from "./storage-inventories";
 import { InventoryLayoutControl } from "./inventory-layout-control";
@@ -26,7 +34,7 @@ import { InventoryLayoutControl } from "./inventory-layout-control";
 const percentage = (value: number | null | undefined) =>
   value == null ? "—" : `${(value * 100).toFixed(1)}%`;
 const fields: {
-  key: Exclude<keyof GoalTrainingParameters, "device">;
+  key: Exclude<keyof GoalTrainingParameters, "device" | "network" | "balance">;
   label: string;
   min: number;
   max: number;
@@ -55,8 +63,24 @@ const fields: {
   { key: "seed", label: "Training seed", min: 0, max: 2147483647 },
   { key: "threads", label: "CPU threads", min: 1, max: 16 },
 ];
-export function GoalModels({ online }: { online: boolean }) {
-  const [data, setData] = useState<GoalModelSnapshot>();
+export function GoalModels({
+  online,
+  stage = "phase1a",
+  agents = [],
+  runs = [],
+}: {
+  online: boolean;
+  stage?: keyof typeof goalNetworks;
+  agents?: AgentState[];
+  runs?: Run[];
+}) {
+  const multi = stage !== "phase1a";
+  const code = stage.slice(5).toUpperCase();
+  const [snapshot, setData] = useState<GoalModelSnapshot>();
+  const data = snapshot && {
+    ...snapshot,
+    jobs: snapshot.jobs.filter((j) => (j.stageId ?? "phase1a") === stage),
+  };
   const [datasets, setDatasets] = useState<DatasetSnapshot>();
   const [parameters, setParameters] = useState<Partial<GoalTrainingParameters>>(
     {},
@@ -71,6 +95,8 @@ export function GoalModels({ online }: { online: boolean }) {
   const [testDataset, setTestDataset] = useState("");
   const [example, setExample] = useState<GoalSelectionExample>();
   const [prediction, setPrediction] = useState<GoalPrediction>();
+  const [candidate, setCandidate] = useState("");
+  const [quantity, setQuantity] = useState(1);
   const [predictionModel, setPredictionModel] = useState("");
   const [inventorySlot, setInventorySlot] = useState<number>();
   const [organized, setOrganized] = useState(true);
@@ -109,7 +135,9 @@ export function GoalModels({ online }: { online: boolean }) {
     datasets?.jobs.filter(
       (job) =>
         job.status === "completed" &&
-        ["phase1a", "progression"].includes(job.generatorId) &&
+        (multi
+          ? job.generatorId === "progression"
+          : ["phase1a", "progression"].includes(job.generatorId)) &&
         job.artifacts.includes("train.jsonl"),
     ) ?? [];
   const sourceId = datasetId || eligible[0]?.id || "";
@@ -119,7 +147,11 @@ export function GoalModels({ online }: { online: boolean }) {
     data?.jobs.find((job) => job.status === "completed") ??
     data?.jobs[0];
   const config = { ...data?.defaults, ...parameters } as GoalTrainingParameters;
-  const running = data?.jobs.some((job) => job.status === "running");
+  const progression = eligible.some(
+    (j) => j.id === sourceId && j.generatorId === "progression",
+  );
+  const legacyService = snapshot && !snapshot.decisionReview;
+  const running = snapshot?.jobs.some((job) => job.status === "running");
   function fineTune(
     job: GoalModelJob,
     mode: "fine_tune" | "continue" = "fine_tune",
@@ -128,6 +160,7 @@ export function GoalModels({ online }: { online: boolean }) {
     setParentId(job.id);
     setParameters({
       ...job.parameters,
+      balance: job.parameters.balance ?? (mode === "continue" ? "off" : "on"),
       learningRate:
         mode === "continue"
           ? job.parameters.learningRate
@@ -190,7 +223,12 @@ export function GoalModels({ online }: { online: boolean }) {
         {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ example: row }),
+          body: JSON.stringify({
+            example:
+              stage === "phase1f" && candidate
+                ? { ...row, quantities: { [candidate]: quantity } }
+                : row,
+          }),
         },
       );
       const value = await result.json();
@@ -211,17 +249,27 @@ export function GoalModels({ online }: { online: boolean }) {
         </div>
       )}
       <section className="panel dataset-panel">
-        <h2>Phase 1A models</h2>
+        <h2>Phase {code} models</h2>
+        {stage === "phase1e" && <EncoderDiagram />}
+        {legacyService && (
+          <p className="notice" role="status">
+            The control service is running an earlier version. Restart it
+            between runs to enable Phase 1E, decision reviews and live
+            validation.
+          </p>
+        )}
         <p className="world-help">
-          Train all 75 progression objectives and prerequisite goals with
-          separate player and storage inventories.{" "}
+          Train 75 milestones plus the full survival objective with separate
+          player and storage inventories.{" "}
           <Link href="/?view=datasets">Create a full-progression dataset</Link>{" "}
           with one million training examples by default.
         </p>
         <div className="dataset-actions">
           <button
             className="primary"
-            disabled={busy || running || !online}
+            disabled={
+              busy || running || !online || (multi && !snapshot?.decisionReview)
+            }
             onClick={() => {
               setParentId("");
               setTrainingMode("fine_tune");
@@ -267,9 +315,9 @@ export function GoalModels({ online }: { online: boolean }) {
           <h2>
             {parentId
               ? trainingMode === "continue"
-                ? "Continue Phase 1A training"
-                : "Fine-tune Phase 1A goal prediction"
-              : "Train Phase 1A goal prediction"}
+                ? `Continue Phase ${code} training`
+                : `Fine-tune Phase ${code} goal prediction`
+              : `Train Phase ${code} goal prediction`}
           </h2>
           <p className="world-help">
             Learn the selected dataset's progression policy from its requested
@@ -282,7 +330,17 @@ export function GoalModels({ online }: { online: boolean }) {
               event.preventDefault();
               void action("goal-models", {
                 datasetId: sourceId,
-                parameters: config,
+                parameters: {
+                  ...config,
+                  network:
+                    progression && !legacyService
+                      ? goalNetworks[stage]
+                      : undefined,
+                  balance:
+                    progression && !legacyService
+                      ? (config.balance ?? "on")
+                      : undefined,
+                },
                 ...(parentId ? { parentId, trainingMode } : {}),
               });
             }}
@@ -371,6 +429,26 @@ export function GoalModels({ online }: { online: boolean }) {
                   <option value="cuda">CUDA GPU</option>
                 </select>
               </label>
+              {progression && !legacyService && (
+                <label>
+                  Decision weighting
+                  <select
+                    value={config.balance ?? "on"}
+                    disabled={!!parentId && trainingMode === "continue"}
+                    onChange={(e) =>
+                      setParameters({
+                        ...parameters,
+                        balance: e.target.value as "on" | "off",
+                      })
+                    }
+                  >
+                    <option value="on">
+                      Balanced · prioritise difficult choices
+                    </option>
+                    <option value="off">Uniform · baseline loss</option>
+                  </select>
+                </label>
+              )}
               {fields.map((field) => (
                 <label key={field.key}>
                   {trainingMode === "continue" &&
@@ -529,6 +607,24 @@ export function GoalModels({ online }: { online: boolean }) {
       {focus && (
         <>
           <section className="panel dataset-panel">
+            {!legacyService &&
+              focus.status === "completed" &&
+              focus.modelVersion.startsWith("progression-") && (
+                <>
+                  <DecisionReview
+                    key={focus.id}
+                    job={focus}
+                    jobs={snapshot?.jobs ?? []}
+                  />
+                  <LiveValidation
+                    key={"live-" + focus.id}
+                    id={focus.id}
+                    online={online}
+                    agents={agents}
+                    runs={runs}
+                  />
+                </>
+              )}
             <h2>Training results · {focus.id.slice(0, 8)}</h2>
             {focus.error && (
               <p className="error-text" role="alert">
@@ -578,12 +674,15 @@ export function GoalModels({ online }: { online: boolean }) {
                       <tr>
                         <th>Split</th>
                         <th>Rows</th>
-                        <th>Top 1</th>
+                        <th>Masked top 1</th>
                         <th>Top 3</th>
                         <th>Raw top 1</th>
                         <th>Invalid before mask</th>
                         <th>Invalid after mask</th>
                         <th>Blocked accuracy</th>
+                        <th>Ambiguous accuracy</th>
+                        <th>Raw calibration error</th>
+                        <th>Prerequisite error</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -598,6 +697,12 @@ export function GoalModels({ online }: { online: boolean }) {
                             <td>{percentage(value.raw_invalid_rate)}</td>
                             <td>{percentage(value.masked_invalid_rate)}</td>
                             <td>{percentage(value.blocked_accuracy)}</td>
+                            <td>
+                              {percentage(value.ambiguous_accuracy ?? null)} (
+                              {value.ambiguous_rows ?? "—"})
+                            </td>
+                            <td>{percentage(value.raw_ece ?? null)}</td>
+                            <td>{percentage(value.prerequisite_error_rate ?? null)}</td>
                           </tr>
                         ),
                       )}
@@ -610,8 +715,63 @@ export function GoalModels({ online }: { online: boolean }) {
                   blocked accuracy measures the learned blocked output
                   independently. Raw top 1 measures the network before legality
                   filtering; a single valid candidate can make masked accuracy
-                  high even before learning.
+                  high even before learning. Prerequisite error measures masked
+                  disagreements when the teacher requests acquisition, retrieval or preparation.
                 </p>
+                <details>
+                  <summary>Compare models on this dataset</summary>
+                  <div className="table-wrap">
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>Model</th>
+                          <th>Raw</th>
+                          <th>Masked</th>
+                          <th>Ambiguous</th>
+                          <th>Calibration error</th>
+                          <th>Parameters</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {snapshot?.jobs
+                          .filter(
+                            (j) =>
+                              j.datasetId === focus.datasetId && j.evaluation,
+                          )
+                          .map((j) => {
+                            const t = j.evaluation!.splits.test;
+                            return (
+                              <tr key={j.id}>
+                                <td>
+                                  {j.parameters.network ?? "mlp"} ·{" "}
+                                  {j.id.slice(0, 8)}
+                                </td>
+                                <td>{percentage(t?.raw_top1 ?? null)}</td>
+                                <td>{percentage(t?.top1 ?? null)}</td>
+                                <td>
+                                  {percentage(t?.ambiguous_accuracy ?? null)}
+                                </td>
+                                <td>{percentage(t?.raw_ece ?? null)}</td>
+                                <td>
+                                  {j.evaluation!.parameter_count.toLocaleString()}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                      </tbody>
+                    </table>
+                  </div>
+                  <h4>Test decisions by legal candidate count</h4>
+                  {Object.entries(
+                    focus.evaluation.splits.test?.legal_choice_counts ?? {},
+                  ).map(([n, v]) => (
+                    <p key={n}>
+                      {n} legal · {v.rows} decisions · {v.correct} masked
+                      correct · {v.raw_correct} raw correct · {v.invalid}{" "}
+                      illegal
+                    </p>
+                  ))}
+                </details>
                 <details>
                   <summary>Test performance by goal and sample family</summary>
                   <div className="goal-breakdowns">
@@ -640,6 +800,12 @@ export function GoalModels({ online }: { online: boolean }) {
                     </div>
                     <div>
                       <h3>Sample families</h3>
+                      {!focus.evaluation.splits.test.per_family && (
+                        <p>
+                          See decision diagnostics for recomputed family
+                          results.
+                        </p>
+                      )}
                       <table>
                         <thead>
                           <tr>
@@ -748,6 +914,46 @@ export function GoalModels({ online }: { online: boolean }) {
                 }}
               >
                 <div className="form-grid">
+                  {stage === "phase1f" && (
+                    <>
+                      <label>
+                        Candidate amount override
+                        <select
+                          value={candidate}
+                          onChange={(e) => {
+                            setCandidate(e.target.value);
+                            setPrediction(undefined);
+                          }}
+                        >
+                          <option value="">Use objective requirements</option>
+                          {Object.keys(
+                            focus.evaluation?.splits.train?.per_goal ?? {},
+                          )
+                            .filter((g) =>
+                              /^(prepare|acquire|retrieve):/.test(g),
+                            )
+                            .sort()
+                            .map((g) => (
+                              <option key={g}>{g}</option>
+                            ))}
+                        </select>
+                      </label>
+                      <label>
+                        Requested amount
+                        <input
+                          type="number"
+                          min={1}
+                          max={4096}
+                          disabled={!candidate}
+                          value={quantity}
+                          onChange={(e) => {
+                            setQuantity(Number(e.target.value));
+                            setPrediction(undefined);
+                          }}
+                        />
+                      </label>
+                    </>
+                  )}
                   <label>
                     Example dataset
                     <select
@@ -860,6 +1066,36 @@ export function GoalModels({ online }: { online: boolean }) {
                   {prediction && predictionModel === focus.id && (
                     <div>
                       <h3>Prediction: {prediction.goal ?? "BLOCKED"}</h3>
+                      {prediction.raw_confidence !== undefined && (
+                        <p>
+                          Raw confidence {percentage(prediction.raw_confidence)}{" "}
+                          · validation bin{" "}
+                          {percentage(prediction.calibrated_confidence ?? null)}{" "}
+                          ({prediction.calibration_samples ?? 0} samples) ·
+                          entropy {prediction.uncertainty?.toFixed(2)} nats ·{" "}
+                          {prediction.legal_count} legal
+                        </p>
+                      )}
+                      {prediction.raw_goal && (
+                        <p>
+                          Raw {prediction.raw_goal} · Masked{" "}
+                          {prediction.masked_goal ?? "blocked"} ·{" "}
+                          {prediction.recovery
+                            ? "Recovery"
+                            : "Exploration fallback"}
+                        </p>
+                      )}
+                      {prediction.feasibility != null && (
+                        <p>
+                          Feasibility {percentage(prediction.feasibility)} ·
+                          Expected progress{" "}
+                          {percentage(prediction.expected_progress)} (
+                          {prediction.auxiliary_source === "mixed"
+                            ? "verified and synthetic"
+                            : "synthetic"}{" "}
+                          estimates)
+                        </p>
+                      )}
                       <p>
                         Learned blocked probability:{" "}
                         {percentage(prediction.blocked_probability)}

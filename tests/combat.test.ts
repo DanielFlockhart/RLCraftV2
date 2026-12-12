@@ -184,7 +184,7 @@ function longestHiddenPath(genome: Genome) {
   return longest;
 }
 
-test("fresh mob and duel populations have reproducible, varied feedforward topologies", () => {
+test("fresh mob and duel populations have reproducible, varied feedforward and recurrent topologies", () => {
   const spec: RunSpec = {
     stage: "pvp",
     combat: "C1",
@@ -215,19 +215,21 @@ test("fresh mob and duel populations have reproducible, varied feedforward topol
     for (const edge of enabled) {
       const from = nodes.get(edge.from);
       const to = nodes.get(edge.to);
-      assert.ok(from && to && from.depth < to.depth);
+      assert.ok(from && to && (edge.recurrent ? from.depth >= to.depth : from.depth < to.depth));
     }
     for (const node of hidden) {
       assert.ok(enabled.some((edge) => edge.to === node.id));
       assert.ok(enabled.some((edge) => edge.from === node.id));
     }
   }
-  assert.ok(hiddenCounts.has(0));
+  assert.ok(Math.min(...hiddenCounts) <= 8);
+  assert.ok(population.some(g => g.connections.some(e => e.recurrent)));
   assert.ok(hiddenCounts.size > 20);
-  assert.equal(Math.max(...hiddenCounts), 32);
+  assert.ok(Math.max(...hiddenCounts) > 128 && Math.max(...hiddenCounts) <= 256);
   assert.ok(connectionCounts.size > 20);
   const pathDepths = new Set(population.map(longestHiddenPath));
-  assert.deepEqual([...pathDepths].sort((a, b) => a - b), [0, 1, 2, 3, 4, 5]);
+  assert.ok(Math.max(...pathDepths) >= 10 && Math.max(...pathDepths) <= 12);
+  assert.ok(pathDepths.size >= 9);
   assert.ok(population.some((genome) => genome.nodes.some(({ id, depth }) =>
     depth > 0 && depth < 1 &&
     genome.connections.filter((edge) => edge.enabled && edge.to === id).length > 1 &&
@@ -881,11 +883,11 @@ test("combat evolution preserves distinct species across a stage transfer", () =
     assert.equal(evolved.speciesHistory.at(-1)?.species.length, 20);
     assert.equal(evolved.population.length, 64);
     assert.equal(evolved.species, 20);
-    assert.equal(evolved.resumeState.compatibilityThreshold, 0.03);
-    for (let group = 0; group < 20; group++)
-      assert.ok(evolved.population.some((genome) =>
-        genome.connections[0].weight === group * 0.25),
-      `species ${group} has a surviving representative`);
+    assert.ok(evolved.resumeState.compatibilityThreshold > 0.03);
+    // The v3 preservation budget is bounded. Young species may continue through mutated offspring.
+    assert.equal(evolved.resumeState.diversity!.history.at(-1)!.allocations.species, 8);
+    assert.ok(evolved.speciesHistory.at(-1)!.species.every(group => group.offspring > 0));
+    assert.equal(evolved.speciesLineages.length, 20);
 
     writeFileSync(join(root, sourceId, "checkpoint.json"),
       JSON.stringify({ ...evolved, seed: 42 }));

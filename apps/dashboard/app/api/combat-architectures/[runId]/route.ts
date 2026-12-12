@@ -20,9 +20,9 @@ export async function GET(_request: Request, { params }: { params: Promise<{ run
       return Response.json({ error: "This run has no saved checkpoint yet." }, { status: 404 });
     if (!response.ok) throw new Error("Checkpoint could not be read");
     const result = summarizeCombatArchitectures(await response.json());
-    if (!result) return Response.json({ error: "This checkpoint is unavailable for combat inspection." }, { status: 404 });
+    if (!result) return Response.json({ error: "This checkpoint is unavailable for NEAT inspection." }, { status: 404 });
     return Response.json(result, { headers: { "cache-control": "no-store" } });
   } catch {
-    return Response.json({ error: "Could not load the saved combat architectures." }, { status: 503 });
+    return Response.json({ error: "Could not load the saved NEAT architectures." }, { status: 503 });
   }
 }

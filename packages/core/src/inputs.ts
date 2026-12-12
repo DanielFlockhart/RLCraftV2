@@ -49,7 +49,12 @@ export interface AgentInputFrame {
     unloadedBlocks?: number;
   };
 }
+/** Inspector-only data. The last policy decision can precede the live sensor frame. */
+export interface AgentInputInspection extends AgentInputFrame {
+  networkInputs?: { tick: number; names: string[]; values: number[] };
+}
 export interface PolicyObservation {
+  skill?: import("./phase3.js").SkillFeedback;
   tick: number;
   inputs: AgentInputFrame;
   motor?: { targetDx: number; targetDy: number; targetDz: number };
@@ -68,6 +73,9 @@ export interface PolicyObservation {
     armor: number;
     shield: number;
     targetType?: string;
+    /** Sample metadata for tracking. Neither value is a network input. */
+    targetId?: number;
+    physicsTick?: number;
     secondType?: string;
     secondDx?: number;
     secondDy?: number;

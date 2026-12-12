@@ -382,6 +382,9 @@ export class FabricEnvironment implements Environment {
   async feed() {
     return parseRgbFrame(await this.rpc("feed", {}));
   }
+  async terrain(layer: import("@mlcraft/core").TerrainLayer): Promise<import("@mlcraft/core").TerrainFrame> {
+    return this.rpc("terrain", { layer });
+  }
   async sound(muted?: boolean): Promise<{ muted: boolean }> {
     return await this.rpc("sound", muted === undefined ? {} : { muted });
   }

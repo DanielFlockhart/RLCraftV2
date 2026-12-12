@@ -13,6 +13,7 @@ async function proxy(
 ) {
   const { path } = await params;
   const route = path.join("/");
+  const decisionRoute = req.method === "GET" ? /^goal-models\/[a-f0-9-]+\/(review|challenge\/\d+|validation)$/.test(route) : /^goal-models\/[a-f0-9-]+\/validate$/.test(route);
   const goalRoute =
     req.method === "GET"
       ? /^goal-models(?:\/[a-f0-9-]+\/artifacts\/((?:checkpoint|training-state)\.pt|config\.json|evaluation\.json|history\.jsonl|teacher\.py|dataset\.json))?$/.test(
@@ -21,19 +22,27 @@ async function proxy(
       : /^goal-models(?:\/[a-f0-9-]+\/(cancel|rerun|predict|reload))?$/.test(
           route,
         );
-  const valid =
+  const analytics = req.method === "GET" ? route === "analytics/status" :
+    req.method === "POST" && /^analytics\/(query|export|refresh)$/.test(route);
+  const curriculumRoute=req.method==="GET"
+    ? /^curriculum\/(?:catalog|components|compositions|runs(?:\/[a-f0-9-]+(?:\/(?:episodes|decisions|report))?)?)$/.test(route)
+    : req.method==="POST" && /^curriculum\/(?:world|compositions(?:\/validate)?|compare|runs(?:\/[a-f0-9-]+\/(?:pause|resume|cancel|retry))?)$/.test(route);
+  const valid = curriculumRoute || (req.method==="GET"
+    ? /^planning(?:\/[a-f0-9-]+(?:\/artifacts\/(?:checkpoint\.pt|history\.jsonl|dataset\.json|config\.json|evaluation\.json))?)?$/.test(route)
+    : /^planning\/(?:watch|datasets|models|[a-f0-9-]+\/(?:action|cancel))$/.test(route)) || analytics || (req.method === "POST" && route === "phase3/skills") || (req.method === "POST" && /^perception\/[a-f0-9-]+\/predict$/.test(route)) || (req.method === "GET" && route === "perception/recordings") ||
     (req.method === "GET"
-      ? /^segmentation(?:\/[a-f0-9-]+\/artifacts\/(?:checkpoint\.pt|config\.json|dataset\.json|evaluation\.json|history\.jsonl))?$/.test(route)
-      : /^segmentation\/(?:datasets|models|[a-f0-9-]+\/cancel)$/.test(route)) ||
+      ? /^(?:segmentation|perception)(?:\/[a-f0-9-]+\/artifacts\/(?:checkpoint\.pt|config\.json|dataset\.json|evaluation\.json|history\.jsonl))?$/.test(route)
+      : /^(?:segmentation|perception)\/(?:datasets|models|[a-f0-9-]+\/cancel)$/.test(route)) ||
     (req.method === "GET" ? route === "runtime" : route === "runtime/recover") ||
-    goalRoute ||
+    goalRoute || decisionRoute ||
+    (req.method === "GET" && /^runs\/[a-f0-9-]+\/agents\/rl_[a-f0-9]{6}_\d{1,3}\/terrain\/(surface|underground)$/.test(route)) ||
     (req.method === "GET"
       ? /^phase3b\/(?:world|sessions|saved-models|full-runs)$/.test(route)
       : /^phase3b\/(?:world|sessions|resume|full-runs(?:\/[a-f0-9-]+\/(?:pause|resume|cancel|next-stage|previous-stage))?)$/.test(
           route,
         )) ||
     (req.method === "GET"
-      ? /^(datasets(?:\/[a-f0-9-]+\/(?:examples|artifacts\/(?:(?:train|validation|test|ood_test)\.(?:csv|jsonl)|metadata\.json)))?|snapshot|progress|backends|clients|worlds|phase3a\/(?:world|full-runs|terrain-runs)|phase3c\/(?:world|sessions|saved-models|full-runs)|phase3d\/(?:world|sessions|saved-models|full-runs(?:\/[a-f0-9-]+\/fitness)?)|inputs(?:\/catalog\.json)?|agent-presets|arena-presets|models|models\/stage\/(interaction|movement|wood_collection|block_collection|survival|pvp)|models\/run\/[a-f0-9-]+|runs\/[a-f0-9-]+(?:\/agents\/rl_[a-f0-9]{6}_\d{1,3}\/(inputs|feed)|\/artifacts\/(config\.json|metrics\.jsonl|episodes\.jsonl|evolution\.jsonl|motor-trials\.jsonl|locomotion-trials\.jsonl|combat-trials\.jsonl|interaction-trials\.jsonl|skill-results\.jsonl|checkpoint\.json|controls\.jsonl|models\.json|inputs\.jsonl))?)$/.test(
+      ? /^(datasets(?:\/[a-f0-9-]+\/(?:examples|artifacts\/(?:(?:train|validation|test|ood_test)\.(?:csv|jsonl)|metadata\.json)))?|snapshot|progress|backends|clients|worlds|phase3a\/(?:world|full-runs|terrain-runs)|phase3c\/(?:world|sessions|saved-models|full-runs)|phase3d\/(?:world|sessions|saved-models|full-runs(?:\/[a-f0-9-]+\/fitness)?)|inputs(?:\/catalog\.json)?|agent-presets|arena-presets|models|models\/stage\/(skill|interaction|movement|wood_collection|block_collection|survival|pvp)|models\/run\/[a-f0-9-]+|runs\/[a-f0-9-]+(?:\/agents\/rl_[a-f0-9]{6}_\d{1,3}\/(inputs|feed)|\/artifacts\/(config\.json|metrics\.jsonl|episodes\.jsonl|evolution\.jsonl|motor-trials\.jsonl|locomotion-trials\.jsonl|combat-trials\.jsonl|interaction-trials\.jsonl|skill-results\.jsonl|checkpoint\.json|controls\.jsonl|models\.json|inputs\.jsonl))?)$/.test(
           route,
         )
       : /^(phase0\/preview|phase3a\/(?:world|sessions|resume|full-runs(?:\/[a-f0-9-]+\/(?:pause|resume|cancel|next-stage|previous-stage))?|terrain-runs(?:\/[a-f0-9-]+\/(?:stop|resume))?)|phase3c\/(?:world|sessions|resume|affordances|saved-models\/clear|full-runs(?:\/[a-f0-9-]+\/(?:pause|resume|cancel|next-stage|previous-stage))?)|phase3d\/(?:world|sessions|evaluate|resume|saved-models\/clear|full-runs(?:\/[a-f0-9-]+\/(?:pause|resume|cancel|extend|extend-current|next-stage|previous-stage|add-duels|resize-batches))?)|datasets|datasets\/[a-f0-9-]+\/(rerun|cancel)|archive\/sync|clients\/prepare|inputs\/prepare|runs|runs\/[a-f0-9-]+\/(pause|resume|cancel|rerun|playback|watch|agents\/rl_[a-f0-9]{6}_\d{1,3}\/capture)|(?:agent|arena)-presets|(?:agent|arena)-presets\/[a-f0-9-]+(?:\/delete)?|worlds|worlds\/[a-f0-9-]+\/(activate|reset)|server\/(start|stop|command|prepare))$/.test(
@@ -73,6 +82,9 @@ async function proxy(
         if (value !== null) exampleQuery.set(key, value);
       }
     }
+    if (curriculumRoute) for(const k of ["limit","offset","practice"]){
+      const v=req.nextUrl.searchParams.get(k);if(v!==null)exampleQuery.set(k,v);
+    }
     const query = exampleQuery.size
       ? `?${exampleQuery}`
       : route === "progress" && req.nextUrl.searchParams.has("runId")
@@ -90,7 +102,7 @@ async function proxy(
       body: req.method === "POST" ? await req.text() : undefined,
       cache: "no-store",
       redirect: "error",
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(analytics ? 60000 : 15000),
     });
     if (
       (route === "datasets" || route === "goal-models") &&

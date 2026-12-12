@@ -71,6 +71,7 @@ export const worldIcons: Record<WorldSettings["type"], MinecraftAsset> = {
   amplified: "stone",
 };
 export const stageIcons: Record<StageId, MinecraftAsset> = {
+  skill: "compass",
   movement: "leather_boots",
   motor: "stick",
   interaction: "iron_pickaxe",

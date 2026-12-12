@@ -103,7 +103,7 @@ footstep playback, all client-generated effects, exact vanilla mixing and resour
 pack audio overrides require actual client audio capture. World events without a
 playback mapping count as missing; their original event data remains available.
 
-Prepare assets from **Agent inputs → Prepare vanilla audio assets**, or:
+Prepare assets from **Agent fleet → Agent inputs → Prepare audio assets**, or:
 
 ```powershell
 npm.cmd run inputs:prepare
@@ -183,13 +183,40 @@ is normal retention. This is not an unlimited lossless packet recorder. Large
 buffers, high resolution, native event fan-out and recording cost resources per
 agent. Per-channel collection duration and loss counters make those costs visible.
 
-The **Agent inputs** dashboard tab polls only the selected agent through worker
+Use **Agent fleet → Agent inputs** or select **Inputs** beside an agent in the
+roster. The catalog shows all 46 channels even without an agent. Check the
+status and expand a channel to see its fields and sampling interval. Disabled
+channels are off in that run's profile. Unavailable channels include the
+backend's reason when supplied.
+
+NEAT runs also show **Network inputs** with the actual model values from the
+last decision. These values include derived features such as target distance.
+The decision step can differ from the current sensor frame. The worker clears
+the previous vector when it assigns a genome. The optional `networkInputs`
+field in the inspector response stays out of training observations and recordings.
+
+The input inspector polls only the selected agent through worker
 RPC, including paused agents. Full observations are kept out of global telemetry
 and SQLite run bodies. Set `record: true` to save the selected observations used at
 each step into `inputs.jsonl`, with username and before/after phases. Writes are
 serialized and awaited, so backpressure slows steps rather than accumulating an
 unbounded pending-write queue. This artifact is downloadable and included in the
 optional Firebase archive.
+
+**Show minimap** opens a separate dashboard feed. Mineflayer and Fabric read
+up to 65 × 65 columns from already loaded chunks. Surface shows the highest
+non-air block. Underground starts at the selected agent's feet and looks down
+up to 12 blocks. Select an agent to switch worlds or dimensions and follow it.
+Drag or use the arrow keys to pan, scroll to zoom, and use **Fit** to recenter.
+
+While the map is open and the tab is visible, it polls up to four agents at a
+time, prioritizing the followed agent. The tab remembers recently explored
+columns by world generation, dimension and layer. Underground views also use
+the agent's integer Y level. Unloaded columns keep their last known appearance.
+The cache is bounded and resets between episodes in arenas that reset.
+The terrain endpoint `GET /runs/:id/agents/:username/terrain/:layer` accepts
+`surface` or `underground`. It never calls the policy observation path or
+adds terrain to training recordings.
 
 | Endpoint                                  | Purpose                                                      |
 | ----------------------------------------- | ------------------------------------------------------------ |

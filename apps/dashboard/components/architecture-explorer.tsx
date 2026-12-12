@@ -1,62 +1,88 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import {isCurriculum,curriculum} from "../../../packages/core/src/curriculum";
+import { isGoal, isPerception,isMemory } from "../lib/training-progress";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import type {
   GoalModelJob,
-  GoalModelSnapshot,
   Metric,
   ModelSnapshot,
   ModelInspection,
   Run,
 } from "@mlcraft/core";
-import { trainingStages } from "../lib/training-stages";
+import { trainingStages, type TrainingStageId } from "../lib/training-stages";
+import {
+  active,
+  isTrainer,
+  runStage,
+  sessionName,
+  stepScore,
+  type Plan,
+  type Progress,
+} from "../lib/training-progress";
+import { EncoderDiagram } from "./decision-review";
+import { PerceptionRecords } from "./perception-training";
+import { networkIds, networkPhase, phase3Networks } from "../../../packages/core/src/phase3";
+import { CombatArchitectures } from "./combat-architecture";
+import { CombatLineage } from "./combat-lineage";
+import { useCombatLineage } from "./use-combat-lineage";
+import type { CombatHistory } from "../lib/combat-training-state";
+import { ArchitectureMap } from "./architecture-map";
+import { useTrainingProgress } from "./use-training-history";
+import { Status, metricText } from "./training-indicators";
+import { ArrowUpRight, X } from "lucide-react";
+import styles from "./architecture-map.module.css";
 
-const systems: { name: string; description: string; stages: string[] }[] = [
-  {
-    name: "Inputs and state",
-    description: "Turn player observations into usable state.",
-    stages: ["phase0", "phase1b", "phase2a", "phase2b", "phase2c", "phase2d"],
-  },
-  {
-    name: "Goal hierarchy",
-    description: "Represent goals and score what to pursue next.",
-    stages: ["phase1a", "phase1c", "phase1d"],
-  },
-  {
-    name: "Memory and prediction",
-    description: "Remember locations and predict the outcome of choices.",
-    stages: ["phase5", "phase6", "phase7"],
-  },
-  {
-    name: "Planning",
-    description: "Turn a final objective into reachable subgoals.",
-    stages: ["phase8"],
-  },
-  {
-    name: "Action hierarchy",
-    description: "Choose, interrupt and resume skills when priorities change.",
-    stages: ["phase4a", "phase4b", "phase4c"],
-  },
-  {
-    name: "Skills",
-    description:
-      "Execute movement, combat, crafting and world interactions through player actions.",
-    stages: ["phase3a", "phase3b", "phase3c", "phase3d", "phase3e", "phase3f", "phase3g"],
-  },
-  {
-    name: "Integration",
-    description: "Combine components and train on complete tasks.",
-    stages: ["phase9", "phase10"],
-  },
-  {
-    name: "Outcomes and retraining",
-    description: "Measure failures and target weak components.",
-    stages: ["phase11"],
-  },
-];
+const networkPath: Record<string, string[]> = {
+  phase1a: ["Inventory + context", "MLP", "Goals + blocked"],
+  phase1b: [
+    "Slots + state + optional 2D/2G features",
+    "Item embeddings · 16",
+    "Inventory · 32",
+    "State encoder",
+    "Goals + blocked",
+  ],
+  phase1c: ["1B state design", "Goal graph · 32", "Dot product", "Goal scores"],
+  phase1d: [
+    "Partial observations",
+    "Known flags + slot embeddings",
+    "State encoder",
+    "Goals + blocked",
+  ],
+  phase1f: [
+    "State query · 32",
+    "Goal × state + amount · 33",
+    "Shared scorer · 16",
+    "Score per goal",
+  ],
+  phase2a: ["RGB · 64 × 48", "Residual CNN", "32 features", "RGB · 4 × 3"],
+  phase2b: ["RGB · 64 × 48", "Residual CNN", "Pixel logits", "5 classes"],
+  phase2c: ["Known + occupied · 7³", "3D CNN · 8", "32 features", "343 cells"],
+  phase2d: [
+    "2A + 2C + 2E + 2F",
+    "Audio + vitals",
+    "198 values incl. masks",
+    "32 features",
+    "431 targets",
+  ],
+  phase2e: [
+    "16 × 6 entities",
+    "4 attention heads",
+    "32 features",
+    "Density + distance",
+  ],
+  phase2f: ["46 slot tokens", "16 item features", "32 features", "Slot counts"],
+  phase2g: ["1–3 fused frames", "GRU · 32", "431 next-frame targets"],
+};
 
 type GoalConfig = {
+  perception_model?: string;
+  dependencies?: Record<string, unknown>;
+  modules?: string;
+  network?: string;
+  trainable?: number;
+  verified_attempts?: number;
   architecture?: { width: number; layers: number; dropout: number };
   goals?: string[];
   features?: { objective?: string };
@@ -67,88 +93,205 @@ const pct = (value: number | null | undefined) =>
 const num = (value: number | undefined, digits = 1) =>
   value == null ? "No sample" : value.toFixed(digits);
 
-export function ArchitectureExplorer({
-  runs,
-  metrics,
-  online,
-}: {
+type ExplorerProps = {
   runs: Run[];
   metrics: Metric[];
   online: boolean;
+};
+
+export function ArchitectureExplorer({ runs, metrics, online }: ExplorerProps) {
+  const { history, progressFor } = useTrainingProgress(online, runs, metrics);
+  const lineage = useCombatLineage(runs, online);
+  const retry = history.plans.phase3d?.find(p => p.status === "running" && (p.retryRequested || p.retryAt));
+  const combatHistory = {...lineage, retrying: retry?.stages[retry.stageIndex]?.session};
+  const [stageId, setStageId] = useState<TrainingStageId>();
+  return (
+    <>
+      <ArchitectureMap
+        combatHistory={combatHistory}
+        progressFor={progressFor}
+        onInspect={setStageId}
+        previewLive={
+          online && runs.some((run) => run.spec.preview && active(run.status))
+        }
+      />
+      {stageId && (
+        <ComponentDetails
+          key={stageId}
+          stageId={stageId}
+          runs={runs}
+          metrics={metrics}
+          online={online}
+          combatHistory={combatHistory}
+          history={history}
+          progress={stageId === "phase3d" && combatHistory.retrying ? undefined : isTrainer(stageId) ? progressFor(stageId) : undefined}
+          onClose={() => setStageId(undefined)}
+        />
+      )}
+    </>
+  );
+}
+
+function PlanSteps({ plan }: { plan: Plan }) {
+  return (
+    <details className={styles.steps}>
+      <summary>
+        Full run · {plan.stageIndex} / {plan.stages.length} steps ·{" "}
+        {plan.status}
+      </summary>
+      <ol>
+        {plan.stages.map((step, i) => {
+          const score = stepScore(step);
+          return (
+            <li
+              key={i}
+              aria-current={i === plan.stageIndex ? "step" : undefined}
+            >
+              <span>
+                {i + 1}. {step.session}
+                {step.duel ? " duel" : ""}
+              </span>
+              <span>{score ? `${metricText(score)} ${score.label}` : "—"}</span>
+              <span>
+                {i < plan.stageIndex
+                  ? "Complete"
+                  : i === plan.stageIndex
+                    ? plan.status
+                    : "Upcoming"}
+              </span>
+            </li>
+          );
+        })}
+      </ol>
+    </details>
+  );
+}
+
+function ComponentDetails({
+  combatHistory,
+  stageId,
+  runs,
+  metrics,
+  online,
+  history,
+  progress,
+  onClose,
+}: ExplorerProps & {
+  combatHistory: CombatHistory;
+  stageId: TrainingStageId;
+  history: ReturnType<typeof useTrainingProgress>["history"];
+  progress?: Progress;
+  onClose: () => void;
 }) {
-  const [stageId, setStageId] = useState("phase1a");
-  const [models, setModels] = useState<GoalModelSnapshot>();
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const node = dialog.current!;
+    node.showModal();
+    return () => node.close();
+  }, []);
+  const [inspectPopulation, setInspectPopulation] = useState(false);
   const [modelId, setModelId] = useState("");
   const [runId, setRunId] = useState("");
   const [config, setConfig] = useState<GoalConfig>();
   const [inspection, setInspection] = useState<ModelSnapshot>();
   const [historyMetrics, setHistoryMetrics] = useState<Metric[]>();
-  const [modelError, setModelError] = useState("");
   const [variantIndex, setVariantIndex] = useState(0);
-  const [variantDetail, setVariantDetail] = useState<{ fingerprint: string; inspection: ModelInspection }>();
-
-  useEffect(() => {
-    if (!online) return;
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
-    async function poll() {
-      try {
-        const response = await fetch("/api/control/goal-models", {
-          signal: controller.signal,
-          cache: "no-store",
-        });
-        if (!response.ok) throw new Error("Model catalog unavailable");
-        setModels(await response.json());
-        setModelError("");
-      } catch (failure) {
-        if (!controller.signal.aborted)
-          setModelError((failure as Error).message);
-      }
-      if (!controller.signal.aborted) timer = setTimeout(poll, 5000);
-    }
-    void poll();
-    return () => {
-      controller.abort();
-      clearTimeout(timer);
-    };
-  }, [online]);
+  const [variantDetail, setVariantDetail] = useState<{
+    fingerprint: string;
+    inspection: ModelInspection;
+  }>();
 
   const stage = trainingStages.find((item) => item.id === stageId)!;
-  const jobs = (models?.jobs ?? []).filter(
-    (job) => (job.stageId ?? "phase1a") === stageId,
+  const jobs = (history.goals ?? []).filter(
+    (j) => (j.stageId ?? "phase1a") === stageId,
   );
-  const selectedJob = jobs.find((job) => job.id === modelId) ?? jobs[0];
-  const motorRuns = runs.filter((run) =>
-    stageId === "phase3a" ? run.spec.stage === "motor" && !run.spec.locomotion : stageId === "phase3b" ? !!run.spec.locomotion : stageId === "phase3c" ? run.spec.stage === "interaction" : stageId === "phase3d" ? run.spec.stage === "pvp" : false,
-  );
-  const selectedRun = motorRuns.find((run) => run.id === runId) ?? motorRuns[0];
+  const segments =
+    stageId === "phase2b"
+      ? (history.segmentation?.filter((job) => job.kind === "model") ?? [])
+      : [];
+  const plans =
+    isTrainer(stageId) && !isGoal(stageId) && !isPerception(stageId) && !isMemory(stageId) && !isCurriculum(stageId)
+      ? history.plans[stageId]
+      : undefined;
+  const plan = plans?.find((plan) => active(plan.status)) ?? plans?.[0];
+  const selectedJob =
+    jobs.find((job) => job.id === modelId) ??
+    jobs.find((job) => active(job.status)) ??
+    jobs[0];
+  const [archived, setArchived] = useState<Run>();
+  const [archiveError, setArchiveError] = useState("");
+  const recentRun = runs.some((r) => r.id === runId);
+  useEffect(() => {
+    if (!runId || recentRun || stageId !== "phase3d" || archived?.id === runId) return;
+    const controller = new AbortController();
+    void fetch("/api/control/runs/"+runId, {signal:controller.signal, cache:"no-store"})
+      .then(async response => {
+        if (!response.ok) throw new Error("Run unavailable");
+        const {run} = await response.json();
+        if (!controller.signal.aborted) setArchived(run);
+      }).catch(() => {if (!controller.signal.aborted) setArchiveError("Could not load this run.");});
+    return () => controller.abort();
+  }, [runId, recentRun, stageId, archived?.id]);
+  const motorRuns =
+    stageId === "phase0" ? [] : runs.filter((run) => runStage(run) === stageId);
+  if (archived && !motorRuns.some(r => r.id === archived.id)) motorRuns.push(archived);
+  const selectedRun =
+    motorRuns.find((run) => run.id === runId) ??
+    motorRuns.find((run) => active(run.status)) ??
+    (stageId === "phase3d" ? motorRuns.find((run) => !run.spec.skill && run.spec.component === "pipeline") : undefined) ??
+    motorRuns[0];
   const runMetrics = selectedRun
     ? (historyMetrics ??
       metrics.filter((metric) => metric.runId === selectedRun.id))
     : [];
-  const latestRunMetric = runMetrics.filter((metric) => !metric.kind).at(-1);
-  const latestTrial = runMetrics
-    .filter((metric) => metric.kind === "motor-trial")
-    .at(-1)?.motor;
-  const latestCombatTrial = runMetrics.filter((metric) => metric.kind === "combat-trial").at(-1)?.combat;
-  const latestHeldOut = runMetrics.filter((metric) => metric.kind === "combat-trial" && metric.combat?.heldOut).at(-1)?.combat;
-  const selectedVariant = inspection?.variants[variantIndex] ?? inspection?.variants[0];
-  const variant = selectedVariant && variantDetail?.fingerprint === selectedVariant.fingerprint
-    ? { ...selectedVariant, inspection: variantDetail.inspection }
-    : selectedVariant;
+  const latestRunMetric = runMetrics.filter((metric) => !metric.kind).at(-1) ?? runMetrics.at(-1);
+  const sample = runMetrics.findLast(
+    (metric) => metric.motor || metric.interaction,
+  );
+  const latestTrial = sample?.motor ?? sample?.interaction;
+  const latestCombatTrial = runMetrics
+    .filter((metric) => metric.kind === "combat-trial")
+    .at(-1)?.combat;
+  const latestHeldOut = runMetrics
+    .filter(
+      (metric) => metric.kind === "combat-trial" && metric.combat?.heldOut,
+    )
+    .at(-1)?.combat;
+  const selectedVariant =
+    inspection?.variants[variantIndex] ?? inspection?.variants[0];
+  const variant =
+    selectedVariant &&
+    variantDetail?.fingerprint === selectedVariant.fingerprint
+      ? { ...selectedVariant, inspection: variantDetail.inspection }
+      : selectedVariant;
 
   useEffect(() => {
     setVariantDetail(undefined);
-    if (!selectedRun || !selectedVariant?.inspection.hyperparameters.detailAvailable) return;
+    if (
+      !selectedRun ||
+      !selectedVariant?.inspection.hyperparameters.detailAvailable
+    )
+      return;
     const controller = new AbortController();
-    void fetch(`/api/control/models/run/${selectedRun.id}/variant/${selectedVariant.fingerprint}`, { signal: controller.signal, cache: "no-store" })
-      .then((response) => response.ok ? response.json() : undefined)
+    void fetch(
+      `/api/control/models/run/${selectedRun.id}/variant/${selectedVariant.fingerprint}`,
+      { signal: controller.signal, cache: "no-store" },
+    )
+      .then((response) => (response.ok ? response.json() : undefined))
       .then((inspection: ModelInspection | undefined) => {
-        if (!controller.signal.aborted && inspection) setVariantDetail({ fingerprint: selectedVariant.fingerprint, inspection });
+        if (!controller.signal.aborted && inspection)
+          setVariantDetail({
+            fingerprint: selectedVariant.fingerprint,
+            inspection,
+          });
       })
       .catch(() => {});
     return () => controller.abort();
-  }, [selectedRun?.id, selectedVariant?.fingerprint, selectedVariant?.inspection.hyperparameters.detailAvailable]);
+  }, [
+    selectedRun?.id,
+    selectedVariant?.fingerprint,
+    selectedVariant?.inspection.hyperparameters.detailAvailable,
+  ]);
 
   useEffect(() => {
     setConfig(undefined);
@@ -195,104 +338,53 @@ export function ArchitectureExplorer({
     };
   }, [online, selectedRun?.id]);
 
-  const modelCount = (id: string) =>
-    (models?.jobs.filter((job) => (job.stageId ?? "phase1a") === id).length ??
-      0) +
-    (id === "phase3a" || id === "phase3b" || id === "phase3c" || id === "phase3d"
-      ? runs.filter((run) => id === "phase3b" ? !!run.spec.locomotion : id === "phase3a" ? run.spec.stage === "motor" && !run.spec.locomotion : run.spec.stage === (id === "phase3c" ? "interaction" : "pvp")).length
-      : 0);
-
+  const perception =
+    history.perception?.filter((j) => j.stage === stageId.slice(5)) ?? [];
+  const recordCount =
+    (isMemory(stageId)?history.planning?.jobs.length??0:0)+perception.length + jobs.length + motorRuns.length + segments.length;
   return (
-    <div className="arch-page">
-      <header className="panel arch-intro">
-        <div>
-          <span className="arch-kicker">SYSTEM ARCHITECTURE</span>
-          <h2>Minecraft learning system</h2>
-          <p>
-            Explore how observations become goals, plans and player actions.
-            Select a component to see its contracts, actual models and measured
-            performance.
-          </p>
-        </div>
-        <div className="arch-summary">
-          <strong>
-            {trainingStages.length}
-            <small>roadmap components</small>
-          </strong>
-          <strong>
-            {(models?.jobs.length ?? 0) +
-              runs.filter((run) => run.spec.stage === "motor").length}
-            <small>model records</small>
-          </strong>
-        </div>
-      </header>
-
-      <section className="panel arch-flow" aria-label="Architecture flow">
-        <h3>System flow</h3>
-        <div className="arch-flow-line">
-          {systems.map((system, index) => (
-            <div className="arch-flow-step" key={system.name}>
-              <button
-                className={system.stages.includes(stageId) ? "active" : ""}
-                onClick={() => setStageId(system.stages[0])}
-              >
-                <span>{String(index + 1).padStart(2, "0")}</span>
-                <strong>{system.name}</strong>
-                <small>{system.description}</small>
-              </button>
-              {index < systems.length - 1 && (
-                <span className="arch-flow-arrow" aria-hidden="true">
-                  →
-                </span>
-              )}
-            </div>
-          ))}
-        </div>
-        <p>
-          Information also loops back through outcomes, memory and retraining;
-          the sequence above is a navigation map.
-        </p>
-      </section>
-
-      <div className="arch-workspace">
-        <nav
-          className="panel arch-navigation"
-          aria-label="Architecture components"
-        >
-          <h3>Components</h3>
-          {systems.map((system) => (
-            <div key={system.name} className="arch-nav-group">
-              <h4>{system.name}</h4>
-              {system.stages.map((id) => {
-                const item = trainingStages.find((entry) => entry.id === id)!;
-                const count = modelCount(id);
-                return (
-                  <button
-                    key={id}
-                    className={stageId === id ? "active" : ""}
-                    aria-current={stageId === id ? "page" : undefined}
-                    onClick={() => setStageId(id)}
-                  >
-                    <span>
-                      {item.code} · {item.name}
-                    </span>
-                    {count > 0 && <b>{count}</b>}
-                  </button>
-                );
-              })}
-            </div>
-          ))}
-        </nav>
-
-        <main className="arch-component">
+    <dialog
+      ref={dialog}
+      className={styles.dialog}
+      aria-labelledby="architecture-detail-title"
+      onCancel={onClose}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div className="arch-page">
+        <header className={styles.dialogHeader}>
+          <div>
+            <span className="arch-kicker">PHASE {stage.code}</span>
+            <h2 id="architecture-detail-title">
+              {stage.id === "phase0" ? "Agent preview" : stage.name}
+            </h2>
+          </div>
+          <Link className="primary" href={`/?view=training&stage=${stage.id}`}>
+            {stage.id === "phase0"
+              ? "Open preview"
+              : progress
+                ? "Open training"
+                : "View plan"}{" "}
+            <ArrowUpRight size={15} />
+          </Link>
+          <button aria-label="Close component details" onClick={onClose}>
+            <X size={20} />
+          </button>
+        </header>
+        <div className="arch-component">
           <section className="panel arch-component-head">
-            <span className="arch-kicker">
-              PHASE {stage.code} ·{" "}
-              {systems
-                .find((system) => system.stages.includes(stageId))
-                ?.name.toUpperCase()}
-            </span>
-            <h2>{stage.name}</h2>
+            {progress && (
+              <div className={styles.summary}>
+                <Status progress={progress} />
+                <span>{progress.detail}</span>
+                {progress.metric && (
+                  <strong>
+                    {progress.metric.label} · {metricText(progress.metric)}
+                  </strong>
+                )}
+              </div>
+            )}
             <p>{stage.description}</p>
             <div className="arch-contracts">
               <div>
@@ -308,259 +400,404 @@ export function ArchitectureExplorer({
                 <p>{stage.evaluation}</p>
               </div>
             </div>
-            <Link href={`/?view=training&stage=${stage.id}`}>
-              Open training stage ↗
-            </Link>
-          </section>
-
-          <section className="panel arch-models">
-            <div className="arch-section-heading">
-              <div>
-                <h3>Models and implementations</h3>
-                <p>
-                  Records update from the training service and run snapshots.
-                </p>
-              </div>
-              <strong>{jobs.length + motorRuns.length} records</strong>
-            </div>
-            {!online ? (
-              <p>Connect the control service to load model records.</p>
-            ) : modelError ? (
-              <p role="status">{modelError}</p>
-            ) : !models ? (
-              <p>Loading model records…</p>
-            ) : !jobs.length && !motorRuns.length ? (
-              <p>
-                No trained model is recorded for this component yet. Its inputs,
-                outputs and evaluation criteria are shown above.
-              </p>
-            ) : null}
-            {!!jobs.length && (
-              <div className="arch-record-layout">
-                <div
-                  className="arch-record-list"
-                  role="group"
-                  aria-label="Saved models"
-                >
-                  {jobs.map((job) => (
-                    <button
-                      key={job.id}
-                      aria-pressed={selectedJob?.id === job.id}
-                      onClick={() => setModelId(job.id)}
-                    >
-                      <strong>
-                        {job.id.slice(0, 8)} · {job.status}
-                      </strong>
-                      <small>{new Date(job.createdAt).toLocaleString()}</small>
-                    </button>
-                  ))}
-                </div>
-                {selectedJob && (
-                  <GoalModelDetail job={selectedJob} config={config} />
-                )}
-              </div>
+            {stageId === "phase3d" && (
+              <>
+                <h4>General PvP and specialist training</h4>
+                <CombatLineage history={combatHistory} inspect={id => {setArchiveError(""); setRunId(id);}} />
+                {archiveError && <p role="status">{archiveError}</p>}
+              </>
             )}
-            {!!motorRuns.length && (
-              <div className="arch-record-layout">
-                <div
-                  className="arch-record-list"
-                  role="group"
-                  aria-label="Training runs"
-                >
-                  {motorRuns.map((run) => (
-                    <button
-                      key={run.id}
-                      aria-pressed={selectedRun?.id === run.id}
-                      onClick={() => setRunId(run.id)}
-                    >
-                      <strong>
-                        {run.spec.locomotion ?? run.spec.interaction ?? run.spec.motor ?? run.spec.combat} · {run.id.slice(0, 8)}
-                      </strong>
-                      <small>
-                        {run.status} ·{" "}
-                        {new Date(run.createdAt).toLocaleString()}
-                      </small>
-                    </button>
+            {stage.phase === 3 && stageId !== "phase3d" && (
+              <>
+                <h4>Specialist curricula</h4>
+                <p>
+                  Each network has a separate NEAT population. Two scored
+                  scenarios drive evolution. The third measures held-out
+                  performance.
+                </p>
+                {networkIds
+                  .filter((id) => networkPhase(id) === stageId)
+                  .map((id) => {
+                    const [name, ...steps] = phase3Networks[id];
+                    return (
+                      <details className={styles.steps} key={id}>
+                        <summary>
+                          {id} &middot; {name} &middot; {steps.length} steps
+                        </summary>
+                        <ol>
+                          {steps.map((label, index) => {
+                            const last = motorRuns.find(
+                              (r) =>
+                                r.spec.skill?.network === id &&
+                                r.spec.skill.step === index,
+                            );
+                            return (
+                              <li key={label}>
+                                <span>Step {index + 1}</span>
+                                <span>{label}</span>
+                                <span>
+                                  {last ? (
+                                    <button onClick={() => setRunId(last.id)}>
+                                      {last.status} &middot;{" "}
+                                      {last.id.slice(0, 8)}
+                                    </button>
+                                  ) : (
+                                    "No run"
+                                  )}
+                                </span>
+                              </li>
+                            );
+                          })}
+                        </ol>
+                      </details>
+                    );
+                  })}
+              </>
+            )}
+            {isCurriculum(stageId)&&curriculum.filter(s=>stageId==="phase9"||stageId===s.id).map(s=><section key={s.id}><h4>{s.code} · {s.name}</h4>{s.lessons.map(l=><p key={l.id}>{l.id} · {l.objective} · {l.blocked??l.networks.join(" → ")}</p>)}</section>)}
+            {isMemory(stageId)&&<>
+              <h4>Memory and planning flow</h4>
+              <div className="arch-network">{["5 · Local voxels → 64","6 · GRU + 8 retrieved memories → 128","7 · 2 × 256 prediction backbone","8 · Search + 2 × 128 ranking"].map((label,i)=><div key={label} style={{fontWeight:i+5===stage.phase?750:400}}>{label}</div>)}</div>
+              <p>Deterministic planning works without a checkpoint. Select a model in the workspace to compare predictions. Live control is opt-in for preview agents.</p>
+            </>}
+            {stageId === "phase1e" && <EncoderDiagram />}
+            {networkPath[stageId] && (
+              <>
+                <h4>
+                  {isPerception(stageId)
+                    ? "Recorded observation network"
+                    : "Progression network"}
+                </h4>
+                <div className="arch-network" aria-label="Network flow">
+                  {networkPath[stageId].map((part, i) => (
+                    <div key={part}>
+                      {i > 0 ? "→ " : ""}
+                      {part}
+                    </div>
                   ))}
                 </div>
-                {selectedRun && (
-                  <div className="arch-record-detail">
-                    <h4>
-                      {selectedRun.spec.locomotion ?? selectedRun.spec.interaction ?? selectedRun.spec.motor ?? selectedRun.spec.combat} · {selectedRun.status}
-                    </h4>
-                    <p>
-                      Trial episode {selectedRun.episode} ·{" "}
-                      {selectedRun.spec.agents} agents
-                    </p>
-                    {!inspection ? (
-                      <p>No model inspection snapshot is available yet.</p>
-                    ) : !inspection.variants.length ? (
-                      <p>No model was active in this run.</p>
-                    ) : (
-                      <>
-                        <div className="arch-variant-picker">
-                          {inspection.variants.map((item, index) => (
-                            <button
-                              key={`${item.role}-${item.fingerprint}`}
-                              aria-pressed={variant === item}
-                              onClick={() => setVariantIndex(index)}
-                            >
-                              {item.role} ·{" "}
-                              {item.agents.length === 1
-                                ? item.agents[0]
-                                : item.agents.length > 1
-                                  ? `${item.agents.length} clients`
-                                  : item.inspection.implementation}
-                            </button>
-                          ))}
-                        </div>
-                        {variant && (
-                          <>
-                            <p>
-                              {variant.inspection.framework} ·{" "}
-                              {variant.inspection.status} ·{" "}
-                              {variant.inspection.parameters?.toLocaleString() ??
-                                "Unknown"}{" "}
-                              parameters
-                            </p>
-                            {variant.inspection.status === "ready" ? (
-                              <>
-                                {variant.inspection.hyperparameters
-                                  .genomeIndex !== undefined && (
-                                  <p>
-                                    Active genome #
-                                    {String(
-                                      variant.inspection.hyperparameters
-                                        .genomeIndex,
-                                    )}{" "}
-                                    · partial fitness{" "}
-                                    {num(
-                                      variant.inspection.hyperparameters
-                                        .partialFitness as number,
-                                      2,
-                                    )}
-                                  </p>
-                                )}
-                                {variant.inspection.hyperparameters.trainingWins !== undefined && (
-                                  <p>Verified training wins: {String(variant.inspection.hyperparameters.trainingWins)}. Selection ranks wins before reward.</p>
-                                )}
-                                {variant.inspection.hyperparameters
-                                  .assignment && (
-                                  <p>
-                                    {String(
-                                      variant.inspection.hyperparameters
-                                        .assignment,
-                                    )}
-                                  </p>
-                                )}
-                                <div className="arch-module-list">
-                                  {variant.inspection.nodes.map((node) => (
-                                    <div key={node.id}>
-                                      <strong>{node.label}</strong>
-                                      <span>{node.kind}</span>
-                                    </div>
-                                  ))}
-                                </div>
-                                <details className="arch-connections">
-                                  <summary>
-                                    Connections (
-                                    {variant.inspection.edges.length})
-                                  </summary>
-                                  <div className="arch-edge-list">
-                                    {variant.inspection.edges.map(
-                                      (edge, index) => (
-                                        <div
-                                          key={`${edge.from}-${edge.to}-${index}`}
-                                        >
-                                          {variant.inspection.nodes.find(
-                                            (node) => node.id === edge.from,
-                                          )?.label ?? edge.from}
-                                          {" → "}
-                                          {variant.inspection.nodes.find(
-                                            (node) => node.id === edge.to,
-                                          )?.label ?? edge.to}
-                                          {" · "}
-                                          {edge.label}
-                                        </div>
-                                      ),
-                                    )}
-                                  </div>
-                                </details>
-                              </>
-                            ) : (
+                <p>
+                  {isPerception(stageId)
+                    ? "Prepare world-separated recordings from the training page. The stored profile controls available inputs."
+                    : "Use the same progression dataset to compare goal models. The teacher applies legality after scoring."}
+                </p>
+              </>
+            )}
+            {online && plan && <PlanSteps plan={plan} />}
+          </section>
+          {progress && (
+            <section className="panel arch-models">
+              <div className="arch-section-heading">
+                <h3>Models and runs</h3>
+                <strong>
+                  {recordCount} {recordCount === 1 ? "record" : "records"}
+                </strong>
+              </div>
+              {!online ? (
+                <p>Connect the control service to load current records.</p>
+              ) : progress.status === "unavailable" ? (
+                <p role="status">Model history unavailable.</p>
+              ) : progress.status === "loading" ? (
+                <p>Loading records…</p>
+              ) : !recordCount ? (
+                <p>
+                  {plan
+                    ? "Full run history is available above. No matching runs in the latest snapshot."
+                    : "No matching models or recent runs."}
+                </p>
+              ) : null}
+              {isMemory(stageId) && history.planning?.jobs.map(j=><p key={j.id}>{j.kind} · {j.id.slice(0,8)} · {j.status}</p>)}
+              {isPerception(stageId) && <PerceptionRecords jobs={perception} />}
+              {segments.map((job) => (
+                <p key={job.id}>
+                  Segmentation model {job.id.slice(0, 8)} · {job.status} ·{" "}
+                  {new Date(job.createdAt).toLocaleString()}
+                </p>
+              ))}
+              {!!jobs.length && (
+                <div className="arch-record-layout">
+                  <div
+                    className="arch-record-list"
+                    role="group"
+                    aria-label="Saved models"
+                  >
+                    {jobs.map((job) => (
+                      <button
+                        key={job.id}
+                        aria-pressed={selectedJob?.id === job.id}
+                        onClick={() => setModelId(job.id)}
+                      >
+                        <strong>
+                          {job.id.slice(0, 8)} · {job.status}
+                        </strong>
+                        <small>
+                          {new Date(job.createdAt).toLocaleString()}
+                        </small>
+                      </button>
+                    ))}
+                  </div>
+                  {selectedJob && (
+                    <GoalModelDetail job={selectedJob} config={config} />
+                  )}
+                </div>
+              )}
+              {!!motorRuns.length && (
+                <div className="arch-record-layout">
+                  <div
+                    className="arch-record-list"
+                    role="group"
+                    aria-label="Training runs"
+                  >
+                    {motorRuns.map((run) => (
+                      <button
+                        key={run.id}
+                        aria-pressed={selectedRun?.id === run.id}
+                        onClick={() => setRunId(run.id)}
+                      >
+                        <strong>
+                          {sessionName(run)} · {run.id.slice(0, 8)}
+                        </strong>
+                        <small>
+                          {run.status} ·{" "}
+                          {new Date(run.createdAt).toLocaleString()}
+                        </small>
+                      </button>
+                    ))}
+                  </div>
+                  {selectedRun && (
+                    <div className="arch-record-detail">
+                      <h4>
+                        {sessionName(selectedRun)} · {selectedRun.status}
+                      </h4>
+                      <p>
+                        Trial episode {selectedRun.episode} ·{" "}
+                        {selectedRun.spec.agents} agents
+                      </p>
+                      {!inspection ? (
+                        <p>No model inspection snapshot is available yet.</p>
+                      ) : !inspection.variants.length ? (
+                        <p>No model was active in this run.</p>
+                      ) : (
+                        <>
+                          <div className="arch-variant-picker">
+                            {inspection.variants.map((item, index) => (
+                              <button
+                                key={`${item.role}-${item.fingerprint}`}
+                                aria-pressed={selectedVariant === item}
+                                onClick={() => setVariantIndex(index)}
+                              >
+                                {item.role} ·{" "}
+                                {item.agents.length === 1
+                                  ? item.agents[0]
+                                  : item.agents.length > 1
+                                    ? `${item.agents.length} clients`
+                                    : item.inspection.implementation}
+                              </button>
+                            ))}
+                          </div>
+                          {variant && (
+                            <>
                               <p>
-                                {variant.inspection.reason ??
-                                  "This run does not expose a trained model."}
+                                {variant.inspection.framework} ·{" "}
+                                {variant.inspection.status} ·{" "}
+                                {variant.inspection.parameters?.toLocaleString() ??
+                                  "Unknown"}{" "}
+                                parameters
                               </p>
-                            )}
-                          </>
-                        )}
-                      </>
+                              {variant.inspection.status === "ready" ? (
+                                <>
+                                  {variant.inspection.hyperparameters
+                                    .genomeIndex !== undefined && (
+                                    <p>
+                                      Active genome #
+                                      {String(
+                                        variant.inspection.hyperparameters
+                                          .genomeIndex,
+                                      )}{" "}
+                                      · partial fitness{" "}
+                                      {num(
+                                        variant.inspection.hyperparameters
+                                          .partialFitness as number,
+                                        2,
+                                      )}
+                                    </p>
+                                  )}
+                                  {variant.inspection.hyperparameters
+                                    .trainingWins !== undefined && (
+                                    <p>
+                                      Verified training wins:{" "}
+                                      {String(
+                                        variant.inspection.hyperparameters
+                                          .trainingWins,
+                                      )}
+                                      . Selection ranks wins before reward.
+                                    </p>
+                                  )}
+                                  {variant.inspection.hyperparameters
+                                    .assignment && (
+                                    <p>
+                                      {String(
+                                        variant.inspection.hyperparameters
+                                          .assignment,
+                                      )}
+                                    </p>
+                                  )}
+                                  <div className="arch-module-list">
+                                    {variant.inspection.nodes.map((node) => (
+                                      <div key={node.id}>
+                                        <strong>{node.label}</strong>
+                                        <span>{node.kind}</span>
+                                      </div>
+                                    ))}
+                                  </div>
+                                  <details className="arch-connections">
+                                    <summary>
+                                      Connections (
+                                      {variant.inspection.edges.length})
+                                    </summary>
+                                    <div className="arch-edge-list">
+                                      {variant.inspection.edges.map(
+                                        (edge, index) => (
+                                          <div
+                                            key={`${edge.from}-${edge.to}-${index}`}
+                                          >
+                                            {variant.inspection.nodes.find(
+                                              (node) => node.id === edge.from,
+                                            )?.label ?? edge.from}
+                                            {" → "}
+                                            {variant.inspection.nodes.find(
+                                              (node) => node.id === edge.to,
+                                            )?.label ?? edge.to}
+                                            {" · "}
+                                            {edge.label}
+                                          </div>
+                                        ),
+                                      )}
+                                    </div>
+                                  </details>
+                                </>
+                              ) : (
+                                <p>
+                                  {variant.inspection.reason ??
+                                    "This run does not expose a trained model."}
+                                </p>
+                              )}
+                            </>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </section>
+          )}
+
+          {online &&
+            stage.phase === 3 &&
+            selectedRun?.spec.component === "pipeline" &&
+            selectedRun.episode > 0 && (
+              <details
+                className={styles.steps}
+                onToggle={(event) =>
+                  setInspectPopulation(event.currentTarget.open)
+                }
+              >
+                <summary>
+                  Inspect population, champion and diversity archive
+                </summary>
+                {inspectPopulation && (
+                  <CombatArchitectures
+                    runs={[selectedRun]}
+                    online={online}
+                    key={selectedRun.id}
+                  />
+                )}
+              </details>
+            )}
+          {online && (selectedJob || selectedRun) && (
+            <section className="panel arch-performance">
+              <h3>Performance</h3>
+              {selectedJob ? (
+                <GoalPerformance job={selectedJob} />
+              ) : selectedRun ? (
+                <>
+                  <div className="arch-metrics">
+                    <MetricCard
+                      label="Mean reward"
+                      value={num(latestRunMetric?.reward, 2)}
+                      detail="Latest sampled episode"
+                    />
+                    <MetricCard
+                      label="Agent throughput"
+                      value={num(latestRunMetric?.stepsPerSecond)}
+                      detail="Steps per second"
+                    />
+                    <MetricCard
+                      label="Worker memory"
+                      value={num(latestRunMetric?.workerMemoryMb)}
+                      detail="MB, latest sample"
+                    />
+                    <MetricCard
+                      label="Run progress"
+                      value={`${(selectedRun.progress * 100).toFixed(0)}%`}
+                      detail={`${selectedRun.episode} episodes reached`}
+                    />
+                    <MetricCard
+                      label={
+                        selectedRun.spec.stage === "pvp"
+                          ? "Last trial wins"
+                          : "Last trial success"
+                      }
+                      value={
+                        selectedRun.spec.stage === "pvp"
+                          ? latestCombatTrial
+                            ? `${latestCombatTrial.wins}/${latestCombatTrial.trials}`
+                            : "No sample"
+                          : latestTrial
+                            ? `${latestTrial.successes}/${latestTrial.trials}`
+                            : "No sample"
+                      }
+                      detail={
+                        selectedRun.spec.stage === "pvp"
+                          ? "Server verified kills and wins"
+                          : "Agents completing the task"
+                      }
+                    />
+                    {selectedRun.spec.stage === "pvp" && (
+                      <MetricCard
+                        label={
+                          selectedRun.spec.component === "evaluation"
+                            ? "Frozen evaluation win rate"
+                            : "Held-out population win rate"
+                        }
+                        value={
+                          latestHeldOut
+                            ? pct(latestHeldOut.winRate)
+                            : "No sample"
+                        }
+                        detail={
+                          selectedRun.spec.component === "evaluation"
+                            ? selectedRun.spec.combatBaseline
+                              ? "Scripted baseline, latest scenario"
+                              : `Champion ${selectedRun.spec.combatSource?.slice(0, 8) ?? ""}, latest scenario`
+                            : "Latest validation scenario, excluded from fitness"
+                        }
+                      />
                     )}
                   </div>
-                )}
-              </div>
-            )}
-          </section>
-
-          <section className="panel arch-performance">
-            <h3>Performance</h3>
-            {selectedJob ? (
-              <GoalPerformance job={selectedJob} />
-            ) : selectedRun ? (
-              <>
-                <div className="arch-metrics">
-                  <MetricCard
-                    label="Mean reward"
-                    value={num(latestRunMetric?.reward, 2)}
-                    detail="Latest sampled episode"
-                  />
-                  <MetricCard
-                    label="Agent throughput"
-                    value={num(latestRunMetric?.stepsPerSecond)}
-                    detail="Steps per second"
-                  />
-                  <MetricCard
-                    label="Worker memory"
-                    value={num(latestRunMetric?.workerMemoryMb)}
-                    detail="MB, latest sample"
-                  />
-                  <MetricCard
-                    label="Run progress"
-                    value={`${(selectedRun.progress * 100).toFixed(0)}%`}
-                    detail={`${selectedRun.episode} episodes reached`}
-                  />
-                  <MetricCard
-                    label={selectedRun.spec.stage === "pvp" ? "Last trial wins" : "Last trial success"}
-                    value={selectedRun.spec.stage === "pvp"
-                      ? latestCombatTrial ? `${latestCombatTrial.wins}/${latestCombatTrial.trials}` : "No sample"
-                      : latestTrial ? `${latestTrial.successes}/${latestTrial.trials}` : "No sample"}
-                    detail={selectedRun.spec.stage === "pvp" ? "Server verified kills and wins" : "Agents reaching their target"}
-                  />
-                  {selectedRun.spec.stage === "pvp" && <MetricCard
-                    label={selectedRun.spec.component === "evaluation" ? "Frozen evaluation win rate" : "Held-out population win rate"}
-                    value={latestHeldOut ? pct(latestHeldOut.winRate) : "No sample"}
-                    detail={selectedRun.spec.component === "evaluation"
-                      ? selectedRun.spec.combatBaseline ? "Scripted baseline, latest scenario" : `Champion ${selectedRun.spec.combatSource?.slice(0, 8) ?? ""}, latest scenario`
-                      : "Latest validation scenario, excluded from fitness"}
-                  />}
-                </div>
-                {!latestRunMetric && (
-                  <p className="arch-empty">
-                    This run has no performance samples yet.
-                  </p>
-                )}
-              </>
-            ) : (
-              <p className="arch-empty">
-                No performance metrics are recorded for this component yet.
-                Metrics will appear when a model or run reports them.
-              </p>
-            )}
-          </section>
-        </main>
+                  {!latestRunMetric && (
+                    <p className="arch-empty">
+                      This run has no performance samples yet.
+                    </p>
+                  )}
+                </>
+              ) : null}
+            </section>
+          )}
+        </div>
       </div>
-    </div>
+    </dialog>
   );
 }
 
@@ -591,6 +828,26 @@ function GoalModelDetail({
 }) {
   return (
     <div className="arch-record-detail">
+      {config?.modules && (
+        <details>
+          <summary>
+            {config.network} · {config.trainable?.toLocaleString()} trainable ·
+            0 frozen
+          </summary>
+          <pre style={{ whiteSpace: "pre-wrap" }}>{config.modules}</pre>
+        </details>
+      )}
+      {config?.dependencies && Object.keys(config.dependencies).length > 0 && (
+        <details>
+          <summary>Recipe and milestone prerequisites</summary>
+          <pre style={{ maxHeight: 280, overflow: "auto" }}>
+            {JSON.stringify(config.dependencies, null, 2)}
+          </pre>
+        </details>
+      )}
+      {config?.perception_model && (
+        <p>Frozen perception encoder · {config.perception_model}</p>
+      )}
       <h4>Goal predictor · {job.status}</h4>
       <p>
         Model {job.id} · version {job.modelVersion}
@@ -600,7 +857,14 @@ function GoalModelDetail({
       {config?.architecture ? (
         <>
           <div className="arch-network" aria-label="Saved model architecture">
-            <div>Structured state</div>
+            <div>
+              {job.stageId === "phase1e"
+                ? "Inventory · Storage · World · Vitals · History · Outcomes · Objective"
+                : config.network === "candidate" ||
+                    config.network === "embedding"
+                  ? "State + prerequisite graph + item embeddings"
+                  : "Structured state"}
+            </div>
             <span>→</span>
             <div>
               {config.architecture.layers} hidden layers
@@ -617,6 +881,18 @@ function GoalModelDetail({
               <small>{config.goals?.length ?? "?"} goals</small>
             </div>
             <div>Blocked score</div>
+            {job.stageId === "phase1e" && (
+              <div>
+                Feasibility + expected progress
+                <br />
+                <small>
+                  {config.verified_attempts
+                    ? config.verified_attempts +
+                      " verified attempts plus proxies"
+                    : "Teacher-based estimates"}
+                </small>
+              </div>
+            )}
           </div>
           <p>
             {job.evaluation?.parameter_count?.toLocaleString() ?? "Unknown"}{" "}
@@ -648,9 +924,14 @@ function GoalPerformance({ job }: { job: GoalModelJob }) {
           detail="Latest training epoch"
         />
         <MetricCard
-          label="Test top 1"
+          label="Masked test top 1"
           value={pct(test?.top1)}
-          detail="Held out states"
+          detail={
+            "Raw " +
+            pct(test?.raw_top1) +
+            " · Fallback " +
+            pct(test?.policy_top1)
+          }
         />
         <MetricCard
           label="Out of distribution"

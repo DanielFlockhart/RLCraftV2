@@ -1,228 +1,389 @@
 "use client";
-import { useEffect, useState } from "react";
-import { ArrowUpRight } from "lucide-react";
-import type { GoalModelJob, GoalModelSnapshot, Run } from "@mlcraft/core";
+
+import { isGoal, isPerception } from "../lib/training-progress";
+import type { ReactNode } from "react";
+import Link from "next/link";
+import {
+  ArrowRight,
+  ArrowUpRight,
+  ChevronRight,
+  Eye,
+  LayoutGrid,
+  ListChecks,
+  Search,
+} from "lucide-react";
+import type { Metric, Run } from "@mlcraft/core";
 import {
   trainingPhases,
   trainingStages,
   type TrainingStageId,
 } from "../lib/training-stages";
+import {
+  active,
+  goalProgress,
+  runStage,
+  components,
+  isTrainer,
+  type ComponentId,
+  sessionName,
+  skills,
+  trialCount,
+} from "../lib/training-progress";
+import { useTrainingProgress } from "./use-training-history";
+import { Status, Score, statusLabels, metricText } from "./training-indicators";
 import { MinecraftIcon } from "./minecraft-icon";
 import { Badge } from "./telemetry";
+import styles from "./training-stages.module.css";
+
+type Stage = (typeof trainingStages)[number];
+const trainers = trainingStages.filter(
+  (stage): stage is Extract<Stage, { id: ComponentId }> => isTrainer(stage.id),
+);
+type Destination = { stage: TrainingStageId } | { run: string };
+function TrainingLink({
+  to,
+  children,
+  className,
+}: {
+  to: Destination;
+  children: ReactNode;
+  className: string;
+}) {
+  const href = "/?view=training&" + new URLSearchParams(to);
+  return (
+    <Link href={href} prefetch={false} className={className}>
+      {children}
+    </Link>
+  );
+}
+
+type Activity = {
+  key: string;
+  to: Destination;
+  title: string;
+  status: string;
+  detail: string;
+};
+
+function currentActivity(
+  runs: Run[],
+  history: ReturnType<typeof useTrainingProgress>["history"],
+): Activity[] {
+  const activities: Activity[] = runs
+    .filter((run) => active(run.status))
+    .map((run) => {
+      const id = runStage(run);
+      const name =
+        id === "phase0"
+          ? "Agent preview"
+          : id
+            ? components[id][0]
+            : run.spec.stage.replaceAll("_", " ");
+      return {
+        key: run.id,
+        to: id ? { stage: id } : { run: run.id },
+        title: [name, sessionName(run)].filter(Boolean).join(" · "),
+        status:
+          run.status === "running"
+            ? run.spec.preview
+              ? "Live preview"
+              : "Now training"
+            : statusLabels[run.status],
+        detail: run.spec.preview
+          ? "Live agent inputs and feeds"
+          : `${trialCount(run)} · ${run.spec.agents} ${run.spec.agents === 1 ? "agent" : "agents"}`,
+      };
+    });
+  for (const job of history.goals ?? []) {
+    if (active(job.status))
+      activities.push({
+        key: job.id,
+        to: { stage: isGoal(job.stageId) ? job.stageId : "phase1a" },
+        title: components[isGoal(job.stageId) ? job.stageId : "phase1a"][0],
+        status: "Now training",
+        detail:
+          goalProgress(job).detail +
+          " · " +
+          (job.phase ?? "Supervised training"),
+      });
+  }
+  for (const job of history.perception ?? []) {
+    const stage = "phase" + (job.stage ?? "2d");
+    if (active(job.status) && isPerception(stage))
+      activities.push({
+        key: job.id,
+        to: { stage },
+        title: components[stage][0],
+        status: job.stage ? "Now training" : "Importing",
+        detail: "Recorded observations",
+      });
+  }
+  for (const job of history.segmentation ?? []) {
+    if (active(job.status))
+      activities.push({
+        key: job.id,
+        to: { stage: "phase2b" },
+        title: components.phase2b[0],
+        status: job.kind === "dataset" ? "Importing" : "Now training",
+        detail:
+          job.kind === "dataset"
+            ? "Preparing segmentation data"
+            : "Training segmentation model",
+      });
+  }
+  for (const id of skills) {
+    const plan = history.plans[id]?.find((plan) => active(plan.status));
+    if (plan && !activities.some((a) => "stage" in a.to && a.to.stage === id))
+      activities.push({
+        key: plan.id,
+        to: { stage: id },
+        title: components[id][0],
+        status: statusLabels[plan.status],
+        detail: `Full run · ${plan.stageIndex} / ${plan.stages.length} steps`,
+      });
+  }
+  return activities;
+}
 
 export function TrainingStages({
   runs,
+  metrics,
   online,
-  onOpen,
-  onViewRun,
+  filters,
+  onFilter,
   completedStages,
   completedPhases,
   onTogglePhase,
   onToggleStage,
 }: {
+  filters: { roadmap: boolean; search: string };
+  onFilter: (filters: { roadmap: boolean; search: string }) => void;
   runs: Run[];
+  metrics: Metric[];
   online: boolean;
-  onOpen: (id: TrainingStageId) => void;
-  onViewRun: (id: string) => void;
   completedStages: TrainingStageId[];
   completedPhases: number[];
   onTogglePhase: (phase: number) => void;
   onToggleStage: (id: TrainingStageId) => void;
 }) {
-  const [goalJobs, setGoalJobs] = useState<GoalModelJob[]>([]);
-  useEffect(() => {
-    if (!online) {
-      setGoalJobs([]);
-      return;
-    }
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
-    async function poll() {
-      try {
-        const response = await fetch("/api/control/goal-models", {
-          signal: controller.signal,
-          cache: "no-store",
-        });
-        if (response.ok) {
-          const snapshot = (await response.json()) as GoalModelSnapshot;
-          setGoalJobs(snapshot.jobs.filter((job) => job.status === "running"));
-        }
-      } catch {}
-      if (!controller.signal.aborted) timer = setTimeout(poll, 3000);
-    }
-    void poll();
-    return () => {
-      controller.abort();
-      clearTimeout(timer);
-    };
-  }, [online]);
-  const activeRuns = runs
-    .filter((run) => ["running", "paused", "pausing", "queued"].includes(run.status))
-    .map((run) => {
-      const stageId: TrainingStageId | undefined = run.spec.preview
-        ? "phase0"
-        : run.spec.stage === "motor"
-          ? run.spec.locomotion ? "phase3b" : "phase3a"
-          : run.spec.stage === "pvp"
-            ? "phase3d"
-            : run.spec.stage === "interaction"
-              ? "phase3c"
-            : run.spec.stage === "movement"
-              ? "phase3b"
-              : ["wood_collection", "block_collection"].includes(run.spec.stage)
-                ? "phase3c"
-                : undefined;
-      return { run, stageId, stage: trainingStages.find((entry) => entry.id === stageId) };
-    });
-  const activeStageIds = new Set<TrainingStageId | undefined>(
-    activeRuns.map(({ stageId }) => stageId),
-  );
-  if (goalJobs.length) activeStageIds.add("phase1a");
+  const { roadmap, search } = filters;
+  const setSearch = (search: string) => onFilter({ roadmap, search });
+  const { history, progressFor } = useTrainingProgress(online, runs, metrics);
+  const [first, ...others] = online ? currentActivity(runs, history) : [];
+  const partial = [
+    history.goals,
+    history.segmentation,
+    history.perception,
+    ...Object.values(history.plans),
+  ].includes(null);
+  const query = search.trim().toLowerCase();
+  const matches = (stage: Stage) =>
+    [
+      stage.name,
+      "phase " + stage.code,
+      trainingPhases[stage.phase],
+      stage.description,
+      stage.id === "phase0"
+        ? "agent preview"
+        : isTrainer(stage.id)
+          ? components[stage.id].join(" ")
+          : "",
+    ].some((value) => value.toLowerCase().includes(query));
+  const visible = trainers.filter(matches);
+  const showRoadmap = roadmap || !visible.length;
+  const allMatches = trainingStages.filter(matches);
   return (
-    <div className="training-roadmap">
-      <section className="training-current panel" aria-live="polite">
-        <h2>Current training</h2>
-        {activeRuns.length || goalJobs.length ? (
-          <div className="training-current-list">
-            {activeRuns.map(({ run, stageId, stage }) => (
-              <div className="training-current-row" key={run.id}>
-                <div>
-                  <strong>
-                    {stage ? `${stage.code} · ${stage.name}` : run.spec.stage}
-                    {run.spec.combat ? ` · ${run.spec.combat}` : ""}
-                    {run.spec.motor ? ` · ${run.spec.motor}` : ""}
-                    {run.spec.interaction ? ` · ${run.spec.interaction}` : ""}
-                  </strong>
-                  <span>
-                    {run.status} · trial {run.episode}/{run.spec.episodes} · run {run.id.slice(0, 8)}
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => stageId ? onOpen(stageId) : onViewRun(run.id)}
-                >
-                  {stageId ? "Open stage" : "View run"}
-                  <ArrowUpRight size={14} aria-hidden="true" />
-                </button>
-              </div>
-            ))}
-            {goalJobs.map((job) => (
-              <div className="training-current-row" key={job.id}>
-                <div>
-                  <strong>1A · State-conditioned goal identification</strong>
-                  <span>
-                    running · {job.phase ?? "training"} · model {job.id.slice(0, 8)}
-                  </span>
-                </div>
-                <button type="button" onClick={() => onOpen("phase1a")}>
-                  Open stage
-                  <ArrowUpRight size={14} aria-hidden="true" />
-                </button>
-              </div>
-            ))}
+    <div className={styles.page}>
+      <div className={styles.heading}>
+        <h1>Training overview</h1>
+        <TrainingLink className={styles.preview} to={{ stage: "phase0" }}>
+          <Eye size={16} /> Agent preview <ArrowUpRight size={14} />
+        </TrainingLink>
+      </div>
+      {first ? (
+        <TrainingLink className={styles.hero} to={first.to}>
+          <div className={styles.heroText}>
+            <span className={styles.kicker}>
+              <i />
+              {first.status}
+            </span>
+            <h2>{first.title}</h2>
+            <p>{first.detail}</p>
           </div>
-        ) : (
-          <p>No training run is active.</p>
-        )}
-      </section>
-      <p className="notice">
-        Phase 0 offers a live agent preview, Phase 1A has supervised training,
-        Phase 3A trains motor skills, 3C trains targeting and mining, and 3D trains combat.
-        Crafting, placement, and container skills have separate planned stages in Phase 3.
-      </p>
-      {trainingPhases.map((name, phase) => (
-        <section
-          className="training-phase"
-          key={phase}
-          aria-labelledby={`training-phase-${phase}`}
-        >
-          <h2 id={`training-phase-${phase}`}>
-            <label className="phase-check">
-              <input
-                type="checkbox"
-                checked={completedPhases.includes(phase)}
-                onChange={() => onTogglePhase(phase)}
-              />
-              Phase {phase} · {name}
-            </label>
-          </h2>
-          <div className="stage-grid">
-            {trainingStages
-              .filter((stage) => stage.phase === phase)
-              .map((stage) => (
-                <section
-                  className={`stage-card${activeStageIds.has(stage.id) ? " stage-card-active" : ""}`}
-                  key={stage.id}
-                >
-                  <div className="stage-top">
-                    <span className="stage-number">{stage.code}</span>
-                    {activeStageIds.has(stage.id) ? (
-                      <span className="stage-live-label">Active</span>
-                    ) : (
-                      <Badge
-                        status={
-                          stage.id === "phase1a" || stage.id === "phase0" || stage.id === "phase2b" || stage.id === "phase3a" || stage.id === "phase3c" || stage.id === "phase3d"
-                            ? "ready"
-                            : "not implemented"
-                        }
-                      />
-                    )}
+          <span className={styles.open}>
+            Open {"stage" in first.to ? "stage" : "run"}{" "}
+            <ArrowRight size={16} />
+          </span>
+        </TrainingLink>
+      ) : (
+        <div className={styles.hero}>
+          <div className={styles.heroText}>
+            <span className={styles.kicker}>Training status</span>
+            <h2>
+              {!online
+                ? "Telemetry offline"
+                : history.goals === undefined
+                  ? "Checking activity…"
+                  : partial
+                    ? "Some training data is unavailable"
+                    : "No active training"}
+            </h2>
+            <p>Select a component to inspect results or configure a run.</p>
+          </div>
+        </div>
+      )}
+      {others.map((item) => (
+        <TrainingLink className={styles.extra} key={item.key} to={item.to}>
+          <strong>
+            {item.status} · {item.title}
+          </strong>
+          <span>{item.detail}</span>
+          <ArrowUpRight size={16} />
+        </TrainingLink>
+      ))}
+
+      <div className={styles.toolbar}>
+        <div className={styles.tabs}>
+          <button
+            aria-pressed={!showRoadmap}
+            onClick={() => {
+              onFilter({
+                roadmap: false,
+                search: visible.length ? search : "",
+              });
+            }}
+          >
+            <LayoutGrid size={16} /> Components <span>{trainers.length}</span>
+          </button>
+          <button
+            aria-pressed={showRoadmap}
+            onClick={() => onFilter({ roadmap: true, search })}
+          >
+            <ListChecks size={18} /> Full roadmap{" "}
+            <span>{trainingStages.length}</span>
+          </button>
+        </div>
+        <label className={styles.search}>
+          <Search size={16} />
+          <input
+            type="search"
+            aria-label="Search stages"
+            placeholder="Search stages…"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+          />
+        </label>
+      </div>
+
+      {!showRoadmap ? (
+        <div className={styles.grid}>
+          {visible.map((stage) => {
+            const progress = progressFor(stage.id);
+            const [name, description] = components[stage.id];
+            return (
+              <TrainingLink
+                key={stage.id}
+                to={{ stage: stage.id }}
+                className={styles.card}
+              >
+                <div className={styles.identity}>
+                  <span className={styles.icon} data-id={stage.id}>
+                    <MinecraftIcon name={stage.icon} size={31} />
+                  </span>
+                  <div>
+                    <span className={styles.code}>Phase {stage.code}</span>
+                    <h2>{name}</h2>
                   </div>
-                  <h3 className="minecraft-heading">
-                    <MinecraftIcon name={stage.icon} size={30} />
-                    {stage.name}
-                  </h3>
-                  <p>{stage.description}</p>
-                  <small>
-                    {stage.id === "phase0"
-                      ? "Live agent preview · no training"
-                      : stage.id === "phase1a"
-                        ? "Supervised training · checkpoints · fine-tuning · loss graphs"
-                        : stage.id === "phase2b"
-                          ? "Mob segmentation · dataset import · supervised baseline"
-                        : stage.id === "phase3a"
-                          ? "M0–M8 · NEAT reinforcement learning · isolated arenas"
-                        : stage.id === "phase3c"
-                          ? "A0–A1 targeting · M0–M5 mining · NEAT Full Run"
-                        : stage.id === "phase3d"
-                          ? "C0–C35 · NEAT combat training · isolated mob arenas"
-                        : stage.id === "phase3e"
-                          ? "Recipes · ingredients · crafting workstations"
-                        : stage.id === "phase3f"
-                          ? "Block placement · item use · equipment"
-                        : stage.id === "phase3g"
-                          ? "Containers · item transfer · smelting"
-                        : "Planned stage · training not yet available"}
-                  </small>
-                  <label className="stage-completion">
+                  <ArrowUpRight size={18} />
+                </div>
+                <p>{description}</p>
+                <Score progress={progress} />
+                <div className={styles.footer}>
+                  <Status progress={progress} />
+                  <span>{progress.detail}</span>
+                </div>
+              </TrainingLink>
+            );
+          })}
+        </div>
+      ) : !allMatches.length ? (
+        <div className={styles.empty}>
+          No stages found.{" "}
+          <button onClick={() => setSearch("")}>Clear search</button>
+        </div>
+      ) : (
+        <>
+          <p className={styles.hint}>
+            {completedStages.length} of {trainingStages.length} stages marked
+            complete. Checking a stage only updates your personal checklist.
+          </p>
+          {trainingPhases.map((name, phase) => {
+            const stages = allMatches.filter((stage) => stage.phase === phase);
+            if (!stages.length) return null;
+            return (
+              <section key={phase} className={styles.phase}>
+                <h2>
+                  <label>
                     <input
                       type="checkbox"
-                      checked={completedStages.includes(stage.id)}
-                      onChange={() => onToggleStage(stage.id)}
+                      aria-label={`Mark all of phase ${phase} complete`}
+                      checked={completedPhases.includes(phase)}
+                      onChange={() => onTogglePhase(phase)}
                     />
-                    Completed
+                    Phase {phase} · {name}
                   </label>
-                  <button
-                    onClick={() => onOpen(stage.id)}
-                    aria-label={`Open Phase ${stage.code} · ${stage.name}`}
-                  >
-                    {stage.id === "phase1a" || stage.id === "phase0" || stage.id === "phase2b" || stage.id === "phase3a" || stage.id === "phase3c" || stage.id === "phase3d"
-                      ? "Open stage"
-                      : "View planned stage"}
-                    <ArrowUpRight size={14} aria-hidden="true" />
-                  </button>
-                </section>
-              ))}
-          </div>
-        </section>
-      ))}
+                </h2>
+                {stages.map((stage) => {
+                  const progress = isTrainer(stage.id)
+                    ? progressFor(stage.id)
+                    : undefined;
+                  return (
+                    <div className={styles.row} key={stage.id}>
+                      <input
+                        type="checkbox"
+                        aria-label={`Mark ${stage.name} complete`}
+                        checked={completedStages.includes(stage.id)}
+                        onChange={() => onToggleStage(stage.id)}
+                      />
+                      <TrainingLink
+                        to={{ stage: stage.id }}
+                        className={styles.rowLink}
+                      >
+                        <MinecraftIcon name={stage.icon} size={24} />
+                        <span className={styles.code}>{stage.code}</span>
+                        <strong>
+                          {stage.id === "phase0" ? "Agent preview" : stage.name}
+                        </strong>
+                        {progress?.metric && (
+                          <span className={styles.rowMetric}>
+                            {progress.metric.label} ·{" "}
+                            {metricText(progress.metric)}
+                          </span>
+                        )}
+                        {progress ? (
+                          <Status progress={progress} />
+                        ) : (
+                          <span>
+                            {stage.id === "phase0" ? "Preview" : "Planned"}
+                          </span>
+                        )}
+                        <ChevronRight size={16} />
+                      </TrainingLink>
+                    </div>
+                  );
+                })}
+              </section>
+            );
+          })}
+        </>
+      )}
     </div>
   );
 }
 
 export function PlannedTrainingStage({ id }: { id: TrainingStageId }) {
   const stage = trainingStages.find((entry) => entry.id === id);
-  if (!stage || stage.id === "phase1a" || stage.id === "phase0" || stage.id === "phase3c") return null;
+  if (!stage || isTrainer(stage.id) || stage.id === "phase0") return null;
   return (
     <section className="panel planned-stage">
       <div className="planned-stage-summary">

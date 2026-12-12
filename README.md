@@ -29,7 +29,7 @@ The prepare script copies only the Paper 1.18.1 jar from `../RLCraft/server/` in
 
 The server has **at least 100 total player slots**. Set `MC_MAX_PLAYERS` in `.env` to raise this minimum. Preparation and managed server startup preserve a higher existing limit and allow at least `MAX_AGENTS + 4` slots. `MAX_AGENTS` defaults to 64 and separately controls training-worker concurrency; player capacity does not automatically increase the number of training agents. The default 64-agent limit is an admission limit, so measure server tick rate and memory use before running a full population on your hardware.
 
-Start/stop from the dashboard's Minecraft server page. Startup waits for Paper's readiness line, with a 180-second deadline. Stop returns immediately with a `stopping` status while Paper saves its world, and forces termination only after 60 seconds. Shutdown affects only the process V2 owns. Console commands use stdin, so no RCON secret is needed. Offline bot authentication and a loopback-only server are configured by default.
+Start or stop Minecraft under **Server & logs**. The **Activity & logs** tab combines the Minecraft console and training logs. Choose **All activity**, **Minecraft console**, or a specific run in the source menu. World management and server preparation are under **Training worlds** and **Setup & plugins**. Startup waits for Paper's readiness line, with a 180-second deadline. Stop returns immediately with a `stopping` status while Paper saves its world, and forces termination only after 60 seconds. Shutdown affects only the process V2 owns. Console commands use stdin, so no RCON secret is needed. Offline bot authentication and a loopback-only server are configured by default.
 
 Minecraft runs use the selected registered agent backend; Mineflayer remains the default. The training plugin handles starting state, generation resets and respawn; the control service must own the Java console locally or on its cloud runtime. An unrelated external server does not provide this reset protocol. The default isolated world is normal survival. Configure an arena or world profile for your experiment.
 
@@ -67,6 +67,10 @@ To watch through an agent's camera, use `/spectate <agent-username>`. Use `/spec
 
 ## Run stages and components
 
+See [Memory and planning](docs/memory-planning.md) for Phase 5–8 observation, prediction, training and preview controls.
+
+See [Phase 1 and 2 training](docs/goal-perception.md) for goal comparisons, recorded perception datasets, encoder reuse and live inspection.
+
 Choose movement, wood collection, block collection, survival, or combat in the dashboard. Each has its own configuration, metrics, logs and checkpoint directory. Components:
 
 - **Full pipeline:** environment → policy → transition → trainer → episode report → checkpoint.
@@ -97,8 +101,9 @@ feed** in Agents. See [Fabric client setup](docs/fabric-clients.md) for resource
 supported inputs, live viewing and cloud requirements. Mineflayer remains the default.
 
 The **Progress** tab tracks the [75-step Minecraft 1.18.1 completion checklist](docs/progression/README.md),
-including minimum resource formulas and alternate routes. Each reached milestone
-records the first agent/run and its evidence; history persists across world resets.
+including minimum resource formulas and alternate routes. The public checklist counts only live survival or adventure evidence from
+Minecraft survival pipeline runs without arenas or previews. Individual skill
+results remain available in their training histories. History persists across world resets.
 Native player evidence is collected independently of policy input selection.
 Read-only Paper attribution adds crystal/spawner sightings and accepted player combat
 events. After updating, restart control/dashboard and Minecraft; the updated viewer
@@ -122,7 +127,7 @@ and version constraints. Alternatives require an installed adapter; the included
 module/process examples are simulators.
 
 Configure observations in **New training run → Agent inputs**, then inspect a
-connected player on the **Agent inputs** tab. The [full JSON catalog](docs/agent-inputs.catalog.json)
+connected player under **Agent fleet → Agent inputs**. The [full JSON catalog](docs/agent-inputs.catalog.json)
 lists structured channels and every incoming Minecraft 1.18.1 PLAY packet schema.
 Policies/trainers receive only selected channels and fields. See [agent inputs](docs/agent-inputs.md)
 for native geometry vision, sound events/PCM, exact RGB/audio capture integration,
@@ -145,11 +150,20 @@ See [model inspection](docs/model-inspection.md) for the runtime inspection API.
 
 The runner supplies a run seed and deterministic policy reset seeds. World randomness is not controlled until your environment setup implements seeding/reset. Policy and trainer hooks have deadlines so a stuck component fails its run. Keep CPU-heavy inference in the run worker or a dedicated external model service.
 
+## Individual Phase 3 skills
+
+Open [Architecture](http://localhost:3000/?view=architecture) and select a player skill group.
+The [specialist guide](docs/phase3-skills.md) covers all 24 populations, the four steps per
+network, checkpoint transfer and isolated evaluation. The existing motor, locomotion,
+interaction and combat curricula remain available on their training pages.
+
 ## Locomotion training
 
 Open **Training → Phase 3B · Locomotion** to train coordinate travel, waypoint routes, obstacle handling, elevation, gaps, water and exploration through L0–L10. Train individual substages or a Full Run with held-out success gates, population transfer from Phase 3A, checkpoint recovery, frozen evaluation and continuous mixed training. See [locomotion training](docs/locomotion-training.md) and `npm run locomotion:verify` for isolated Minecraft verification.
 
 ## Combat training
+
+See [Combat NEAT revision 4](docs/combat-evolution.md) for mirrored duels, adaptive training, frozen panels, skill retention, architecture diversity and checkpoint migration.
 
 Open **Training → Phase 3D · Combat** to train a fresh NEAT population or
 continue a saved one. Set population size independently of agents per batch.
@@ -159,15 +173,15 @@ surviving with at least half health, and reaching a retreat point. The Full Run
 starts with the melee curriculum and advances when a frozen champion meets
 the stage win-rate threshold. Extend a stage to train longer or advance it
 manually. The final mixed phase samples the full encounter catalog. Choose
-**All numbered stages in order** to require a 50% win rate from the frozen
-champion after each mob stage's initial training budget. A stage that misses the
-gate trains through the next generation and evaluates the updated champion.
-After the last gate, the same population keeps training on mixed encounters.
-The ordered plan retries interrupted workers and evaluations from saved progress.
-Select a completed checkpoint to resume at the following stage with the same population.
-Add **agent duels between stages** to pair genomes in isolated arenas. Both
-players receive the stage loadout and switch opponents between scenarios. Duel
-stages advance when their training budget ends.
+**All numbered stages in order** to screen up to three candidates and confirm
+the strongest on two separate panels. The default threshold is 50%. Saved
+plans keep their configured threshold. Failed gates extend C5 by five
+generations and other stages by one. After the last gate, the same population
+keeps training on mixed encounters. The controller retries interrupted workers
+and panels. Historical checkpoints are reused for paired regression tests.
+Add **agent duels between stages** for mirrored return matches in isolated
+arenas. The stage budget is a maximum. Improvement in damaging trials or
+decisive matches can extend the initial pilot within that budget.
 The entire population continues between mob and duel stages.
 
 Use **Frozen combat evaluation** to run the same scenarios with a saved

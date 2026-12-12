@@ -328,3 +328,35 @@ test("progress and tracking metadata use the durable Firebase outbox when enable
     store.close();
   }
 });
+
+test("public progress only counts live full survival training, including scoped and historical firsts", () => {
+  const store=new Store(":memory:");
+  try {
+    for(const override of [
+      {stage:"motor"}, {stage:"skill"}, {stage:"pvp"}, {stage:"interaction"}, {stage:"wood_collection"},
+      {mode:"simulator"}, {component:"evaluation"}, {preview:true}, {arena:{}}, {component:"environment"},
+    ]){
+      const r=record();
+      store.saveRun({id:r.runId,status:"completed",spec:{mode:"minecraft",stage:"survival",component:"pipeline",...override}} as Run);
+      store.saveProgress(r);
+      store.saveProgressAgent({runId:r.runId,agentId:r.agentId,username:r.username,minecraftVersion:r.minecraftVersion,backend:"mineflayer",supported:true,startedAt:10});
+      assert.equal(store.trainingProgress(r.runId).summaries.length,0);
+    }
+    const proper=record();
+    store.saveRun({id:proper.runId,status:"running",spec:{mode:"minecraft",stage:"survival",component:"pipeline"}} as Run);
+    const {agentId,username,runId,minecraftVersion}=proper;
+    store.saveProgressAgent({agentId,username,runId,minecraftVersion,backend:"mineflayer",supported:true,startedAt:10});
+    store.saveProgress({...proper,origin:"setup"});
+    store.saveProgress({...proper,at:200});
+    store.saveProgress({...proper,origin:"existing",milestoneId:"wood"});
+    store.saveProgress({...proper,gameMode:"creative",milestoneId:"planks"});
+    store.saveProgress({...proper,at:500,milestoneId:"table"});
+    const result=store.trainingProgress();
+    assert.equal(result.tracking.agents,1);
+    assert.equal(result.summaries.length,1);
+    assert.equal(result.summaries[0].first.runId,proper.runId);
+    assert.equal(result.summaries[0].milestoneId,"table");
+    assert.deepEqual(result,store.trainingProgress(proper.runId));
+    assert.ok(store.progress().length>1);
+  }finally{store.close()}
+});

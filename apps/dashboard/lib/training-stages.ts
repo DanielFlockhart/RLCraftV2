@@ -1,3 +1,5 @@
+import {curriculum} from "../../../packages/core/src/curriculum";
+import {memoryStages,type MemoryStage} from "../../../packages/core/src/planning";
 import type { MinecraftAsset } from "../components/minecraft-icon";
 
 type TrainingStage = {
@@ -105,6 +107,35 @@ export const trainingStages = [
       "Goal validity, robustness to missing observations and appropriate exploration choices.",
   },
   {
+    id: "phase1e",
+    phase: 1,
+    code: "1E",
+    name: "Multi-encoder goal prediction",
+    icon: "compass",
+    description:
+      "Compare seven state encoders with the Phase 1A baseline on the same progression examples.",
+    inputs:
+      "Carried inventory, storage, observed world, vitals, milestone history, previous outcomes and requested objective.",
+    outputs:
+      "Goal and blocked scores plus experimental feasibility and expected progress estimates.",
+    evaluation:
+      "Compare held-out goal selection, difficult decisions, partial observations and live Minecraft evidence.",
+  },
+  {
+    id: "phase1f",
+    phase: 1,
+    code: "1F",
+    name: "Candidate scoring",
+    icon: "diamond",
+    description: "Score each goal using a shared state and candidate network.",
+    inputs:
+      "State, item embeddings, recipe quantities, prerequisites and requested amounts.",
+    outputs:
+      "A shared score for each candidate, a blocked score and legal ranking.",
+    evaluation:
+      "Compare ambiguous choices and raw calibration against 1A on the same dataset.",
+  },
+  {
     id: "phase2a",
     phase: 2,
     code: "2A",
@@ -140,11 +171,10 @@ export const trainingStages = [
     icon: "stone",
     description:
       "Learn spatial relationships needed to understand reachable terrain and nearby obstacles.",
-    inputs: "Visual features, semantic observations and player pose.",
+    inputs: "Instrumented local block shapes and player position.",
     outputs:
-      "Estimated relative locations, traversability and spatial relationships.",
-    evaluation:
-      "Spatial estimation error, obstacle detection and navigation usefulness.",
+      "A 32-dimensional representation of known and occupied cells in a 7 × 7 × 7 grid.",
+    evaluation: "Occupancy reconstruction error over known cells.",
   },
   {
     id: "phase2d",
@@ -154,12 +184,46 @@ export const trainingStages = [
     icon: "crafting_table",
     description:
       "Combine perception with structured state into a shared representation.",
-    inputs:
-      "Vision, available audio, inventory, player state and memory context.",
+    inputs: "Available RGB, geometry, inventory, entities, audio and vitals.",
     outputs:
       "A fused state representation with explicit handling of unavailable inputs.",
     evaluation:
-      "Downstream goal accuracy, missing-modality robustness and inference cost.",
+      "Reconstruction error, missing-modality robustness and inference cost.",
+  },
+  {
+    id: "phase2e",
+    phase: 2,
+    code: "2E",
+    name: "Entity attention",
+    icon: "ender_eye",
+    description: "Pool variable visible entity sets with four attention heads.",
+    inputs: "Up to 16 visible entities with relative position and dimensions.",
+    outputs: "32 features for fusion and estimates of density and distance.",
+    evaluation: "Held-out density and distance error.",
+  },
+  {
+    id: "phase2f",
+    phase: 2,
+    code: "2F",
+    name: "Inventory embeddings",
+    icon: "barrel",
+    description:
+      "Share the slot encoder design with Phase 1 state representations.",
+    inputs: "Item identities, stack counts and slot indices.",
+    outputs: "32 inventory features and reconstructed slot quantities.",
+    evaluation: "Held-out slot quantity error.",
+  },
+  {
+    id: "phase2g",
+    phase: 2,
+    code: "2G",
+    name: "Temporal perception",
+    icon: "compass",
+    description:
+      "Apply a GRU to recent fused observations within a single episode.",
+    inputs: "One to three timestamped feature vectors from Phase 2D.",
+    outputs: "32 temporal features and a prediction of the next observation.",
+    evaluation: "Next-frame error on unseen world generations.",
   },
   {
     id: "phase3a",
@@ -239,14 +303,14 @@ export const trainingStages = [
     id: "phase3f",
     phase: 3,
     code: "3F",
-    name: "Placement and item use",
+    name: "Placement and construction",
     icon: "grass_block",
     description:
-      "Learn to place requested blocks and use, equip or consume items through normal player controls.",
+      "Place individual blocks and build rows, pillars, walls and walkways.",
     inputs:
       "Target position and face, selected item, inventory, player pose and reachable nearby blocks.",
     outputs:
-      "Placement, use, equip and eat actions with verified world and inventory changes.",
+      "Placement and movement controls with verified world and inventory changes.",
     evaluation:
       "Correct placement and orientation, valid item use, unintended changes, success rate and action cost.",
   },
@@ -264,6 +328,65 @@ export const trainingStages = [
       "Open, store, retrieve and smelt actions with verified inventory and furnace state changes.",
     evaluation:
       "Correct item transfers and smelting output, fuel use, missing-resource failures, completion time and recovery.",
+  },
+  {
+    id: "phase3h",
+    phase: 3,
+    code: "3H",
+    name: "Item and fluid use",
+    icon: "water_bucket",
+    description:
+      "Use consumables, operate gates, levers and tables, and collect or place water.",
+    inputs: "Held item, hunger, target face and fluid state.",
+    outputs: "Consume, activate, fill and pour.",
+    evaluation: "Verify inventory, window, block and source changes.",
+  },
+  {
+    id: "phase3i",
+    phase: 3,
+    code: "3I",
+    name: "Survival and recovery",
+    icon: "apple",
+    description: "Escape water and pits, avoid magma and recover hunger or health.",
+    inputs: "Terrain, velocity, oxygen, health, hunger and held item.",
+    outputs: "Movement, equipment selection and consumption.",
+    evaluation: "Reach safe ground without damage or verify recovery.",
+  },
+  {
+    id: "phase3j",
+    phase: 3,
+    code: "3J",
+    name: "Local search and pickup",
+    icon: "compass",
+    description: "Locate a dropped item and collect it in an isolated cell.",
+    inputs: "Visible drops, pose, geometry and inventory changes.",
+    outputs: "Search turns and approach controls.",
+    evaluation: "Verify pickup in the player inventory.",
+  },
+  {
+    id: "phase3k",
+    phase: 3,
+    code: "3K",
+    name: "Entity interaction",
+    icon: "bucket",
+    description:
+      "Approach cows and sheep and interact using the supplied equipment.",
+    inputs: "Relative entity position, reach, alignment and held item.",
+    outputs: "Move, aim and use the held item on an entity.",
+    evaluation: "Verify milk or wool obtained.",
+  },
+  {
+    id: "phase3l",
+    phase: 3,
+    code: "3L",
+    name: "Vehicle traversal",
+    icon: "oak_planks",
+    description: "Launch a boat, board, dismount and return to land.",
+    inputs:
+      "Player and vehicle pose, water, mounting state and shore position.",
+    outputs: "Launch, mount, dismount and movement controls.",
+    evaluation:
+      "Check vehicle creation, boarding, dismount and arrival on dry land.",
   },
   {
     id: "phase4a",
@@ -310,65 +433,15 @@ export const trainingStages = [
     evaluation:
       "Safe interruption, successful resumption and progress retained after threats.",
   },
-  {
-    id: "phase5",
-    phase: 5,
-    code: "5",
-    name: "World mapping and navigation",
-    icon: "compass",
-    description:
-      "Learn bounded world maps containing resources, structures, containers, bases and waypoints.",
-    inputs:
-      "Observed locations, player coordinates, discovered landmarks and manually named locations.",
-    outputs:
-      "Compressed map representations and capped location records, with viewable agent maps and navigation targets.",
-    evaluation:
-      "Location recall, map accuracy, navigation success and storage use.",
-  },
-  {
-    id: "phase6",
-    phase: 6,
-    code: "6",
-    name: "Memory and long-horizon tasks",
-    icon: "book",
-    description:
-      "Learn what to retain and compress across working, episodic and semantic memory.",
-    inputs:
-      "Current goals and skills, recent observations, past outcomes and known world locations.",
-    outputs:
-      "Bounded memory for task context, useful past experiences, bases, portals and container contents.",
-    evaluation:
-      "Long-task completion, useful recall, forgetting behaviour and memory capacity.",
-  },
-  {
-    id: "phase7",
-    phase: 7,
-    code: "7",
-    name: "World model and outcome prediction",
-    icon: "ender_pearl",
-    description:
-      "Predict what will happen if the agent pursues a candidate goal, skill or action.",
-    inputs: "Current state, memory and a candidate goal, skill or action.",
-    outputs:
-      "Predicted next state, inventory delta, goal progress, danger, duration and success probability.",
-    evaluation:
-      "State and duration prediction error, risk calibration and success-probability accuracy.",
-  },
-  {
-    id: "phase8",
-    phase: 8,
-    code: "8",
-    name: "Goal and hierarchical planning",
-    icon: "ender_eye",
-    description:
-      "Break the final objective of defeating the Ender Dragon into useful sub-goals.",
-    inputs:
-      "Goal embeddings, world-model predictions, memory and learned value estimates.",
-    outputs:
-      "Goal hierarchies and plans covering resources, Nether access, fortress discovery and End access.",
-    evaluation:
-      "Plan validity, prerequisite coverage, replanning and progress towards the final objective.",
-  },
+  ...(Object.keys(memoryStages) as MemoryStage[]).map(id=>{
+    const phase=Number(id[5]);
+    const [name,description]=memoryStages[id];
+    return {id,phase,code:id.slice(5).toUpperCase(),name,description,icon:(["compass","book","ender_pearl","ender_eye"] as const)[phase-5],
+      inputs:["Selected pose, world and terrain observations","Recent states, skill results, landmarks and task context","Candidate skill, current state and retrieved experiences","Objective, known inventory, skill capabilities and predicted outcomes"][phase-5],
+      outputs:["Local cells, persistent locations, waypoint graph and risk","Task history, relevant experiences and memory features","Predicted changes, risk, duration, feasibility and uncertainty","Ranked steps with requirements, predicted outcomes and execution evidence"][phase-5],
+      evaluation:["Recall, path cost, coverage and stale observations","Retrieval quality, capacity and retention","Held-out prediction error and calibration","Prerequisite checks, recovery, utility and completion"][phase-5]
+    }
+  }),
   {
     id: "phase9",
     phase: 9,
@@ -384,6 +457,8 @@ export const trainingStages = [
     evaluation:
       "Scenario success, cross-component compatibility and regressions across earlier skills.",
   },
+  ...curriculum.map((s,i)=>({id:s.id,code:s.code,name:s.name,phase:9,icon:(["book","compass","oak_log","crafting_table","barrel","apple","shield","ender_pearl","ender_eye","grass_block","netherrack","ender_eye","end_stone","dragon_egg"] as const)[i],
+    description:s.lessons.map(l=>l.name).join(" · "),inputs:"Frozen specialist policies and a controlled scenario",outputs:"Verified milestones and execution traces",evaluation:"Task completion, survival and regression checks"})),
   {
     id: "phase10",
     phase: 10,

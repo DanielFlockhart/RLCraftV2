@@ -1,8 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, mkdir, writeFile, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatasetManager } from "../apps/control/src/datasets.js";
@@ -13,6 +14,87 @@ const python =
   process.env.PYTHON_PATH ??
   (process.platform === "win32" ? "python" : "python3");
 const available = spawnSync(python, ["-c", "import torch"]).status === 0;
+test(
+  "Phase 1E trains and reloads a separate four-head checkpoint",
+  { skip: !available },
+  async () => {
+    const directory = await mkdtemp(join(tmpdir(), "goal-branches-"));
+    const datasetId = randomUUID(),
+      source = join(directory, "datasets", datasetId),
+      output = join(source, "output");
+    await mkdir(source, { recursive: true });
+    const generated = spawnSync(
+      python,
+      [
+        join(root, "scripts/datasets/progression.py"),
+        "--output-dir",
+        output,
+        "--train-size",
+        "96",
+        "--validation-size",
+        "48",
+        "--test-size",
+        "48",
+        "--ood-size",
+        "48",
+      ],
+      { encoding: "utf8" },
+    );
+    assert.equal(generated.status, 0, generated.stderr);
+    await writeFile(
+      join(source, "job.json"),
+      JSON.stringify({
+        id: datasetId,
+        generatorId: "progression",
+        status: "completed",
+        artifacts: await readdir(output),
+      }),
+    );
+    const datasets = new DatasetManager(
+      join(directory, "datasets"),
+      root,
+      python,
+    );
+    const models = new GoalModelManager(
+      join(directory, "models"),
+      root,
+      python,
+      datasets,
+    );
+    try {
+      const job = models.start({
+        datasetId,
+        parameters: {
+          network: "multi",
+          epochs: 1,
+          batchSize: 32,
+          width: 16,
+          layers: 1,
+          threads: 1,
+        },
+      });
+      await finish(job);
+      assert.equal(job.stageId, "phase1e");
+      await models.reload(job.id);
+      const result = await models.predict(job.id, {
+        example: {
+          objective: "wood",
+          inventory: { size: 41, slots: [], selected_hotbar_slot: 0 },
+          context: { exploration_allowed: true },
+        },
+      });
+      assert.equal(result.goal, "EXPLORE");
+      for (const metric of [result.feasibility, result.expected_progress])
+        assert.ok(metric != null && metric >= 0 && metric <= 1);
+      assert.equal(models.review(job.id).test.groups.all.rows, 48);
+    } finally {
+      await models.close();
+      await datasets.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  },
+);
+
 async function finish(job: { status: string; error?: string }) {
   const deadline = Date.now() + 180000;
   while (job.status === "running" && Date.now() < deadline)
@@ -75,6 +157,21 @@ test(
       assert.equal(model.stageId, "phase1a");
       assert.equal(model.evaluation?.splits.test.rows, 3300);
       assert.equal(model.evaluation?.slot_order_invariant, true);
+      assert.equal(model.parameters.balance, "on");
+      assert.ok(model.evaluation?.splits.test.per_family?.realistic);
+      const review = models.review(model.id);
+      assert.equal(review.test.groups.all.rows, 3300);
+      assert.ok(review.challenges.groups.all.rows > 0);
+      assert.ok(models.review(model.id, 1).diagnostics.challenge);
+      assert.throws(
+        () =>
+          models.start({
+            datasetId: dataset.id,
+            parentId: model.id,
+            parameters: { network: "multi" },
+          }),
+        /architecture/,
+      );
       const input = {
         objective: "table",
         inventory: { size: 41, selected_hotbar_slot: 0, slots: [] },
@@ -92,6 +189,15 @@ test(
       assert.equal(prediction.objective, "table");
       assert.equal(prediction.goal, "retrieve:crafting_table");
       assert.equal(prediction.status, "actionable");
+      const stalled = await models.predict(model.id, {
+        example: {
+          ...input,
+          context: { exploration_allowed: true },
+          outcomes: [{ goal: "retrieve:crafting_table", failures: 2 }],
+        },
+      });
+      assert.equal(stalled.goal, "EXPLORE");
+      assert.equal(stalled.recovery, true);
       const withLeakedLabels = await models.predict(model.id, {
         example: {
           ...input,
@@ -117,6 +223,10 @@ test(
       });
       await finish(continued);
       assert.equal(continued.status, "completed");
+      assert.ok(
+        continued.evaluation!.splits.validation.loss! <=
+          continued.evaluation!.baseline_validation.loss!,
+      );
     } finally {
       await models.close();
       await datasets.close();

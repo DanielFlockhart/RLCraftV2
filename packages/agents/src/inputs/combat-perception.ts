@@ -13,7 +13,8 @@ export function combatSight(bot: Bot, entity: Bot["entity"], fov: number) {
   const delta = center.minus(origin);
   const yawError = Math.atan2(Math.sin(Math.atan2(-delta.x, -delta.z) - bot.entity.yaw),
     Math.cos(Math.atan2(-delta.x, -delta.z) - bot.entity.yaw));
-  const pitchError = Math.atan2(delta.y, Math.hypot(delta.x, delta.z)) - bot.entity.pitch;
+  const elevation = Math.atan2(delta.y, Math.hypot(delta.x, delta.z));
+  const pitchError = elevation - bot.entity.pitch;
   const extent = Math.atan2(Math.max(entity.width || 0.1, entity.height || 0.1) / 2, delta.norm());
   const halfFov = fov * Math.PI / 360;
   const inView = Math.abs(yawError) <= halfFov + extent &&
@@ -25,7 +26,7 @@ export function combatSight(bot: Bot, entity: Bot["entity"], fov: number) {
     const hit = sightRay(bot, origin, ray.scaled(1 / distance), distance);
     return !hit.unknown && hit.distance >= distance - 0.05;
   });
-  return { inView, visible, yawError, pitchError };
+  return { inView, visible, yawError, pitchError, elevation };
 }
 
 export function combatTargetSight(

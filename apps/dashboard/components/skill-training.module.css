@@ -1,0 +1,87 @@
+.panel {
+  display: grid;
+  gap: 16px;
+  padding: 20px;
+  margin: 16px 0;
+  min-width: 0;
+}
+.panel header,
+.panel footer,
+.tabs,
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.panel header {
+  justify-content: space-between;
+}
+.panel header span,
+.panel p,
+.panel label,
+.panel footer,
+.steps span {
+  font-size: 13px;
+  color: var(--muted);
+}
+.panel small {
+  font:
+    12px Consolas,
+    monospace;
+  letter-spacing: 1px;
+  color: #c5ac7b;
+}
+.panel h3 {
+  font-size: 19px;
+  margin: 5px 0;
+}
+.panel form,
+.panel label {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+.panel input,
+.panel select {
+  min-width: 0;
+  width: 100%;
+}
+.options,
+.steps {
+  display: grid;
+  gap: 10px;
+  grid-template-columns: repeat(auto-fit, minmax(min(165px, 100%), 1fr));
+}
+.tabs button,
+.steps button {
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: #14231b;
+  padding: 10px 12px;
+  color: var(--text);
+  font-size: 13px;
+}
+.steps button {
+  display: grid;
+  gap: 8px;
+  text-align: left;
+}
+.panel button[aria-pressed="true"] {
+  border-color: var(--green);
+  background: #1a3828;
+}
+.panel button:hover {
+  border-color: var(--green);
+}
+.panel footer {
+  padding-top: 15px;
+  border-top: 1px solid var(--border);
+}
+.panel a {
+  color: var(--green);
+}
+.panel p {
+  line-height: 1.6;
+  margin: 0;
+}

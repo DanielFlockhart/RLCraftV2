@@ -1,4 +1,59 @@
+export interface GoalMemory {
+  at: number;
+  episode: number;
+  milestones: string[];
+  storage: {
+    id: string;
+    size: number;
+    accessible: boolean;
+    seenAt: number;
+    slots: { slot: number; item: string; count: number }[];
+  }[];
+  sources: {
+    item: string;
+    seenAt: number;
+    position?: { x: number; y: number; z: number };
+  }[];
+}
+export interface GoalValidation {
+  modelId: string;
+  runId: string;
+  username: string;
+  objective: string;
+  started: number;
+  at: number;
+  episode: number;
+  samples: number;
+  matched: number;
+  recovered: number;
+  observed: number;
+  expired: number;
+  repeats: number;
+  durationMs: number;
+  milestones: string[];
+  outcomes: {
+    goal: string;
+    failures: number;
+    succeeded: boolean;
+    at: number;
+  }[];
+  pending?: {
+    goal: string;
+    since: number;
+    count: number;
+    food: number;
+    milestones: string[];
+  };
+  recent: {
+    at: number;
+    goal: string | null;
+    teacher: string | null;
+    event: string;
+  }[];
+}
 export interface GoalTrainingParameters {
+  network?: "mlp" | "multi" | "state" | "embedding" | "partial" | "candidate";
+  balance?: "on" | "off";
   epochs: number;
   batchSize: number;
   width: number;
@@ -21,6 +76,15 @@ export interface GoalEpochMetric {
   elapsed_seconds: number;
 }
 export interface GoalSplitEvaluation {
+  raw_ece?: number;
+  prerequisite_error_rate?: number | null;
+  ambiguous_accuracy?: number | null;
+  ambiguous_rows?: number;
+  legal_choice_counts?: Record<
+    string,
+    { rows: number; correct: number; raw_correct: number; invalid: number }
+  >;
+  policy_top1?: number | null;
   rows: number;
   actionable_rows?: number;
   blocked_rows?: number;
@@ -89,10 +153,17 @@ export interface GoalModelJob {
   artifacts: string[];
 }
 export interface GoalModelSnapshot {
+  decisionReview?: boolean;
   defaults: GoalTrainingParameters;
   jobs: GoalModelJob[];
 }
 export interface GoalPrediction {
+  raw_goal?: string;
+  masked_goal?: string | null;
+  teacher_goal?: string | null;
+  recovery?: boolean;
+  feasibility?: number;
+  expected_progress?: number;
   model_version: string;
   objective: string;
   goal: string | null;
@@ -100,6 +171,12 @@ export interface GoalPrediction {
   status: "actionable" | "complete" | "blocked";
   blocked_probability: number;
   probabilities: Record<string, number>;
+  calibrated_confidence?: number | null;
+  calibration_samples?: number;
+  auxiliary_source?: "mixed" | "synthetic";
+  raw_confidence?: number;
+  legal_count?: number;
+  uncertainty?: number;
   raw_probabilities: Record<string, number>;
   valid_goals: Record<string, boolean>;
   ranked_goals: { goal: string; goal_id: number; probability: number }[];

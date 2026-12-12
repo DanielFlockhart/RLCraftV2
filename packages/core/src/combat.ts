@@ -588,6 +588,27 @@ export function combatDuelArena(id: CombatSession, seed: number, heldOut = false
   return arena;
 }
 
+export function mirroredDuelArena(id: CombatSession, seed: number) {
+  const arena = combatDuelArena(id, seed);
+  const {spawn} = arena.blueprint;
+  spawn.x = arena.blueprint.width - 1 - spawn.x;
+  return arena;
+}
+
+// Cumulative, once-per-trial milestones. Sequential hits require distinct
+// server damage updates. Oscillating across a boundary never adds credit.
+export function combatSkillBonus(t: {
+  alignedSteps: number; trackedStreak: number; closingDistance: number;
+  closeSteps: number; hits: number; lateralSteps: number;
+}) {
+  return (t.trackedStreak >= 5 && t.closingDistance >= 0.8 ? 0.25 : 0)
+    + (t.alignedSteps >= 3 && t.closeSteps >= 3 ? 0.4 : 0)
+    + (t.hits >= 1 ? 0.6 : 0)
+    + (t.hits >= 2 ? 1.2 : 0)
+    + (t.hits >= 2 && t.lateralSteps >= 4 ? 0.5 : 0)
+    + (t.hits >= 3 ? 1.5 : 0);
+}
+
 export function insertCombatDuels(stages: CombatFullRunStage[], fromIndex: number, generations: number) {
   return stages.flatMap((stage, index) => {
     const next = stages[index + 1];
@@ -680,12 +701,14 @@ export function combatReward(
   verifiedDamage?: number,
   duel = false,
   damageReward = COMBAT_DAMAGE_REWARD,
+  focusId?: number,
 ) {
   const prior = before.combat?.targets ?? [];
   const next = after.combat?.targets ?? [];
   const kills = Math.max(0, verifiedKills);
   const healthLoss = Math.max(0, before.health - after.health);
-  const target = prior[0];
+  const target = focusId !== undefined ? prior.find(t => t.id === focusId)
+    : before.combat?.cues ? prior.find(t => t.sight?.visible) : prior[0];
   const oldDistance = target
     ? Math.hypot(
         target.position.x - before.position.x,

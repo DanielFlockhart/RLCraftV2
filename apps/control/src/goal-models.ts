@@ -22,6 +22,10 @@ import { DatasetManager } from "./datasets.js";
 
 export const goalTrainingParameters = z
   .object({
+    network: z
+      .enum(["mlp", "multi", "state", "embedding", "partial", "candidate"])
+      .optional(),
+    balance: z.enum(["on", "off"]).optional(),
     epochs: z.number().int().min(1).max(1000).default(30),
     batchSize: z.number().int().min(8).max(8192).default(256),
     width: z.number().int().min(16).max(1024).default(128),
@@ -57,6 +61,31 @@ const artifacts = [
 const predictionSchema = z
   .object({
     example: z.object({
+      memory: z
+        .object({
+          model: z.uuid(),
+          features: z.array(z.number().finite()).length(128),
+        })
+        .optional(),
+      perception: z
+        .object({
+          model: z.uuid(),
+          features: z.array(z.number().finite()).length(32),
+        })
+        .optional(),
+      quantities: z
+        .record(z.string().max(128), z.number().int().min(1).max(4096))
+        .optional(),
+      outcomes: z
+        .array(
+          z.object({
+            goal: z.string().min(1).max(128),
+            failures: z.number().int().min(0).max(1000),
+            succeeded: z.boolean().optional(),
+          }),
+        )
+        .max(64)
+        .optional(),
       objective: z.string().min(1).max(128).optional(),
       storage_inventories: z
         .array(
@@ -149,6 +178,7 @@ export class GoalModelManager {
   }
   snapshot(): GoalModelSnapshot {
     return {
+      decisionReview: true,
       defaults: goalTrainingParameters.parse({}),
       jobs: [...this.jobs.values()].sort((a, b) => b.createdAt - a.createdAt),
     };
@@ -176,6 +206,19 @@ export class GoalModelManager {
       ...spec.parameters,
     });
     const dataset = this.datasets.get(spec.datasetId);
+    if (dataset.generatorId === "progression") {
+      parameters.network ??= "mlp";
+      parameters.balance ??= spec.trainingMode === "continue" ? "off" : "on";
+      if (parent && (parent.parameters.network ?? "mlp") !== parameters.network)
+        throw new Error("Parent network architecture must match");
+      if (
+        spec.trainingMode === "continue" &&
+        parameters.balance !== (parent?.parameters.balance ?? "off")
+      )
+        throw new Error("Continuation preserves decision balancing");
+    } else if (parameters.network || parameters.balance) {
+      throw new Error("Decision options require a full progression dataset");
+    }
     if (spec.trainingMode === "continue" && parent) {
       if (dataset.id !== parent.datasetId)
         throw new Error(
@@ -257,12 +300,29 @@ export class GoalModelManager {
     );
     const job: GoalModelJob = {
       id: randomUUID(),
-      stageId: "phase1a",
+      stageId: {
+        mlp: "phase1a",
+        state: "phase1b",
+        embedding: "phase1c",
+        partial: "phase1d",
+        multi: "phase1e",
+        candidate: "phase1f",
+      }[parameters.network ?? "mlp"],
       datasetId: dataset.id,
       modelVersion:
         dataset.generatorId === "progression" ? "progression-1.3.0" : "1.0.0",
       sourceHash: createHash("sha256")
         .update(readFileSync(script))
+        .update(
+          dataset.generatorId === "progression"
+            ? Buffer.concat(
+                ["goal_policy.py", "goal_review.py", "representations.py"].map(
+                  (name) =>
+                    readFileSync(join(this.root, "scripts/learning", name)),
+                ),
+              )
+            : "",
+        )
         .digest("hex"),
       parameters,
       ...(parent ? { parentId: parent.id } : {}),
@@ -423,6 +483,25 @@ export class GoalModelManager {
     if (!info.isFile() || info.isSymbolicLink())
       throw new Error("Invalid goal model artifact");
     return path;
+  }
+  review(id: string, index?: number) {
+    this.artifact(id, "checkpoint.pt");
+    const base = join(this.directory, id);
+    const dir = existsSync(join(base, "review/decisions.json"))
+      ? join(base, "review")
+      : join(base, "output/review");
+    const file = join(
+      dir,
+      index === undefined ? "decisions.json" : "challenges.jsonl",
+    );
+    if (!existsSync(file)) return null;
+    if (!lstatSync(file).isFile() || lstatSync(dir).isSymbolicLink())
+      throw new Error("Invalid review");
+    const body = readFileSync(file, "utf8");
+    if (index === undefined) return JSON.parse(body);
+    const line = body.split("\n")[index - 1];
+    if (!line) throw new Error("Unknown challenge");
+    return JSON.parse(line);
   }
   private rejectPending(error: Error) {
     for (const entry of this.pending.values()) {
