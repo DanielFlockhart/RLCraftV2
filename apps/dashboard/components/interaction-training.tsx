@@ -4,11 +4,11 @@ import type { CombatFullRun, InteractionFullRun, MotorFullRun, MotorTerrainRun, 
 import { interactionSession, interactionSessions } from "../../../packages/core/src/interaction";
 import { motorTrialPlan } from "../../../packages/core/src/motor";
 import { NeatTrainingCharts, neatChartSeries } from "./neat-training-charts";
-import { NeatStageFitnessChart, type StageFitnessPoint } from "./neat-stage-fitness";
+import { PopulationFitnessChart, NeatStageFitnessChart, type StageFitnessPoint } from "./neat-stage-fitness";
 
 type WorldStatus = { ready: boolean; reason: string };
 type Trial = { episode: number; successRate: number; meanReward?: number; meanDurationMs: number; heldOut: boolean; failures: Record<string, number>; generation?: number; species?: number; bestFitness?: number };
-type Evolution = { episode: number; generation: number; generationBestFitness?: number; bestFitness: number; species: number };
+type Evolution = { generationMeanFitness?: number; episode: number; generation: number; generationBestFitness?: number; bestFitness: number; species: number };
 const active = new Set(["queued", "running", "paused", "pausing"]);
 const jsonl = <T,>(body: string): T[] => body.split("\n").filter(Boolean).flatMap((line) => {
   try { return [JSON.parse(line) as T]; } catch { return []; }
@@ -128,7 +128,7 @@ export function InteractionTraining({ runs, online, act, maxAgents }: {
             fetch(base + "evolution.jsonl", { signal: controller.signal, cache: "no-store" }),
           ]);
           if (trialResponse.ok) setTrials(jsonl<Trial>(await trialResponse.text()));
-          if (evolutionResponse.ok) setEvolutions(jsonl<Evolution>(await evolutionResponse.text()));
+          if (!controller.signal.aborted) setEvolutions(evolutionResponse.ok ? jsonl<Evolution>(await evolutionResponse.text()) : []);
         }
       } catch {}
       if (!controller.signal.aborted) timer = setTimeout(poll, 3000);
@@ -275,6 +275,7 @@ export function InteractionTraining({ runs, online, act, maxAgents }: {
         {current.status === "paused" && <button onClick={() => perform(`runs/${current.id}/resume`)}>Resume</button>}
         <button onClick={() => perform(`runs/${current.id}/cancel`)}>Cancel</button>
       </div>}
+      {selected?.spec.component === "pipeline" && <PopulationFitnessChart generations={evolutions} complete={!active.has(selected.status)} />}
       {selected && <NeatTrainingCharts
         outcome={{ name: "success", description: "Agents that aimed at or mined the requested block in each trial",
           series: neatChartSeries(trials, "Trial", (row) => row.episode, (row) => row.successRate * 100) }}

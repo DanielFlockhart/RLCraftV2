@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { readFile, stat } from "node:fs/promises";
+import { readFile, stat, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
@@ -8,25 +8,53 @@ import {
   qualification,
   curriculum,
   curriculumVersion,
+  fullCurriculumQueue,
   evaluate,
   gates,
-  lessons,
+  allLessons as lessons,
   modes,
   operations,
   type Assignment,
   type CurriculumRun,
   type AgentComposition,
   type Episode,
-  type QualificationReport,
 } from "../../../packages/core/src/curriculum.js";
+import { training } from "./arbitration-training.js";
+import { readSelector } from "./arbitration-runner.js";
+import { defaults, summarise } from "../../../packages/core/src/arbitration.js";
+import { arbitrationStages } from "../../../packages/core/src/curriculum.js";
+import { loadCombatSkill } from "../../../packages/agents/src/combat-neat.js";
 import { MotorNeat } from "../../../packages/agents/src/motor-neat.js";
 import type { Store } from "./store.js";
 import type { Scheduler } from "./scheduler.js";
 
+type LaunchLesson = (
+  job: Assignment,
+  settings: Pick<CurriculumRun, "agents" | "seed" | "ticks" | "trials">,
+) => Promise<Run>;
+
 const uuid = z.uuid();
 const choice = z.object({
   name: z.string().trim().min(1).max(64),
-  sources: z.record(z.string().regex(/^3[A-L]\.\d$/), uuid),
+  arbitration: z
+    .object({
+      version: z.literal(1),
+      model: uuid.optional(),
+      rules: z
+        .object({
+          criticalHealth: z.int().min(1).max(19),
+          hunger: z.int().min(10).max(14),
+          air: z.int().min(5).max(19),
+          stableTicks: z.int().min(1).max(20),
+          commit: z.int().min(1).max(20),
+        })
+        .default(defaults),
+    })
+    .optional(),
+  sources: z.record(
+    z.string().regex(/^(?:3[A-L]\.\d|goal|memory|perception)$/),
+    uuid,
+  ),
 });
 const start = z.object({
   composition: uuid,
@@ -49,10 +77,35 @@ export function registerCurriculum(
   store: Store,
   scheduler: Scheduler,
   root: string,
-  launch: (job: Assignment, r: CurriculumRun) => Promise<Run>,
+  launch: LaunchLesson,
   world: (prepare: boolean) => Promise<{ ready: boolean; reason: string }>,
 ) {
   const runs = () => store.curriculumRecords<CurriculumRun>("run");
+  const selectorJobs = training(app, store, root, runs);
+  const compatible = (n: string, stage: string) =>
+    ["3D.1", "3D.3"].includes(n)
+      ? stage === "pvp"
+      : stage === "skill" && Object.values(operations).some((o) => o[0] === n);
+  app.get("/arbitration/readiness", async () => {
+    const state = await world(false);
+    return {
+      world: state,
+      agents: configs().map((c) => ({
+        id: c.id,
+        lessons: arbitrationStages
+          .flatMap((s) => s.lessons)
+          .map((l) => ({
+            lesson: l.id,
+            missing: [
+              ...l.networks.filter((n) => !c.sources[n]),
+              ...(l.stage === "phase4b" && !c.arbitration?.model
+                ? ["selector"]
+                : []),
+            ],
+          })),
+      })),
+    };
+  });
   const configs = () =>
     store.curriculumRecords<AgentComposition>("composition");
   const save = (r: CurriculumRun) => {
@@ -65,36 +118,86 @@ export function registerCurriculum(
     if (!r) throw Error("Unknown curriculum run");
     return r;
   };
+  const families: Record<string, string> = {
+    goal: "goal-models",
+    memory: "memory-models",
+    perception: "perception",
+  };
+  async function metadata(network: string, id: string) {
+    const dir = join(root, families[network], id);
+    const job = JSON.parse(await readFile(join(dir, "job.json"), "utf8"));
+    if (job.status !== "completed") throw Error("Choose a completed model");
+    const config = JSON.parse(
+      await readFile(join(dir, "output", "config.json"), "utf8"),
+    );
+    if (network === "goal" && !config.model_version?.startsWith("progression-"))
+      throw Error("Choose a progression model");
+    if (
+      network === "perception" &&
+      (!["2c", "2d", "2e", "2f", "2g"].includes(config.stage) ||
+        config.profile === "human")
+    )
+      throw Error("Select a structured or instrumented Mineflayer encoder");
+    return config;
+  }
   const checkpoint = (id: string) => join(root, id, "checkpoint.json");
   async function validate(data: unknown) {
     const c = choice.parse(data),
       hashes: Record<string, string> = {};
-    if (!Object.keys(c.sources).length)
+    if (!Object.keys(c.sources).some((k) => k.startsWith("3")))
       throw Error("Choose at least one frozen champion");
     for (const [network, id] of Object.entries(c.sources)) {
+      if (families[network]) {
+        const config = await metadata(network, id);
+        if (network === "goal")
+          for (const k of ["perception", "memory"])
+            if (config[k + "_model"] && config[k + "_model"] !== c.sources[k])
+              throw Error("Goal model requires its frozen " + k + " encoder");
+        const hash = createHash("sha256");
+        for (const file of [
+          "config.json",
+          "checkpoint.pt",
+          ...(network === "goal" ? ["teacher.py"] : []),
+        ])
+          hash.update(
+            await readFile(join(root, families[network], id, "output", file)),
+          );
+        hashes[network] = hash.digest("hex");
+        continue;
+      }
       const r = store.getRun(id);
       if (
         !r ||
         active(r.status) ||
         r.spec.component !== "pipeline" ||
-        r.spec.stage !== "skill" ||
-        r.spec.skill?.network !== network ||
-        !Object.values(operations).some((o) => o[0] === network)
+        r.spec.skill?.generalist || r.spec.skill?.network !== network ||
+        !compatible(network, r.spec.stage)
       )
         throw Error("Incompatible specialist " + network);
       const bytes = await readFile(checkpoint(id));
       if (!JSON.parse(bytes.toString()).resumeState?.hasChampion)
         throw Error("No evolved champion for " + network);
-      new MotorNeat(
-        {
-          ...r.spec,
-          component: "evaluation",
-          motorSource: id,
-          motorResume: undefined,
-        },
-        root,
-      );
+      if (network.startsWith("3D"))
+        loadCombatSkill(id, root, network === "3D.1" ? "C3" : "C5");
+      else
+        new MotorNeat(
+          {
+            ...r.spec,
+            component: "evaluation",
+            motorSource: id,
+            motorResume: undefined,
+          },
+          root,
+        );
       hashes[network] = createHash("sha256").update(bytes).digest("hex");
+    }
+    if (c.arbitration?.model) {
+      const model = selectorJobs
+        .list()
+        .find((m) => m.id === c.arbitration?.model && m.status === "completed");
+      if (!model?.hash) throw Error("Unknown selector");
+      hashes.selector = model.hash;
+      await readSelector({ ...c, id: "", created: 0, hashes }, root);
     }
     return { ...c, hashes };
   }
@@ -135,10 +238,18 @@ export function registerCurriculum(
       const heldOut = !["Practice", "Diagnostic"].includes(r.mode);
       if (!r.child) {
         const missing = lesson.networks.filter((n) => !composition.sources[n]);
+        if (
+          lesson.id.startsWith("4B") &&
+          !composition.arbitration?.model &&
+          r.mode !== "Comparison"
+        )
+          throw Error("Select a trained selector for 4B");
         if (lesson.blocked || missing.length)
           throw Error(
             lesson.blocked ?? "Missing champions: " + missing.join(", "),
           );
+        if (!(await world(false)).ready)
+          throw Error("Prepare the dedicated curriculum world");
         const checked = await validate(composition);
         if (
           JSON.stringify(checked.hashes) !== JSON.stringify(composition.hashes)
@@ -171,8 +282,19 @@ export function registerCurriculum(
       if (closing) return;
       if (
         rows.length !== r.trials * r.agents ||
+        new Set(rows.map((e) => e.agent + "#" + e.episode)).size !==
+          rows.length ||
+        new Set(rows.map((e) => e.agent)).size !== r.agents ||
         rows.some(
           (e) =>
+            !e.agent ||
+            !Number.isInteger(e.episode) ||
+            e.episode < 1 ||
+            e.episode > r.trials ||
+            !Number.isFinite(e.ms) ||
+            !Number.isFinite(e.score) ||
+            typeof e.success !== "boolean" ||
+            typeof e.survived !== "boolean" ||
             e.child !== r.child ||
             e.composition !== composition.id ||
             e.lesson !== lesson.id ||
@@ -180,10 +302,9 @@ export function registerCurriculum(
         )
       )
         throw Error("Incomplete or mismatched trial evidence");
-      const previous = qualification(
-        runs().filter((p) => p.id !== r.id),
-        composition.id,
-      ).results.find((t) => t.lesson === lesson.id);
+      const previous = qualification(runs(), composition.id).results.find(
+        (t) => t.lesson === lesson.id,
+      );
       const result = evaluate(
         rows,
         lesson.stage === "phase9n" && r.threshold === 85 ? 80 : r.threshold,
@@ -191,6 +312,36 @@ export function registerCurriculum(
         r.regression,
         previous?.success,
       );
+      if (
+        lesson.events ||
+        (composition.arbitration && ["9F.3", "9F.4"].includes(lesson.id))
+      ) {
+        if (rows.some((e) => !e.arbitration))
+          throw Error("Missing arbitration evidence");
+        result.arbitration = summarise(rows.map((e) => e.arbitration!));
+        for (const name of new Set(rows.map((row) => row.agent))) {
+          const individual = rows.filter((row) => row.agent === name);
+          const gate = evaluate(
+            individual,
+            r.threshold,
+            r.survival,
+            r.regression,
+          );
+          const m = summarise(individual.map((row) => row.arbitration!));
+          result.passed &&=
+            gate.passed &&
+            m.precedence >= 95 &&
+            m.resumption >= 90 &&
+            m.p95 <= 2 &&
+            !m.duplicates;
+        }
+        const a = result.arbitration;
+        result.passed &&=
+          a.precedence >= 95 &&
+          a.resumption >= 90 &&
+          a.p95 <= 2 &&
+          !a.duplicates;
+      }
       r.results.push(result);
       delete r.child;
       if (!result.passed && r.mode === "Practice" && r.attempt < 3) {
@@ -221,159 +372,210 @@ export function registerCurriculum(
     stages: curriculum,
     gates,
   }));
-  app.get("/curriculum/components", async () => {
-    const choices = [];
-    for (const r of store.runs(1000))
-      if (
-        r.spec.skill &&
-        r.spec.component === "pipeline" &&
-        r.spec.stage === "skill" &&
-        !active(r.status) &&
-        Object.values(operations).some((o) => o[0] === r.spec.skill!.network)
-      ) {
-        if (await stat(checkpoint(r.id)).catch(() => null))
-          choices.push({
-            id: r.id,
-            network: r.spec.skill.network,
-            step: r.spec.skill.step,
-            status: r.status,
-          });
+  for (const prefix of ["/curriculum", "/arbitration"]) {
+    app.get(prefix + "/components", async () => {
+      const choices = [];
+      for (const r of store.dashboardRuns(1000))
+        if (
+          r.spec.skill && !r.spec.skill.generalist &&
+          r.spec.component === "pipeline" &&
+          !active(r.status) &&
+          compatible(r.spec.skill.network, r.spec.stage)
+        ) {
+          if (
+            (await stat(checkpoint(r.id)).catch(() => null)) &&
+            (await readFile(checkpoint(r.id), "utf8")
+              .then(
+                (bytes) => JSON.parse(bytes).resumeState?.hasChampion === true,
+              )
+              .catch(() => false))
+          )
+            choices.push({
+              id: r.id,
+              network: r.spec.skill.network,
+              step: r.spec.skill.step,
+              status: r.status,
+            });
+        }
+      const models = [];
+      for (const [network, folder] of Object.entries(families)) {
+        for (const id of await readdir(join(root, folder)).catch(() => [])) {
+          if (!uuid.safeParse(id).success) continue;
+          const cfg = await metadata(network, id).catch(() => null);
+          if (cfg)
+            models.push({
+              network,
+              id,
+              label: cfg.stage ?? cfg.network ?? "Outcome model",
+            });
+        }
       }
-    return { choices, world: await world(false) };
-  });
-  app.post("/curriculum/world", async () => {
-    if (runs().some((r) => active(r.status))) throw Error("Curriculum in use");
-    return world(true);
-  });
-  app.post("/curriculum/compositions/validate", (req) => validate(req.body));
-  app.post("/curriculum/compositions", async (req) => {
-    const c = {
-      ...(await validate(req.body)),
-      created: Date.now(),
-      id: randomUUID(),
-    };
-    store.saveCurriculum("composition", c);
-    return c;
-  });
-  app.get("/curriculum/compositions", async () => configs());
-  app.get("/curriculum/runs", async () => runs());
-  function create(body: unknown, compare = false) {
-    const p = start.parse(body);
-    if ((p.mode === "Comparison") !== compare)
-      throw Error("Use comparison mode with two configurations");
-    const compositions = (
-      compare ? [p.composition, p.compare] : [p.composition]
-    ).map((id) => {
-      const c = configs().find((c) => c.id === id);
-      if (!c) throw Error("Choose a saved agent");
+      return { choices, models, world: await world(false) };
+    });
+    app.post(prefix + "/world", async () => {
+      if (runs().some((r) => active(r.status)))
+        throw Error("Evaluation world in use");
+      return world(true);
+    });
+    app.post(prefix + "/compositions/validate", (req) => validate(req.body));
+    app.post(prefix + "/compositions", async (req) => {
+      const c = {
+        ...(await validate(req.body)),
+        created: Date.now(),
+        id: randomUUID(),
+      };
+      store.saveCurriculum("composition", c);
       return c;
     });
-    if (compare && p.compare === p.composition)
-      throw Error("Choose two different agents");
-    if (runs().some((r) => active(r.status)))
-      throw Error("A curriculum is already active");
-    const passed = qualification(runs(), p.composition).passed;
-    const queue =
-      p.mode === "Full Curriculum"
-        ? lessons.map((l) => l.id)
-        : p.mode === "Regression"
-          ? passed
-          : [p.lesson];
-    if (!queue.length || queue.some((id) => !lessons.some((l) => l.id === id)))
-      throw Error("No eligible lessons");
-    if (
-      p.mode === "Full Curriculum" &&
-      (p.trials < 40 ||
-        p.difficulty !== 4 ||
-        p.threshold < 85 ||
-        p.survival < 90 ||
-        p.regression > 5)
-    )
-      throw Error(
-        "Full curriculum requires D4, 40+ trials and qualification thresholds",
-      );
-    const r: CurriculumRun = {
-      ...p,
-      id: randomUUID(),
-      created: Date.now(),
-      updated: Date.now(),
-      status: "running",
-      queue,
-      compositions,
-      cursor: 0,
-      children: [],
-      results: [],
-      attempt: 0,
-    };
-    save(r);
-    return r;
-  }
-  app.post("/curriculum/runs", async (req) => create(req.body));
-  app.post("/curriculum/compare", async (req) => create(req.body, true));
-  app.get("/curriculum/runs/:id", async (req) => get(req.params));
-  app.get("/curriculum/runs/:id/report", async (req) => {
-    const r = get(req.params);
-    return {
-      version: curriculumVersion,
-      run: r,
-      qualification: qualification(runs(), r.compositions[0].id),
-    };
-  });
-  for (const kind of ["episodes", "decisions"])
-    app.get("/curriculum/runs/:id/" + kind, async (req) => {
-      const { offset, limit, practice } = z
-        .object({
-          offset: z.coerce.number().int().nonnegative().default(0),
-          limit: z.coerce.number().int().min(1).max(500).default(100),
-          practice: z.enum(["1"]).optional(),
-        })
-        .parse(req.query);
-      const r = get(req.params);
-      if (practice && r.mode !== "Practice")
-        throw Error("Only practice evidence can be exported for training");
-      const rows: unknown[] = [];
-      for (const id of [...r.children].reverse()) {
-        rows.push(
-          ...(
-            await read(id, kind === "episodes" ? "curriculum" : "decisions")
-          ).reverse(),
-        );
-        if (rows.length > offset + limit) break;
+    app.get(prefix + "/compositions", async () => configs());
+    app.get(prefix + "/runs", async () => runs());
+    function create(body: unknown, compare = false) {
+      const p = start.parse(body);
+      if ((p.mode === "Comparison") !== compare)
+        throw Error("Use comparison mode with two configurations");
+      const compositions = (
+        compare ? [p.composition, p.compare] : [p.composition]
+      ).map((id) => {
+        const c = configs().find((c) => c.id === id);
+        if (!c) throw Error("Choose a saved agent");
+        return c;
+      });
+      if (compare && p.compare === p.composition)
+        throw Error("Choose two different agents");
+      if (runs().some((r) => active(r.status)))
+        throw Error("A curriculum is already active");
+      const passed = qualification(runs(), p.composition).passed;
+      if (compare && p.lesson.startsWith("4B")) {
+        const [a, b] = compositions;
+        if (
+          !!a.arbitration?.model === !!b.arbitration?.model ||
+          JSON.stringify(a.arbitration?.rules ?? defaults) !==
+            JSON.stringify(b.arbitration?.rules ?? defaults) ||
+          [...Object.keys(a.sources), ...Object.keys(b.sources)].some(
+            (k) => a.hashes[k] !== b.hashes[k],
+          )
+        )
+          throw Error(
+            "Compare a rules agent and a learned agent with identical champions and thresholds",
+          );
       }
+      const queue =
+        p.mode === "Full Curriculum"
+          ? fullCurriculumQueue()
+          : p.mode === "Regression"
+            ? passed.filter((k) => k.startsWith(p.lesson[0]))
+            : [p.lesson];
+      if (
+        !queue.length ||
+        queue.some((id) => !lessons.some((l) => l.id === id))
+      )
+        throw Error("No eligible lessons");
+      if (
+        p.mode === "Full Curriculum" &&
+        (p.trials < 40 ||
+          p.difficulty !== 4 ||
+          p.threshold < 85 ||
+          p.survival < 90 ||
+          p.regression > 5)
+      )
+        throw Error(
+          "Full curriculum requires D4, 40+ trials and qualification thresholds",
+        );
+      const r: CurriculumRun = {
+        ...p,
+        version: curriculumVersion,
+        id: randomUUID(),
+        created: Date.now(),
+        updated: Date.now(),
+        status: "running",
+        queue,
+        compositions,
+        cursor: 0,
+        children: [],
+        results: [],
+        attempt: 0,
+      };
+      save(r);
+      return r;
+    }
+    app.post(prefix + "/runs", async (req) => create(req.body));
+    app.post(prefix + "/compare", async (req) => create(req.body, true));
+    app.get(prefix + "/runs/:id", async (req) => get(req.params));
+    app.get(prefix + "/runs/:id/report", async (req) => {
+      const r = get(req.params);
       return {
-        items: rows.slice(offset, offset + limit),
-        more: rows.length > offset + limit,
+        version: r.version,
+        run: r,
+        qualification: qualification(runs(), r.compositions[0].id),
       };
     });
-  app.post("/curriculum/runs/:id/:action", async (req) => {
-    const r = get(req.params),
-      { action } = z
-        .object({ action: z.enum(["pause", "resume", "cancel", "retry"]) })
-        .parse(req.params);
-    if (working && r.status === "running")
-      throw Error("Changing lessons. Retry shortly.");
-    if (action === "pause" || action === "cancel") {
-      if (!active(r.status)) throw Error("Run is inactive");
-      if (r.child) {
-        const child = store.getRun(r.child);
-        if (child && active(child.status)) scheduler.action(r.child, action);
+    for (const kind of ["episodes", "decisions"])
+      app.get(prefix + "/runs/:id/" + kind, async (req) => {
+        const { offset, limit, practice } = z
+          .object({
+            offset: z.coerce.number().int().nonnegative().default(0),
+            limit: z.coerce.number().int().min(1).max(500).default(100),
+            practice: z.enum(["1"]).optional(),
+          })
+          .parse(req.query);
+        const r = get(req.params);
+        if (practice && r.mode !== "Practice")
+          throw Error("Only practice evidence can be exported for training");
+        const rows: unknown[] = [];
+        for (const id of [...r.children].reverse()) {
+          rows.push(
+            ...(
+              await read(id, kind === "episodes" ? "curriculum" : "decisions")
+            ).reverse(),
+          );
+          if (rows.length > offset + limit) break;
+        }
+        return {
+          items: rows.slice(offset, offset + limit),
+          more: rows.length > offset + limit,
+        };
+      });
+    app.post(prefix + "/runs/:id/:action", async (req) => {
+      const r = get(req.params),
+        { action } = z
+          .object({ action: z.enum(["pause", "resume", "cancel", "retry"]) })
+          .parse(req.params);
+      if (working && r.status === "running")
+        throw Error("Changing lessons. Retry shortly.");
+      if (action === "pause" || action === "cancel") {
+        if (!active(r.status)) throw Error("Run is inactive");
+        if (r.child) {
+          const child = store.getRun(r.child);
+          if (child && active(child.status)) scheduler.action(r.child, action);
+        }
+        r.status = action === "pause" ? "paused" : "cancelled";
+      } else {
+        if (
+          r.version !== curriculumVersion ||
+          !["paused", "failed", "blocked", "interrupted"].includes(r.status) ||
+          runs().some((x) => x.id !== r.id && active(x.status))
+        )
+          throw Error("Run cannot resume");
+        if (r.status === "paused" && r.child) {
+          const child = store.getRun(r.child);
+          if (child && active(child.status))
+            scheduler.action(r.child, "resume");
+        } else delete r.child;
+        r.status = "running";
+        delete r.reason;
       }
-      r.status = action === "pause" ? "paused" : "cancelled";
-    } else {
-      if (
-        !["paused", "failed", "blocked", "interrupted"].includes(r.status) ||
-        runs().some((x) => x.id !== r.id && active(x.status))
-      )
-        throw Error("Run cannot resume");
-      if (r.status === "paused" && r.child) scheduler.action(r.child, "resume");
-      else delete r.child;
-      r.status = "running";
-      delete r.reason;
-    }
-    save(r);
-    return r;
-  });
+      save(r);
+      return r;
+    });
+  }
+  app.get("/arbitration/catalog", async () => ({
+    version: curriculumVersion,
+    stages: arbitrationStages,
+    gates,
+    defaults,
+  }));
   return () => {
+    selectorJobs.close();
     closing = true;
     clearInterval(timer);
   };

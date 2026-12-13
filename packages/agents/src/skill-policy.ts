@@ -1,4 +1,5 @@
 import type { Action, PolicyObservation } from "@mlcraft/core";
+import { family } from "../../core/src/generalist.js";
 import type { NetworkId, Operation } from "../../core/src/phase3.js";
 
 import { networkOperations as operations } from "../../core/src/phase3.js";
@@ -39,6 +40,49 @@ export function skillControls(id: NetworkId) {
     ...(operations[id] ?? []),
   ];
 }
+export const miningSensors = [
+  "requested_material",
+  "cursor_material",
+  "harvest_tier",
+  "preferred_tool",
+  "hardness",
+  "aim_task",
+  "extract_task",
+  "digging",
+  "remaining_quota",
+  "visible_drop",
+  "remembered_target",
+  "lava_nearby",
+  "drop_ahead",
+  "dig_progress",
+  ...Array.from({ length: 9 }, (_, i) =>
+    ["tool", "durability", "selected"].map((n) => n + "_" + i),
+  ).flat(),
+];
+export function stageSchema(id: NetworkId) {
+  const ids = family(id);
+  return {
+    inputs: [
+      ...ids.map((n) => "task_" + n),
+      ...(id.startsWith("3C") ? miningSensors : []),
+    ],
+    outputs: [
+      ...new Set(ids.flatMap(skillControls)),
+      ...(id.startsWith("3C")
+        ? [...Array.from({ length: 9 }, (_, i) => "slot_" + i), "cancel_dig"]
+        : []),
+    ],
+  };
+}
+export function stageFeatures(id: NetworkId, o: PolicyObservation) {
+  const s = o.skill!;
+  return [
+    ...family(id).map((n) => Number(n === (s.task ?? id))),
+    ...(id.startsWith("3C")
+      ? (s.miningInputs ?? miningSensors.map(() => 0))
+      : []),
+  ];
+}
 const clamp = (n: number) => Math.max(-1, Math.min(1, n));
 export function skillFeatures(o: PolicyObservation) {
   const s = o.skill!,
@@ -66,7 +110,7 @@ export function skillFeatures(o: PolicyObservation) {
     +s.loaded,
     +s.fuelled,
     Number(!!s.error),
-    s.step / 3,
+    s.step / (s.miningInputs ? 47 : 3),
     s.health / 20,
     s.oxygen / 20,
     s.food / 20,
@@ -84,7 +128,18 @@ export function skillSignals(
     yaw: number;
     pitch: number;
   };
-  const choices = operations[id] ?? [];
+  const mining = !!o.skill?.miningInputs;
+  const choices: Operation[] = mining
+    ? ["dig"]
+    : (operations[o.skill?.task ?? id] ?? []);
+  let miningSlot: number | undefined;
+  if (mining)
+    for (let i = 0; i < 9; i++)
+      if (
+        get("slot_" + i) >
+        (miningSlot === undefined ? 0.4 : get("slot_" + miningSlot))
+      )
+        miningSlot = i;
   const operation = choices.reduce<Operation | undefined>(
     (best, op) => (get(op) > (best ? get(best) : 0.15) ? op : best),
     undefined,
@@ -107,6 +162,7 @@ export function skillSignals(
           Math.PI) /
         2,
     },
+    ...(mining ? { miningSlot, cancelDig: get("cancel_dig") > 0.6 } : {}),
     operation,
   };
 }

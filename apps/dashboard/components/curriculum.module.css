@@ -77,7 +77,7 @@
   align-items: center;
   flex-wrap: wrap;
 }
-.line > :first-child:not(a, button) {
+.line > :first-child:is(h3, span) {
   margin-right: auto;
 }
 .line .pill,

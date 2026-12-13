@@ -26,6 +26,7 @@ const env = z
     MC_HOST: z.string().default("127.0.0.1"),
     MC_BIND_HOST: z.string().default("127.0.0.1"),
     MC_PORT: z.coerce.number().int().min(1).max(65535).default(25565),
+    SIMULATION_MC_PORT: z.coerce.number().int().min(1024).max(65535).default(25566),
     MC_MAX_PLAYERS: z.coerce.number().int().min(100).max(100000).default(100),
     MC_VERSION: z.string().default("1.18.1"),
     MC_AUTH: z.enum(["offline", "microsoft"]).default("offline"),

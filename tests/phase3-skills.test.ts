@@ -174,6 +174,13 @@ test("specialist populations preserve batches and diversity, transfer independen
       next.checkpoint().population.map((g) => g.connections),
       n.checkpoint().population.map((g) => g.connections),
     );
+    const recalled=new MotorNeat({...spec,skill:{...spec.skill!,step:1,recall:{runId:"trained",slot:1}},
+      motorResume:"trained",motorTransfer:true},root);
+    advance(recalled,10,18);
+    assert.ok(recalled.checkpoint().population.some(g=>JSON.stringify(g.connections)===JSON.stringify(n.checkpoint().population[1].connections)));
+    const challenger=new MotorNeat({...spec,motorSource:"trained",component:"evaluation",skill:{...spec.skill!,candidate:1}},root);
+    assert.deepEqual(challenger.checkpoint().champion.connections,n.checkpoint().population[1].connections);
+    assert.throws(()=>new MotorNeat({...spec,motorSource:"trained",component:"evaluation",skill:{...spec.skill!,candidate:10}},root));
     const frozen = new MotorNeat(
       { ...spec, motorSource: "trained", component: "evaluation" },
       root,

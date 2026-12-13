@@ -25,6 +25,7 @@ export function selectedEnvironment(
           ) => environment.watchProgress!(listener),
         }
       : {}),
+    ...(environment.createSurvivalPolicy ? {createSurvivalPolicy: environment.createSurvivalPolicy.bind(environment)} : {}),
     ...(environment.createSkillTrial ? {createSkillTrial: environment.createSkillTrial.bind(environment)} : {}),
     ...(environment.executeSkill
       ? { executeSkill: (request: Parameters<NonNullable<Environment["executeSkill"]>>[0]) => environment.executeSkill!(request) }

@@ -1,6 +1,7 @@
 "use client";
 
-import { useState } from "react";
+import type { SkillPlan } from "../../../packages/core/src/skill-plan";
+import { useEffect, useState } from "react";
 import type { Run, Metric } from "@mlcraft/core";
 import {
   networkIds,
@@ -17,7 +18,21 @@ import { useCombatLineage } from "./use-combat-lineage";
 import { active } from "../lib/training-progress";
 import styles from "./skill-training.module.css";
 
+export type SavedSkill = Pick<
+  Run,
+  "id" | "status" | "episode" | "updatedAt"
+> & {
+  run: Run;
+  skill: NonNullable<Run["spec"]["skill"]>;
+  agents: number;
+  seed: number;
+  tickMs: number;
+  ticksPerEpisode: number;
+  saved: boolean;
+  generation: number;
+};
 export function SkillTraining({
+  saved = [],
   stage,
   runs,
   act,
@@ -27,6 +42,7 @@ export function SkillTraining({
   available,
 }: {
   stage: string;
+  saved?: SavedSkill[];
   available: boolean;
   runs: Run[];
   act: (path: string, body?: unknown) => Promise<unknown>;
@@ -46,8 +62,58 @@ export function SkillTraining({
   );
   const [source, setSource] = useState("");
   const [busy, setBusy] = useState(false);
+  const [threshold, setThreshold] = useState(70);
+  const [plans, setPlans] = useState<SkillPlan[]>();
+  const [revision, refresh] = useState(0);
+  useEffect(() => {
+    if (!online || !available) return;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    async function update() {
+      try {
+        const response = await fetch("/api/control/phase3/skills/full-runs", {
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (!response.ok) throw Error();
+        const data: SkillPlan[] = await response.json();
+        if (!controller.signal.aborted) setPlans(data);
+      } catch {
+        if (!controller.signal.aborted) setPlans(undefined);
+      }
+      if (!controller.signal.aborted) timer = setTimeout(update, 5000);
+    }
+    void update();
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [online, available, revision]);
+  const owner = plans?.find((p) => ["running", "paused"].includes(p.status));
+  const plan = plans?.find(
+    (p) => !p.settings.generalist && p.settings.network === network,
+  );
+  async function changePlan(action: string) {
+    if (!plan) return;
+    setBusy(true);
+    try {
+      await act("phase3/skills/full-runs/" + plan.id + "/" + action, {});
+    } finally {
+      setBusy(false);
+      refresh((v) => v + 1);
+    }
+  }
   const [name, ...steps] = phase3Networks[network];
-  const history = runs.filter((r) => r.spec.skill?.network === network);
+  const history = [
+    ...runs,
+    ...saved.filter((s) => !runs.some((r) => r.id === s.id)).map((s) => s.run),
+  ].filter(
+    (r) =>
+      !r.spec.skill?.generalist &&
+      r.spec.skill?.network === network &&
+      !r.spec.simulation &&
+      !r.spec.curriculum,
+  );
   const current = history.find((r) => active(r.status));
   const occupied = runs.some(
     (r) => r.spec.mode === "minecraft" && active(r.status),
@@ -74,30 +140,28 @@ export function SkillTraining({
             " \u00b7 " +
             r.status,
         }))
-    : history
+    : saved
         .filter(
           (r) =>
+            r.saved &&
             !active(r.status) &&
-            r.spec.component === "pipeline" &&
-            r.episode > 0,
+            (r.skill.generalist
+              ? r.generation > 0
+              : !!r.skill.foundationRunId &&
+                r.skill.network === network &&
+                r.episode > 0),
         )
         .map((r) => ({
-          id: r.id,
-          skill: r.spec.skill,
-          population: r.spec.skill!.population,
-          seed: r.spec.seed,
-          agents: r.spec.agents,
-          ticksPerEpisode: r.spec.ticksPerEpisode,
-          tickMs: r.spec.tickMs,
+          ...r,
+          population: r.skill.population,
           label:
-            "Step " +
-            (r.spec.skill!.step + 1) +
-            " \u00b7 " +
-            r.id.slice(0, 8) +
-            " \u00b7 " +
-            r.episode +
-            " trials \u00b7 " +
-            r.status,
+            (r.skill.generalist
+              ? "Generalist"
+              : "Branch step " + (r.skill.step + 1)) +
+            " / generation " +
+            r.generation +
+            " / " +
+            r.id.slice(0, 8),
         }));
   const prior = choices.find((r) => r.id === source);
   const latest = current ?? history[0];
@@ -112,10 +176,9 @@ export function SkillTraining({
     online &&
     !busy &&
     !occupied &&
+    !owner &&
     agents <= population &&
-    (combat
-      ? lineage.supported && !!prior && agents <= maxAgents
-      : !source || !!prior);
+    (combat ? lineage.supported && !!prior && agents <= maxAgents : !!prior);
   const batches = Math.ceil(population / agents);
   function select(id: NetworkId) {
     choose(id);
@@ -125,15 +188,16 @@ export function SkillTraining({
   }
   const canEvaluate =
     !!prior &&
-    (!combat ||
-      lineage.records.some(
-        (r) => r.id === source && combatSourceAllowed(r, network, step, true),
-      ));
-  async function start(evaluate: boolean) {
+    ((!combat && !prior.skill?.generalist) ||
+      (combat &&
+        lineage.records.some(
+          (r) => r.id === source && combatSourceAllowed(r, network, step, true),
+        )));
+  async function start(evaluate: boolean, full = false) {
     if (!ready || (evaluate && !canEvaluate)) return;
     setBusy(true);
     try {
-      await act("phase3/skills", {
+      await act(full ? "phase3/skills/full-runs" : "phase3/skills", {
         network,
         step,
         generations,
@@ -144,8 +208,9 @@ export function SkillTraining({
         tickMs:
           combat && prior?.skill?.step !== step ? 100 : (prior?.tickMs ?? 100),
         sourceRunId: prior?.id,
-        evaluate,
+        ...(full ? { threshold: threshold / 100 } : { evaluate }),
       });
+      if (full) refresh((v) => v + 1);
     } finally {
       setBusy(false);
     }
@@ -167,6 +232,12 @@ export function SkillTraining({
           NEAT · {ids.length} {ids.length === 1 ? "network" : "networks"}
         </span>
       </header>
+      {!combat && (
+        <p>
+          Start from a saved generalist with an evolved champion. Fine-tuning
+          creates a separate population and preserves its parent.
+        </p>
+      )}
       {combat && (
         <p>
           Each fine-tune copies a saved general PvP population. Select a general
@@ -299,7 +370,9 @@ export function SkillTraining({
             }}
           >
             <option value="">
-              {combat ? "Choose a saved PvP population" : "New population"}
+              {combat
+                ? "Choose a saved PvP population"
+                : "Choose a saved generalist or branch"}
             </option>
             {choices.map((r) => (
               <option key={r.id} value={r.id}>
@@ -334,13 +407,15 @@ export function SkillTraining({
         )}
         <div className={styles.actions}>
           <button className="primary" disabled={!ready}>
-            {combat && !prior?.skill
-              ? "Fine-tune general PvP"
-              : !prior
-                ? "Train step"
-                : prior.skill?.step === step
-                  ? "Continue training"
-                  : "Transfer and train"}
+            {prior?.skill?.generalist
+              ? "Fine-tune generalist"
+              : combat && !prior?.skill
+                ? "Fine-tune general PvP"
+                : !prior
+                  ? "Train step"
+                  : prior.skill?.step === step
+                    ? "Continue training"
+                    : "Transfer and train"}
           </button>
           <button
             className="secondary"
@@ -351,6 +426,100 @@ export function SkillTraining({
             Evaluate frozen champion
           </button>
         </div>
+        {plans && (
+          <details open={!!plan}>
+            <summary>Specialist Full Run</summary>
+            <p>
+              Train from step {step + 1} through step 4 with up to {generations}{" "}
+              generations each. Screen up to three candidates, then confirm the
+              leader on two independent panels. Each later step also checks
+              retention of the previous lesson.
+            </p>
+            <div className={styles.actions}>
+              <label>
+                Promotion threshold (%)
+                <input
+                  type="number"
+                  min={1}
+                  max={100}
+                  value={threshold}
+                  onChange={(e) => setThreshold(+e.target.value)}
+                />
+              </label>
+              <button
+                type="button"
+                className="primary"
+                disabled={!ready || threshold < 1 || threshold > 100}
+                onClick={(e) => {
+                  if (e.currentTarget.form?.reportValidity())
+                    void start(false, true);
+                }}
+              >
+                Start Full Run
+              </button>
+            </div>
+            {owner && owner !== plan && (
+              <p>Full Run active on {owner.settings.network}</p>
+            )}
+            {plan && (
+              <>
+                <p role="status">
+                  Step {plan.step + 1} · {plan.status} · {plan.phase} ·{" "}
+                  {plan.trained}/{plan.settings.generations} generations ·{" "}
+                  {Math.round(plan.threshold * 100)}% gate
+                </p>
+                {plan.error && <p role="alert">{plan.error}</p>}
+                {plan.champions.map((c) => (
+                  <p key={c.step}>
+                    <a href={"/?view=training&run=" + c.runId}>
+                      Step {c.step + 1} qualified · slot {c.slot}
+                    </a>
+                    {" · " + (c.rate * 100).toFixed(1) + "% confirmed"}
+                    {c.regressionDelta !== undefined &&
+                      " · previous step change " +
+                        (c.regressionDelta * 100).toFixed(1) +
+                        " pp"}
+                  </p>
+                ))}
+                {(plan.scores.length
+                  ? plan.scores
+                  : (plan.history.at(-1)?.scores ?? [])
+                ).map((s) => (
+                  <p key={s.runId}>
+                    <a href={"/?view=training&run=" + s.runId}>
+                      {s.panel} · slot {s.slot}
+                    </a>{" "}
+                    · {s.wins}/{s.trials} successes
+                  </p>
+                ))}
+                {owner === plan && (
+                  <div className={styles.actions}>
+                    <button
+                      className="secondary"
+                      type="button"
+                      disabled={busy}
+                      onClick={() =>
+                        void changePlan(
+                          plan.status === "paused" ? "resume" : "pause",
+                        )
+                      }
+                    >
+                      {plan.status === "paused" ? "Resume" : "Pause"} Full Run
+                    </button>
+                    <button
+                      className="secondary"
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void changePlan("cancel")}
+                    >
+                      Cancel Full Run
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
+          </details>
+        )}
       </form>
       {latest && (
         <footer>
@@ -370,21 +539,23 @@ export function SkillTraining({
             </span>
           )}
           <a href={"/?view=training&run=" + latest.id}>Run details</a>
-          {current && ["running", "paused"].includes(current.status) && (
-            <button
-              className="secondary"
-              onClick={() =>
-                act(
-                  "runs/" +
-                    current.id +
-                    (current.status === "paused" ? "/resume" : "/pause"),
-                )
-              }
-            >
-              {current.status === "paused" ? "Resume" : "Pause"}
-            </button>
-          )}
-          {current && (
+          {current &&
+            !current.spec.skill?.planId &&
+            ["running", "paused"].includes(current.status) && (
+              <button
+                className="secondary"
+                onClick={() =>
+                  act(
+                    "runs/" +
+                      current.id +
+                      (current.status === "paused" ? "/resume" : "/pause"),
+                  )
+                }
+              >
+                {current.status === "paused" ? "Resume" : "Pause"}
+              </button>
+            )}
+          {current && !current.spec.skill?.planId && (
             <button
               className="secondary"
               onClick={() => act("runs/" + current.id + "/cancel")}

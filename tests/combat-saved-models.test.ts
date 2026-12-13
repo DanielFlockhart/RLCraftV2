@@ -11,9 +11,9 @@ test("clearing combat models removes checkpoints and model snapshots but keeps t
   try {
     const dir = join(root, id);
     mkdirSync(dir);
-    for (const file of ["checkpoint.json", "models.json", "models-detail.json", "evolution.jsonl"])
+    for (const file of ["checkpoint.json", "models.json", "models-detail.json", "evolution.jsonl", "combat-backup-0.json","combat-commit.json"])
       writeFileSync(join(dir, file), "{}");
-    assert.deepEqual(await clearCombatSavedModels(root, [id]), { runs: 1, removedFiles: 3 });
+    assert.deepEqual(await clearCombatSavedModels(root, [id]), { runs: 1, removedFiles: 5 });
     for (const file of ["checkpoint.json", "models.json", "models-detail.json"])
       assert.equal(existsSync(join(dir, file)), false);
     assert.equal(existsSync(join(dir, "evolution.jsonl")), true);

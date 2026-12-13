@@ -14,6 +14,7 @@ import {
 import type { AgentState, Metric, Run } from "@mlcraft/core";
 import { motorTrialPlan } from "../../../packages/core/src/motor";
 import { Chart } from "./telemetry";
+import { PopulationFitnessChart } from "./neat-stage-fitness";
 import { NeatTrainingCharts, neatChartSeries } from "./neat-training-charts";
 
 type AgentSample = { at: number; episode: number; key: string } & Record<
@@ -470,6 +471,9 @@ export function MotorTelemetry({
             </p>
           )}
           {error && <p role="status">{error}</p>}
+          {selected.spec.component === "pipeline" && (
+            <PopulationFitnessChart generations={allEvolutions} complete={!active.has(selected.status)} />
+          )}
           <NeatTrainingCharts
             outcome={{ name: "success", description: "Agents that reached their target in each trial episode",
               series: neatChartSeries(trialHistory, "Trial", (row) => row.episode,

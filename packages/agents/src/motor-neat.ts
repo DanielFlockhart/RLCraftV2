@@ -1,3 +1,4 @@
+import {stageSchema,stageFeatures} from "./skill-policy.js";
 import type {
   Action,
   ModelInspection,
@@ -150,12 +151,15 @@ export function motorFeatures(observation: PolicyObservation): number[] {
 export class MotorNeat extends NeatPopulation<MotorBehavior> {
   private featureNames: string[];
   private controlNames: string[];
+  private extended=false;
   protected override signature(trials: readonly MotorBehavior[]) {
     const bin = (v: number) => (v <= 0 ? 0 : v < 0.1 ? 1 : v < 0.5 ? 2 : 3);
     return trials.length === 2
       ? trials
           .map((t) =>
-            [t.progress, t.lateral, t.jump, t.sprintOrDig].map(bin).join(""),
+            [t.progress, t.lateral, t.jump, t.sprintOrDig, ...(t.skill ?? [])]
+              .map(bin)
+              .join(""),
           )
           .join("/")
       : undefined;
@@ -177,6 +181,23 @@ export class MotorNeat extends NeatPopulation<MotorBehavior> {
         ["aligned", "dig", 1],
         ["aligned", "place", 1],
         ["ready", "collect", 1],
+        ["in_range", "craft", 0.6],
+        ["aligned", "craft", 0.6],
+        ["hungry", "consume", 1],
+        ["in_range", "interact", 1],
+        ["in_range", "activate", 1],
+        ["held", "equip", -1],
+        ["in_range", "equip", 0.5],
+        ["in_range", "retrieve", 0.6],
+        ["held", "store", 0.6],
+        ["in_range", "load", 0.6],
+        ["loaded", "fuel", 1],
+        ["aligned", "fill", 0.6],
+        ["held", "pour", 0.6],
+        ["aligned", "launch", 0.6],
+        ["in_range", "mount", 1],
+        ["mounted", "dismount", 0.4],
+        ["submerged", "jump", 1],
       );
     const seeded = new Set<number>();
     for (const [sensor, control, weight] of links) {
@@ -203,19 +224,27 @@ export class MotorNeat extends NeatPopulation<MotorBehavior> {
   constructor(
     spec: RunSpec,
     private artifactRoot = process.env.ARTIFACT_DIR,
+    initialization?: "random-agent",
   ) {
+    const schema=spec.skill && (spec.skill.generalist || spec.skill.foundationRunId) ? stageSchema(spec.skill.network):undefined;
     const names = spec.skill
-      ? [...inputNames, ...skillSensors]
+      ? [...inputNames, ...skillSensors,...(schema?.inputs??[])]
       : spec.interaction
         ? interactionInputNames
         : inputNames;
     const controls = spec.skill
-      ? skillControls(spec.skill.network)
+      ? schema?.outputs??skillControls(spec.skill.network)
       : outputNames;
     super(spec, names.length, controls.length, motorBehaviorNiche);
+    this.extended=!!schema;
     this.controlNames = controls;
     this.evolutionVersion = 3;
     this.featureNames = names;
+    // Standalone inference uses one random genome without training's seeded behaviours.
+    if (initialization === "random-agent") {
+      this.genomes.push(super.initial());
+      return;
+    }
     if (!(spec.interactionResume ?? spec.motorResume) && !spec.motorSource)
       for (let i = 0; i < this.trial(1).population; i++)
         this.genomes.push(this.initial());
@@ -234,7 +263,8 @@ export class MotorNeat extends NeatPopulation<MotorBehavior> {
           ),
         ),
       );
-      if (checkpoint.network !== this.spec.skill?.network)
+      const branching=spec.skill?.foundationRunId && spec.skill.foundationRunId===spec.motorResume && spec.motorTransfer && checkpoint.generalist && checkpoint.network?.slice(0,2)===spec.skill.network.slice(0,2);
+      if(!branching && (checkpoint.network!==spec.skill?.network || !!checkpoint.generalist!==!!spec.skill?.generalist))
         throw new Error("Wrong skill checkpoint");
       const saved = checkpoint.resumeState;
       if (!saved) {
@@ -316,6 +346,29 @@ export class MotorNeat extends NeatPopulation<MotorBehavior> {
           ? saved.compatibilityThreshold
           : COMPATIBILITY_THRESHOLD;
       this.innovations = new Map(saved.innovations);
+      const recall = spec.skill?.recall;
+      if (recall) {
+        const prior = JSON.parse(
+          readFileSync(resolve(root, recall.runId, "checkpoint.json"), "utf8"),
+        );
+        const teacher =
+          recall.slot === undefined
+            ? prior.champion
+            : prior.population?.[recall.slot];
+        if (
+          prior.network !== spec.skill?.network ||
+          !prior.resumeState?.hasChampion ||
+          JSON.stringify(prior.inputs) !== JSON.stringify(this.featureNames) ||
+          JSON.stringify(prior.outputs) !== JSON.stringify(this.controlNames) ||
+          !validGenome(teacher) ||
+          !teacher.connections.every(
+            (e: Genome["connections"][number]) =>
+              this.innovations.get(e.from + ":" + e.to) === e.innovation,
+          )
+        )
+          throw Error("Incompatible specialist recall lineage");
+        this.recall = this.copy(teacher);
+      }
       this.splitNodes = new Map(saved.splitNodes);
       this.nextInnovation = saved.nextInnovation;
       this.nextNode = saved.nextNode;
@@ -421,7 +474,12 @@ export class MotorNeat extends NeatPopulation<MotorBehavior> {
         JSON.stringify(checkpoint.outputs) !== JSON.stringify(this.controlNames)
       )
         throw new Error("Motor source checkpoint is incompatible");
-      const original = checkpoint.champion as Genome;
+      const slot = spec.skill?.candidate;
+      const original: Genome =
+        slot === undefined
+          ? checkpoint.champion
+          : checkpoint.population?.[slot];
+      if (!validGenome(original)) throw Error("Invalid specialist candidate");
       const remap = (id: number) =>
         legacyInputs && id >= this.featureNames.length - 1 ? id + 1 : id;
       const source: Genome = legacyInputs
@@ -615,7 +673,7 @@ export class MotorNeat extends NeatPopulation<MotorBehavior> {
       this.featureNames,
       () =>
         skill
-          ? [...motorFeatures(observation), ...skillFeatures(observation)]
+          ? [...motorFeatures(observation), ...skillFeatures(observation), ...(this.extended?stageFeatures(skill.network,observation):[])]
           : motorFeatures(observation),
     );
     if (skill && output)
@@ -659,6 +717,9 @@ export class MotorNeat extends NeatPopulation<MotorBehavior> {
       kind: "neat-rl",
       ...(this.spec.skill
         ? {
+            ...(this.spec.skill.travelVersion?{travelVersion:this.spec.skill.travelVersion}:{}),
+            ...(this.spec.skill.generalist?{generalist:true}:{}),
+            ...(this.spec.skill.foundationRunId?{foundationRunId:this.spec.skill.foundationRunId}:{}),
             roadmapStage: networkPhase(this.spec.skill.network),
             network: this.spec.skill.network,
           }

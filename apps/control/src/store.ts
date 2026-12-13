@@ -1,3 +1,5 @@
+import { speedrunReport, type TimedAttempt } from "../../../packages/core/src/speedrun.js";
+import { SimulationStore } from "./simulation-store.js";
 import { DatabaseSync } from "node:sqlite";
 import { ArchiveQueue } from "./archive-queue.js";
 import { progressRecordSchema, progressAgentSchema } from "./progress.js";
@@ -22,11 +24,15 @@ import type {
 export class Store {
   private db: DatabaseSync;
   readonly archive: ArchiveQueue;
+  readonly simulations: SimulationStore;
   constructor(path: string) {
     this.db = new DatabaseSync(path);
     this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS curricula(id TEXT PRIMARY KEY, kind TEXT, body TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, status TEXT NOT NULL, body TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS runs_by_status ON runs(status);
+      CREATE INDEX IF NOT EXISTS timed_attempts ON runs(id) WHERE json_extract(body,'$.timing.speedrun') IS NOT NULL;
+      CREATE TABLE IF NOT EXISTS skill_plans(id TEXT PRIMARY KEY, status TEXT NOT NULL, body TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS motor_full_runs(id TEXT PRIMARY KEY, status TEXT NOT NULL, body TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS motor_terrain_runs(id TEXT PRIMARY KEY, status TEXT NOT NULL, body TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS combat_full_runs(id TEXT PRIMARY KEY, status TEXT NOT NULL, body TEXT NOT NULL);
@@ -51,8 +57,32 @@ export class Store {
       CREATE TABLE IF NOT EXISTS goal_memory(run_id TEXT, agent_id TEXT, body TEXT NOT NULL, PRIMARY KEY(run_id,agent_id));
       CREATE TABLE IF NOT EXISTS goal_validation(model_id TEXT, run_id TEXT, agent_id TEXT, objective TEXT, updated INTEGER, body TEXT NOT NULL, PRIMARY KEY(model_id,run_id,agent_id,objective));
       PRAGMA user_version=1;`);
+    this.simulations = new SimulationStore(this.db);
     this.archive = new ArchiveQueue(this.db);
     this.archive.configure();
+  }
+  saveSkillPlan(
+    plan: import("../../../packages/core/src/skill-plan.js").SkillPlan,
+  ) {
+    this.db
+      .prepare(
+        "INSERT INTO skill_plans(id,status,body) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status, body=excluded.body",
+      )
+      .run(plan.id, plan.status, JSON.stringify(plan));
+  }
+  skillPlans(): import("../../../packages/core/src/skill-plan.js").SkillPlan[] {
+    return this.db
+      .prepare("SELECT body FROM skill_plans ORDER BY rowid DESC LIMIT 100")
+      .all()
+      .map((row) => JSON.parse(String(row.body)));
+  }
+  skillSegment(id: string, segment: number): Run | undefined {
+    const row = this.db
+      .prepare(
+        "SELECT body FROM runs WHERE json_extract(body,'$.spec.skill.planId')=? AND json_extract(body,'$.spec.skill.segment')=? ORDER BY rowid DESC LIMIT 1",
+      )
+      .get(id, segment);
+    return row ? JSON.parse(String(row.body)) : undefined;
   }
   saveLocomotionFullRun(
     plan: import("../../../packages/core/src/locomotion.js").LocomotionFullRun,
@@ -76,11 +106,16 @@ export class Store {
   locomotionFullRun(id: string) {
     return this.locomotionFullRuns().find((plan) => plan.id === id);
   }
-  saveCurriculum(kind:string,data:{id:string}) {
-    this.db.prepare("INSERT OR REPLACE INTO curricula VALUES(?,?,?)").run(data.id,kind,JSON.stringify(data));
+  saveCurriculum(kind: string, data: { id: string }) {
+    this.db
+      .prepare("INSERT OR REPLACE INTO curricula VALUES(?,?,?)")
+      .run(data.id, kind, JSON.stringify(data));
   }
-  curriculumRecords<T>(kind:string):T[]{
-    return this.db.prepare("SELECT body FROM curricula WHERE kind=? ORDER BY rowid DESC").all(kind).map(r=>JSON.parse(String(r.body)));
+  curriculumRecords<T>(kind: string): T[] {
+    return this.db
+      .prepare("SELECT body FROM curricula WHERE kind=? ORDER BY rowid DESC")
+      .all(kind)
+      .map((r) => JSON.parse(String(r.body)));
   }
   saveRun(run: Run) {
     this.db
@@ -184,9 +219,11 @@ export class Store {
   }
   memorySessions() {
     return this.db
-      .prepare(`SELECT id, body ->> '$.username' AS username, body ->> '$.world' AS world,
+      .prepare(
+        `SELECT id, body ->> '$.username' AS username, body ->> '$.world' AS world,
         body ->> '$.runId' AS runId, body ->> '$.objective' AS objective, body ->> '$.at' AS at
-        FROM agent_memories ORDER BY updated DESC LIMIT 100`)
+        FROM agent_memories ORDER BY updated DESC LIMIT 100`,
+      )
       .all();
   }
   memory(
@@ -310,6 +347,31 @@ export class Store {
     this.db
       .prepare("INSERT OR REPLACE INTO goal_validation VALUES(?,?,?,?,?,?)")
       .run(v.modelId, v.runId, agent.id, v.objective, v.at, JSON.stringify(v));
+  }
+  speedrunHistory() {
+    const rows = this.db
+      .prepare(
+        `SELECT id, status, json_extract(body,'$.world.generationId') generation,
+              json_extract(body,'$.spec.speedrun') speedrun, json_extract(body,'$.timing.speedrun') clock
+       FROM runs WHERE json_extract(body,'$.timing.speedrun') IS NOT NULL`,
+      )
+      .all();
+    return speedrunReport(
+      rows.map((row): TimedAttempt => ({
+        ...JSON.parse(String(row.clock)),
+        id: String(row.id),
+        status: row.status as Run["status"],
+        speedrun: !!row.speedrun,
+        generation: String(row.generation),
+      })),
+    );
+  }
+  generationUsed(id: string) {
+    return !!this.db
+      .prepare(
+        "SELECT 1 FROM runs WHERE json_extract(body,'$.world.generationId') = ? LIMIT 1",
+      )
+      .get(id);
   }
   saveProgress(record: ProgressRecord) {
     const valid = progressRecordSchema.safeParse(record);
@@ -452,7 +514,7 @@ export class Store {
   progressOwners(username: string): AgentState[] {
     return this.db
       .prepare(
-        "SELECT agents.body FROM agents JOIN runs ON agents.run_id=runs.id WHERE json_extract(agents.body,'$.username')=? AND runs.status IN ('running','paused','pausing') AND json_extract(agents.body,'$.status') NOT IN ('stopped','failed') LIMIT 2",
+        "SELECT agents.body FROM agents JOIN runs ON agents.run_id=runs.id WHERE json_extract(agents.body,'$.username')=? AND runs.status IN ('running','paused','pausing') AND json_extract(runs.body,'$.spec.simulation') IS NULL AND json_extract(agents.body,'$.status') NOT IN ('stopped','failed') LIMIT 2",
       )
       .all(username)
       .map((row) => JSON.parse(String(row.body)));
@@ -505,6 +567,35 @@ export class Store {
   deleteArenaPreset(id: string) {
     this.db.prepare("DELETE FROM arena_presets WHERE id=?").run(id);
   }
+  simulationCheckpoints(): Run[] {
+    return this.db
+      .prepare(
+        `
+      SELECT body FROM runs WHERE json_extract(body,'$.spec.stage') IN ('motor','interaction','pvp','skill')
+      AND json_extract(body,'$.spec.component')='pipeline'
+      ORDER BY rowid DESC
+    `,
+      )
+      .all()
+      .map((r) => JSON.parse(String(r.body)));
+  }
+  // Large simulation batches must not push training checkpoints out of
+  // the dashboard's recent runs. Keep the live worker visible for telemetry.
+  dashboardRuns(limit = 100): Run[] {
+    const live = "('running','pausing','paused','queued')";
+    return this.db
+      .prepare(
+        `
+      SELECT body FROM (SELECT body FROM runs WHERE status IN ${live} ORDER BY rowid DESC)
+      UNION ALL
+      SELECT body FROM (SELECT body FROM runs WHERE status NOT IN ${live}
+        AND json_extract(body,'$.spec.simulation') IS NULL ORDER BY rowid DESC)
+      LIMIT ?
+    `,
+      )
+      .all(limit)
+      .map((r) => JSON.parse(String(r.body)));
+  }
   runs(limit = 100): Run[] {
     return this.db
       .prepare(
@@ -513,10 +604,13 @@ export class Store {
       .all(limit)
       .map((r) => JSON.parse(r.body as string));
   }
-  queued(): Run[] {
+  queued(pool: "training" | "simulation" = "training"): Run[] {
     return this.db
-      .prepare("SELECT body FROM runs WHERE status='queued' ORDER BY rowid")
-      .all()
+      .prepare(
+        `SELECT body FROM runs WHERE status='queued'
+        AND (json_extract(body,'$.spec.simulation') IS NOT NULL) = ? ORDER BY rowid`,
+      )
+      .all(Number(pool === "simulation"))
       .map((r) => JSON.parse(r.body as string));
   }
   saveAgents(agents: AgentState[]) {
@@ -598,11 +692,16 @@ export class Store {
   recover() {
     for (const row of this.db
       .prepare(
-        "SELECT body FROM runs WHERE status IN ('running','pausing','paused')",
+        `SELECT body FROM runs WHERE status IN ('running','pausing','paused')
+          OR (status='queued' AND json_extract(body,'$.spec.simulation') IS NOT NULL)`,
       )
       .all()) {
       const run = JSON.parse(row.body as string) as Run;
-      run.recovery = { status: "pending", wasPaused: run.status !== "running" };
+      if (!run.spec.simulation)
+        run.recovery = {
+          status: "pending",
+          wasPaused: run.status !== "running",
+        };
       run.status = "interrupted";
       run.error =
         run.spec.stage === "motor"
@@ -623,7 +722,7 @@ export class Store {
       )
       .all()
       .map((row) => JSON.parse(String(row.body)) as Run)
-      .filter((run) => run.recovery !== undefined);
+      .filter((run) => !run.spec.simulation && run.recovery !== undefined);
   }
   continuationOf(id: string): Run | undefined {
     const row = this.db

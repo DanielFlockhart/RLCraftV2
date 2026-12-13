@@ -1,6 +1,6 @@
 "use client";
 
-import {isCurriculum,curriculum} from "../../../packages/core/src/curriculum";
+import {isArbitration,arbitrationStages,isCurriculum,curriculum} from "../../../packages/core/src/curriculum";
 import { isGoal, isPerception,isMemory } from "../lib/training-progress";
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
@@ -23,6 +23,7 @@ import {
 } from "../lib/training-progress";
 import { EncoderDiagram } from "./decision-review";
 import { PerceptionRecords } from "./perception-training";
+import { lessons } from "../../../packages/core/src/generalist";
 import { networkIds, networkPhase, phase3Networks } from "../../../packages/core/src/phase3";
 import { CombatArchitectures } from "./combat-architecture";
 import { CombatLineage } from "./combat-lineage";
@@ -210,7 +211,7 @@ function ComponentDetails({
       ? (history.segmentation?.filter((job) => job.kind === "model") ?? [])
       : [];
   const plans =
-    isTrainer(stageId) && !isGoal(stageId) && !isPerception(stageId) && !isMemory(stageId) && !isCurriculum(stageId)
+    isTrainer(stageId) && stageId !== "phase12" && !isGoal(stageId) && !isPerception(stageId) && !isMemory(stageId) && !isCurriculum(stageId)&&!isArbitration(stageId)
       ? history.plans[stageId]
       : undefined;
   const plan = plans?.find((plan) => active(plan.status)) ?? plans?.[0];
@@ -409,12 +410,19 @@ function ComponentDetails({
             )}
             {stage.phase === 3 && stageId !== "phase3d" && (
               <>
+                <h4>Generalist training</h4>
+                <p>One NEAT population progresses through the stage. Two scenarios drive evolution and a third measures held-out performance.</p>
+                {networkIds.filter(id=>networkPhase(id)===stageId).slice(0,1).map(id=>(
+                  <details key={id} className={styles.steps}>
+                    <summary>{lessons(id).length} generalist lessons</summary>
+                    <ol>{lessons(id).map((lesson,index)=>{
+                      const last=motorRuns.find(r=>r.spec.component==="pipeline"&&r.spec.skill?.generalist&&r.spec.skill.step===index&&!r.spec.skill.mixed);
+                      return <li key={lesson}>{lesson} {last&&<button onClick={()=>setRunId(last.id)}>{last.status}</button>}</li>;
+                    })}</ol>
+                  </details>
+                ))}
                 <h4>Specialist curricula</h4>
-                <p>
-                  Each network has a separate NEAT population. Two scored
-                  scenarios drive evolution. The third measures held-out
-                  performance.
-                </p>
+                <p>Each branch starts from a trained generalist and saves its own checkpoints.</p>
                 {networkIds
                   .filter((id) => networkPhase(id) === stageId)
                   .map((id) => {
@@ -428,7 +436,7 @@ function ComponentDetails({
                           {steps.map((label, index) => {
                             const last = motorRuns.find(
                               (r) =>
-                                r.spec.skill?.network === id &&
+                                !r.spec.skill?.generalist && r.spec.skill?.network === id &&
                                 r.spec.skill.step === index,
                             );
                             return (
@@ -454,7 +462,7 @@ function ComponentDetails({
                   })}
               </>
             )}
-            {isCurriculum(stageId)&&curriculum.filter(s=>stageId==="phase9"||stageId===s.id).map(s=><section key={s.id}><h4>{s.code} · {s.name}</h4>{s.lessons.map(l=><p key={l.id}>{l.id} · {l.objective} · {l.blocked??l.networks.join(" → ")}</p>)}</section>)}
+            {(isCurriculum(stageId)||isArbitration(stageId))&&[...arbitrationStages,...curriculum].filter(s=>stageId==="phase9"||stageId===s.id).map(s=><section key={s.id}><h4>{s.code} · {s.name}</h4>{s.lessons.map(l=><p key={l.id}>{l.id} · {l.objective} · {l.blocked??l.networks.join(" → ")}</p>)}</section>)}
             {isMemory(stageId)&&<>
               <h4>Memory and planning flow</h4>
               <div className="arch-network">{["5 · Local voxels → 64","6 · GRU + 8 retrieved memories → 128","7 · 2 × 256 prediction backbone","8 · Search + 2 × 128 ranking"].map((label,i)=><div key={label} style={{fontWeight:i+5===stage.phase?750:400}}>{label}</div>)}</div>

@@ -70,7 +70,7 @@ function currentActivity(
   history: ReturnType<typeof useTrainingProgress>["history"],
 ): Activity[] {
   const activities: Activity[] = runs
-    .filter((run) => active(run.status))
+    .filter((run) => !run.spec.simulation && active(run.status))
     .map((run) => {
       const id = runStage(run);
       const name =
@@ -192,6 +192,7 @@ export function TrainingStages({
   const visible = trainers.filter(matches);
   const showRoadmap = roadmap || !visible.length;
   const allMatches = trainingStages.filter(matches);
+  const showSimulation = "simulate minecraft survival random trained agents".includes(query);
   return (
     <div className={styles.page}>
       <div className={styles.heading}>
@@ -306,7 +307,7 @@ export function TrainingStages({
             );
           })}
         </div>
-      ) : !allMatches.length ? (
+      ) : !allMatches.length && showSimulation ? null : !allMatches.length ? (
         <div className={styles.empty}>
           No stages found.{" "}
           <button onClick={() => setSearch("")}>Clear search</button>
@@ -376,6 +377,16 @@ export function TrainingStages({
             );
           })}
         </>
+      )}
+      {showSimulation && (
+        <section className={styles.phase}>
+          <Link className={styles.rowLink} href="/?view=training&stage=simulate">
+            <MinecraftIcon name="ender_eye" size={24}/>
+            <strong>Simulate</strong>
+            <span>Complete Minecraft</span>
+            <ChevronRight size={16}/>
+          </Link>
+        </section>
       )}
     </div>
   );

@@ -72,7 +72,14 @@ final class TrainingArenas implements Listener {
         final List<Region> regions = new ArrayList<>(); final List<Stock> stocks = new ArrayList<>(); final List<Mob> mobs = new ArrayList<>();
         Plan(String run, YamlConfiguration payload) {
             this.run = run;
-            this.world = Bukkit.getWorlds().stream().filter(w -> w.getEnvironment() == World.Environment.NORMAL).findFirst().orElseThrow();
+            World.Environment dimension = switch (payload.getString("arena.curriculumDimension", "overworld")) {
+                case "nether" -> World.Environment.NETHER;
+                case "end" -> World.Environment.THE_END;
+                case "overworld" -> World.Environment.NORMAL;
+                default -> throw new IllegalArgumentException("Unsupported curriculum dimension");
+            };
+            this.world = Bukkit.getWorlds().stream().filter(w -> w.getEnvironment() == dimension).findFirst()
+                .orElseThrow(() -> new IllegalStateException("Curriculum dimension unavailable: " + dimension));
             agents = integer(payload.get("agents"), 1, 128);
             combat = payload.getBoolean("combat");
             ConfigurationSection spec = Objects.requireNonNull(payload.getConfigurationSection("arena"));
@@ -238,6 +245,56 @@ final class TrainingArenas implements Listener {
         if ((args.length != 2 && args.length != 3) || !args[0].matches("[a-f0-9-]{36}") || !args[1].matches("[a-f0-9-]{36}")) return false;
         Plan plan = ready.get(args[1]);
         if (plan == null) { plugin.getLogger().warning("RLCRAFT_ARENA_STATUS_ERROR " + args[0] + " Arena not ready"); return true; }
+        if (args.length == 3 && args[2].startsWith("event:")) {
+            try {
+                String[] fields = args[2].split(":");
+                int i = integer(Integer.valueOf(fields[1]), 0, plan.cells.size()-1);
+                Player player = plan.agent(i);
+                if (plan.combat || player == null || !plan.owned(player) || !plan.containsCell(i,player.getLocation()))
+                    throw new IllegalArgumentException("Missing arena participant");
+                switch(fields[2]) {
+                    case "hunger" -> { player.setSaturation(0); player.setFoodLevel(10); }
+                    case "fire" -> player.setFireTicks(100);
+                    case "water" -> {
+                        org.bukkit.block.Block head = player.getEyeLocation().getBlock();
+                        if (!head.getType().isAir()) throw new IllegalArgumentException("Head obstructed");
+                        head.setType(org.bukkit.Material.WATER,false);
+                        player.setRemainingAir(60);
+                    }
+                    case "obstruction" -> {
+                        org.bukkit.block.Block target=plan.world.getBlockAt(plan.position(plan.cells.get(i),new Point(7,1,8)));
+                        org.bukkit.block.Block replacement=target.getRelative(1,0,0);
+                        if (target.getType()!=org.bukkit.Material.OAK_LOG || !replacement.getType().isAir())
+                            throw new IllegalArgumentException("Target unavailable");
+                        target.setType(org.bukkit.Material.AIR,false);
+                        replacement.setType(org.bukkit.Material.OAK_LOG,false);
+                    }
+                    case "hostile" -> {
+                        if (!plan.mobIds.get(i).isEmpty()) throw new IllegalArgumentException("Encounter already active");
+                        plan.world.setTime(18000L);
+                        Location at=player.getLocation().clone().add(player.getLocation().getDirection().setY(0).normalize().multiply(3));
+                        if (!plan.containsCell(i,at) || !at.getBlock().isPassable()) at=plan.position(plan.cells.get(i),new Point(6,0,6));
+                        Zombie mob=plan.world.spawn(at,Zombie.class);
+                        mob.setAdult(); mob.setTarget(player); mob.setRemoveWhenFarAway(false);
+                        mob.addScoreboardTag("rlcraft.arena."+plan.run);
+                        plan.mobIds.get(i).add(mob.getUniqueId());
+                        trackedMobs.put(mob.getUniqueId(),plan.run);
+                    }
+                    case "safe" -> {
+                        // Only retire a pursuer after verified separation within this cell.
+                        for(UUID id:plan.mobIds.get(i)) {
+                            Entity mob=Bukkit.getEntity(id);
+                            if(mob!=null && mob.getLocation().distanceSquared(player.getLocation())>=64) mob.remove();
+                        }
+                    }
+                    default -> throw new IllegalArgumentException("Unknown event");
+                }
+                publishCombatStatus(plan,args[0],Bukkit.getCurrentTick());
+            } catch(RuntimeException error){
+                plugin.getLogger().warning("RLCRAFT_ARENA_STATUS_ERROR "+args[0]+" "+error.getMessage());
+            }
+            return true;
+        }
         if (args.length == 3 && args[2].startsWith("stream:")) {
             try {
                 if (!plan.combat || !plan.released || !args[2].matches("stream:[0-9]{4,5}:[a-f0-9]{32}"))

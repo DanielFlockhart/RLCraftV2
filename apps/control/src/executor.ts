@@ -9,7 +9,10 @@ export interface RunExecutor {
 }
 
 export class LocalProcessExecutor implements RunExecutor {
+  constructor(private simulationDir?: string) {}
   launch(run: Run) {
+    if (Boolean(run.spec.simulation) !== Boolean(this.simulationDir))
+      throw Error("Worker assigned to the wrong Minecraft server");
     return spawn(
       process.execPath,
       [
@@ -23,7 +26,15 @@ export class LocalProcessExecutor implements RunExecutor {
           ...process.env,
           DATA_DIR: config.dataDir,
           ARTIFACT_DIR: config.artifactDir,
-          SERVER_DIR: config.serverDir,
+          SERVER_DIR: this.simulationDir ?? config.serverDir,
+          ...(this.simulationDir
+            ? {
+                MC_HOST: "127.0.0.1",
+                MC_BIND_HOST: "127.0.0.1",
+                MC_PORT: String(config.SIMULATION_MC_PORT),
+                MC_AUTH: "offline",
+              }
+            : {}),
           RUN_PAYLOAD: JSON.stringify(run),
         },
         stdio: ["ignore", "pipe", "pipe", "ipc"],

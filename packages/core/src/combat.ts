@@ -663,6 +663,16 @@ export function combatDuelPopulationOrder(population: number, scenario: number, 
 
 /** Final curriculum samples the full opponent and equipment catalog, then
  * varies group size, floor, cover and placement for each trial. */
+export function combatRehearsal(spec: import("./index.js").RunSpec, episode: number) {
+  const practice = spec.combatPractice;
+  if (!practice || spec.stage !== "pvp" || spec.combatDuel || spec.component !== "pipeline") return;
+  const trial = combatTrialPlan(episode, spec.agents, spec.combatPopulation);
+  if (trial.scenario !== 1 || trial.evolution < practice.fromGeneration || trial.evolution % 4 !== 0) return;
+  const scenarioSeed = spec.seed + trial.evolution*17 + 7;
+  const session = practice.session;
+  return {session, scenarioSeed, arena:combatArena(session,scenarioSeed), setup:combatSetup(session)};
+}
+
 export function combatContinuousScenario(episode: number, agents: number, seed: number, population?: number) {
   const trial = combatTrialPlan(episode, agents, population);
   let state = (seed ^ Math.imul(trial.evolution + 1, 0x9e3779b9) ^

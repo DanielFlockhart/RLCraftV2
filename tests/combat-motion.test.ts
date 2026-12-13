@@ -4,6 +4,7 @@ import type { PolicyObservation, RunSpec } from "@mlcraft/core";
 import {
   CombatMotion,
   combatMotionInputs,
+  combatTrackingInputs,
 } from "../packages/agents/src/combat-motion.js";
 import {
   combatFeatures,
@@ -125,6 +126,59 @@ test("missing targets, identity changes, duplicate timestamps and gaps cannot ca
   assert.ok(m.sample(missing).every((x) => x === 0));
 });
 
+test("tracking adds two-tick forecasts, fine error, durations and previous measured corrections", () => {
+  const m = new CombatMotion();
+  const read = (obs: PolicyObservation) => combatFeatures(obs, m).slice(-8);
+  const first = read(sample(10, 0, 0.06));
+  near(first[0], 0.4 / 20);
+  near(first[1], -0.2 / 8);
+  near(first[3], 0.5);
+  near(first[4], 1 / 60);
+  assert.deepEqual(first.slice(5), [0, 0, 0]);
+  const next = read(sample(12, 0, 0.06, 0.1));
+  near(next[0], (5 * Math.sin(0.1)) / 20);
+  near(next[2], -0.4);
+  near(next[3], 0.01 / 0.12);
+  near(next[4], 3 / 60);
+  near(next[6], 0.4);
+  near(next[7], 0.05 / 0.12);
+  assert.deepEqual(read(sample(12, 1)), next);
+  assert.deepEqual(read(sample(13, 2, 0, 0, 1, false)), [
+    0,
+    0,
+    0,
+    0,
+    0,
+    1 / 60,
+    0,
+    0,
+  ]);
+  assert.deepEqual(read(sample(16, -2, 0, 0, 1, false)), [
+    0,
+    0,
+    0,
+    0,
+    0,
+    4 / 60,
+    0,
+    0,
+  ]);
+  assert.deepEqual(read(sample(17, 1)).slice(4), [1 / 60, 0, 0, 0]);
+  assert.deepEqual(read(sample(18, 2, 0, 1, 2)).slice(4), [1 / 60, 0, 0, 0]);
+  assert.deepEqual(read(sample(44, 2, 0, 1, 2)).slice(4), [1 / 60, 0, 0, 0]);
+  assert.deepEqual(read(sample(2, 2, 0, 0, 1, false)), Array(8).fill(0));
+});
+test("horizontal corrections wrap at pi and invalid readings stay finite", () => {
+  const m = new CombatMotion();
+  m.sample(sample(1, Math.PI, 0, Math.PI - 0.02));
+  m.sample(sample(2, Math.PI, 0, -Math.PI + 0.02));
+  near(m.tracking[6], 0.04 / 0.25);
+  const bad = sample(3, 1);
+  bad.combat!.targetDx = NaN;
+  m.sample(bad);
+  assert.ok(m.tracking.every(Number.isFinite));
+});
+
 test("motion inputs reach the policy independently per agent and reset on reassignment", () => {
   const spec: RunSpec = {
     stage: "pvp",
@@ -139,7 +193,9 @@ test("motion inputs reach the policy independently per agent and reset on reassi
   };
   const n = new CombatNeat(spec);
   const c = n.checkpoint();
-  assert.deepEqual(c.inputs.slice(-7), combatMotionInputs);
+  assert.equal(c.inputs.length, 236);
+  assert.deepEqual(c.inputs.slice(-15, -8), combatMotionInputs);
+  assert.deepEqual(c.inputs.slice(-8), combatTrackingInputs);
   assert.equal(combatFeatures(sample(0, 0)).length, c.inputs.length);
   for (const g of c.population.slice(0, 2)) {
     g.connections = [

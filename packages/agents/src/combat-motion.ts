@@ -10,7 +10,21 @@ export const combatMotionInputs = [
   "opponent_pitch_acceleration",
 ] as const;
 
+export const combatTrackingInputs = [
+  "opponent_predicted_right",
+  "opponent_predicted_up",
+  "tracking_yaw_error",
+  "tracking_pitch_error",
+  "target_visible_duration",
+  "target_missing_duration",
+  "previous_yaw_correction",
+  "previous_pitch_correction",
+] as const;
+
 type Sample = {
+  cameraYaw: number;
+  cameraPitch: number;
+  firstVisible: number;
   id?: number;
   tick: number;
   x: number;
@@ -29,6 +43,9 @@ const delta = (angle: number) => Math.atan2(Math.sin(angle), Math.cos(angle));
 /** One tracker per agent and trial. Keep raw derivatives until normalization. */
 export class CombatMotion {
   private last?: Sample;
+  private missingSince?: number;
+  private lastTick?: number;
+  tracking: readonly number[] = Array(combatTrackingInputs.length).fill(0);
 
   sample(observation: PolicyObservation) {
     const target = observation.combat;
@@ -41,6 +58,15 @@ export class CombatMotion {
       | undefined;
     const tick = target?.physicsTick ?? observation.tick;
     if (
+      !Number.isFinite(tick) ||
+      (this.lastTick !== undefined &&
+        (tick < this.lastTick || tick - this.lastTick > 10))
+    ) {
+      this.last = undefined;
+      this.missingSince = undefined;
+    }
+    this.lastTick = Number.isFinite(tick) ? tick : undefined;
+    if (
       !target?.targets ||
       !target.targetSight?.visible ||
       ![target.targetDx, target.targetDy, target.targetDz, tick].every(
@@ -48,7 +74,13 @@ export class CombatMotion {
       ) ||
       Math.hypot(target.targetDx, target.targetDz) < 1e-5
     ) {
+      if (this.last) this.missingSince ??= tick;
       this.last = undefined;
+      const missing =
+        this.missingSince === undefined
+          ? 0
+          : unit((tick - this.missingSince + 1) / 60);
+      this.tracking = [0, 0, 0, 0, 0, missing, 0, 0];
       return Array<number>(combatMotionInputs.length).fill(0);
     }
     const {
@@ -58,6 +90,7 @@ export class CombatMotion {
       targetDz: z,
       targetSight,
     } = target;
+    this.missingSince = undefined;
     const prev = this.last;
     const dt = prev ? tick - prev.tick : 0;
     if (prev && prev.id === id && dt === 0) return prev.features;
@@ -100,7 +133,38 @@ export class CombatMotion {
       unit(yawAccel / 0.1),
       unit(pitchAccel / 0.1),
     ];
-    this.last = { id, tick, x, y, z, yaw, pitch, rates, features };
+    // Predict one normal decision (two physics ticks) ahead in camera-relative
+    // coordinates. Use unsaturated relative velocity and visible measurements only.
+    const ahead = 2;
+    const cameraYaw = pose?.yaw ?? 0;
+    const cameraPitch = pose?.pitch ?? 0;
+    const continuous =
+      prev && prev.id === id && dt > 0 && dt <= 10 ? prev : undefined;
+    const firstVisible = continuous?.firstVisible ?? tick;
+    this.tracking = [
+      unit(((x + ahead * vx) * cos - (z + ahead * vz) * sin) / 20),
+      unit((y + ahead * vy) / 8),
+      unit(delta(targetSight.yawError) / 0.25),
+      unit(targetSight.pitchError / 0.12),
+      unit((tick - firstVisible + 1) / 60),
+      0,
+      continuous ? unit(delta(cameraYaw - continuous.cameraYaw) / 0.25) : 0,
+      continuous ? unit((cameraPitch - continuous.cameraPitch) / 0.12) : 0,
+    ];
+    this.last = {
+      id,
+      tick,
+      x,
+      y,
+      z,
+      yaw,
+      pitch,
+      rates,
+      features,
+      cameraYaw,
+      cameraPitch,
+      firstVisible,
+    };
     return features;
   }
 }

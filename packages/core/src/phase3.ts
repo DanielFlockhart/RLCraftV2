@@ -189,7 +189,15 @@ export const combatTracks: Partial<Record<NetworkId, CombatSession[]>> = {
   "3D.4": ["C8", "C9", "C10", "C11"],
 };
 export interface SkillSession {
+  travelVersion?: 1 | 2;
+  generalist?: boolean;
+  mixed?: boolean;
   network: NetworkId;
+  planId?: string;
+  segment?: number;
+  candidate?: number;
+  panel?: import("./skill-plan.js").SkillPanel;
+  recall?: { runId: string; slot?: number };
   step: number;
   population: number;
   /** Original general PvP population and generation, retained across step transfers. */
@@ -201,7 +209,9 @@ export interface SkillSession {
   source?: string;
 }
 export const skillSessionName = (s: SkillSession) =>
-  s.network + "/" + (s.step + 1);
+  (s.generalist ? s.network.slice(0, 2) + " general" : s.network) +
+  "/" +
+  (s.travelVersion===2?"v2/":"") + (s.mixed ? "mixed" : s.step + 1);
 
 export const skillOperations = [
   "dig",
@@ -238,7 +248,12 @@ export const networkOperations: Partial<Record<NetworkId, Operation[]>> = {
   "3L.1": ["launch", "mount", "dismount"],
 };
 export interface SkillFixture {
+  travel?: import("./travel-lessons.js").TravelTask;
+  route?: "motor" | "locomotion";
+  mining?: import("./generalist.js").MiningTask;
+  retarget?: boolean;
   continuation?: boolean;
+  tool?: string;
   arena: ArenaSpec;
   setup: AgentSetup;
   session: SkillSession;
@@ -250,6 +265,10 @@ export interface SkillFixture {
   operations: Operation[];
 }
 export interface SkillFeedback {
+  travel?: import("./travel-feedback.js").TravelFeedback;
+  task?: NetworkId;
+  miningInputs?: number[];
+  miningStats?: Record<string, number | string>;
   health: number;
   food: number;
   oxygen: number;

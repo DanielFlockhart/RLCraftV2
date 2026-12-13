@@ -25,6 +25,7 @@ import { ArenaEditor } from "../components/arenas";
 import { PlaybackSetup, PlaybackControls } from "../components/playback";
 import { TrainingRulesEditor } from "../components/training-rules";
 import { ArchitectureExplorer } from "../components/architecture-explorer";
+import { GeneralTraining } from "../components/general-training";
 import { SkillTraining } from "../components/skill-training";
 import { Progress } from "../components/progress";
 import { Datasets } from "../components/datasets";
@@ -44,6 +45,8 @@ import { AgentDetails } from "../components/agent-details";
 import { AgentMinimap } from "../components/agent-minimap";
 import { LocomotionTraining } from "../components/locomotion-training";
 import { MotorTraining } from "../components/motor-training";
+import { SpeedrunWorkspace } from "../components/speedrun-workspace";
+import {isArbitration} from "../../../packages/core/src/curriculum";
 import {CurriculumWorkspace} from "../components/curriculum-workspace";
 import {PlanningWorkspace} from "../components/planning-workspace";
 import {isGoal,isPerception,isMemory} from "../lib/training-progress";
@@ -53,6 +56,7 @@ import { CombatTraining } from "../components/combat-training";
 import { InteractionTraining } from "../components/interaction-training";
 import { trainingPhases } from "../lib/training-stages";
 import type { Snapshot, RunSpec, Run, StageId } from "@mlcraft/core";
+const Simulate = dynamic(() => import("../components/simulate"), {loading: () => <p>Loading simulations…</p>});
 const DataScience = dynamic(() => import("../components/data-science"), { loading: () => <p>Loading Data Science…</p> });
 const sections = [
   { id: "overview", label: "Overview", icon: "compass" },
@@ -68,7 +72,7 @@ const sections = [
   { id: "server", label: "Server & logs", icon: "furnace" },
   { id: "data-science", label: "Data Science", icon: "emerald" },
 ] as const;
-type View = (typeof sections)[number]["id"];
+type View = (typeof sections)[number]["id"] | "simulate";
 const active = ["running", "paused", "pausing", "queued"];
 function DashboardRoute({ sync }: { sync: (params: URLSearchParams) => void }) {
   const params = useSearchParams();
@@ -195,7 +199,11 @@ export default function Dashboard() {
   const [minecraftLogs, setMinecraftLogs] = useState(false);
   const syncRoute = useCallback((params: URLSearchParams) => {
     const requested = params.get("view");
-    if (requested === "server" || requested === "logs") {
+    if (requested === "simulate" || (requested === "training" && params.get("stage")==="simulate")) {
+      setView("simulate");
+      setSelected("");
+      setTrainingStage(undefined);
+    } else if (requested === "server" || requested === "logs") {
       setView("server");
       setSelected(params.get("run") ?? "");
       setMinecraftLogs(params.get("source") === "minecraft");
@@ -315,7 +323,9 @@ export default function Dashboard() {
       setBusy(false);
     }
   }
-  const runs = data?.runs ?? [];
+  const runs = view === "training" || view === "architecture"
+    ? (data?.runs ?? []).filter((run) => !run.spec.simulation)
+    : data?.runs ?? [];
   const previewRun = runs.find(
     (run) => run.spec.preview && active.includes(run.status),
   );
@@ -347,6 +357,18 @@ export default function Dashboard() {
     setSpec((s) => ({ ...s, stage: stage ?? s.stage }));
     setModal(true);
   }
+  const specialists = trainingStage && selectedTrainingStage?.phase === 3 && (
+    <SkillTraining
+      key={trainingStage}
+      stage={trainingStage}
+      runs={runs}
+      available={data?.stages.some((s) => s.id === "skill") ?? false}
+      online={online}
+      act={act}
+      maxAgents={data?.capacity.maxAgents ?? 64}
+      metrics={data?.metrics ?? []}
+    />
+  );
   return (
     <div className="shell">
       <Suspense fallback={null}>
@@ -399,9 +421,9 @@ export default function Dashboard() {
           {sections.map((item) => (
             <button
               key={item.id}
-              className={view === item.id ? "nav-active" : ""}
+              className={view === item.id || (view==="simulate" && item.id==="training") ? "nav-active" : ""}
               aria-label={item.label}
-              aria-current={view === item.id ? "page" : undefined}
+              aria-current={view === item.id || (view==="simulate" && item.id==="training") ? "page" : undefined}
               title={sidebarCollapsed ? item.label : undefined}
               onClick={() => {
                 window.history.replaceState(
@@ -448,7 +470,7 @@ export default function Dashboard() {
         <header className="topbar">
           <div className="breadcrumbs">
             Workspace <ChevronRight size={13} />{" "}
-            <b>{sections.find((section) => section.id === view)?.label}</b>
+            <b>{view==="simulate"?"Simulate":sections.find((section) => section.id === view)?.label}</b>
           </div>
           <div className="top-status">
             {serverStatus === "running" && (
@@ -532,51 +554,27 @@ export default function Dashboard() {
                   onToggleStage={toggleStage}
                 />
               )}
-              {isCurriculum(trainingStage)&&<CurriculumWorkspace key={trainingStage} stage={trainingStage} online={online} agents={data?.agents??[]} runs={runs}/>}
+              {trainingStage === "phase12" && <SpeedrunWorkspace online={online} runs={runs} />}
+              {(isCurriculum(trainingStage)||isArbitration(trainingStage))&&<CurriculumWorkspace key={trainingStage} stage={trainingStage} online={online} agents={data?.agents??[]} runs={runs}/>}
               {isMemory(trainingStage) && <PlanningWorkspace stage={trainingStage} runs={runs} agents={data?.agents??[]} online={online}/>}
               {phaseGoalStage && <GoalModels key={trainingStage} stage={trainingStage} online={online} agents={data?.agents ?? []} runs={runs} />}
               {isPerception(trainingStage) && <PerceptionTraining agents={data?.agents??[]} stage={trainingStage} key={trainingStage} online={online}/> }
               {trainingStage === "phase2b" && (
                 <SegmentationTraining online={online} />
               )}
-              {selectedTrainingStage?.phase===3 && trainingStage && /^phase3[a-d]$/.test(trainingStage) &&
-                <a className="secondary" href="#specialists">Individual skill networks</a>}
-              {trainingStage === "phase3a" && (
-                <MotorTraining
-                  runs={runs}
-                  online={online}
-                  act={act}
-                  maxAgents={data?.capacity.maxAgents ?? 64}
-                />
-              )}
-              {trainingStage === "phase3b" && (
-                <LocomotionTraining
-                  runs={runs}
-                  online={online}
-                  act={act}
-                  maxAgents={data?.capacity.maxAgents ?? 64}
-                />
-              )}
               {trainingStage === "phase3d" && (
                 <CombatTraining
+                  specialists={specialists}
                   runs={runs}
                   online={online}
                   act={act}
                   maxAgents={data?.capacity.maxAgents ?? 64}
                 />
               )}
-              {trainingStage === "phase3c" && (
-                <InteractionTraining
-                  runs={runs}
-                  online={online}
-                  act={act}
-                  maxAgents={data?.capacity.maxAgents ?? 64}
-                />
-              )}
-              {trainingStage && selectedTrainingStage?.phase===3 && (
-                <SkillTraining key={trainingStage} stage={trainingStage} runs={runs} available={data?.stages.some(s=>s.id==="skill")??false}
-                  online={online} act={act} maxAgents={data?.capacity.maxAgents??64}
-                  metrics={data?.metrics??[]} />
+              {trainingStage && selectedTrainingStage?.phase===3 && trainingStage!=="phase3d" && (
+                <GeneralTraining key={trainingStage} stage={trainingStage} name={selectedTrainingStage.name}
+                   runs={runs} metrics={data?.metrics??[]} online={online} act={act} maxAgents={data?.capacity.maxAgents??64}
+                   legacy={trainingStage==="phase3a"?MotorTraining:trainingStage==="phase3b"?LocomotionTraining:trainingStage==="phase3c"?InteractionTraining:undefined}/>
               )}
               {trainingStage === "phase0" && (
                 <section className="phase-zero-preview">
@@ -900,6 +898,7 @@ export default function Dashboard() {
             />
           )}
           {view === "datasets" && <Datasets online={online} />}
+          {view === "simulate" && <Simulate online={online} runs={runs} agents={data?.agents ?? []} />}
           {view === "data-science" && <DataScience />}
           {view === "progress" && (
             <Progress runs={data?.runs ?? []} online={online} />

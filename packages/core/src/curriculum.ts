@@ -1,6 +1,12 @@
 import type { NetworkId } from "./phase3.js";
 
-export const curriculumVersion = 1;
+import type {
+  Hazard,
+  ArbitrationTrace,
+  ArbitrationMetrics,
+  summarise,
+} from "./arbitration.js";
+export const curriculumVersion = 2;
 export const modes = [
   "Practice",
   "Evaluation",
@@ -26,6 +32,12 @@ export const operations = {
   observe: ["3C.1", 0, "Acquire the coal target"],
   walk: ["3B.1", 0, "Reach the marker"],
   detour: ["3B.1", 2, "Navigate around the obstacle"],
+  turn: ["3C.1", 3, "Reacquire the ore after a forced turn"],
+  diamond: ["3C.3", 3, "Mine diamond ore using an iron pickaxe"],
+  quartz: ["3C.3", 1, "Gather quartz in the Nether"],
+  ironPick: ["3E.1", 3, "Craft an iron pickaxe"],
+  equipIron: ["3G.1", 0, "Equip the crafted pickaxe"],
+  eyes: ["3E.1", 0, "Craft an eye of ender"],
   back: ["3B.1", 0, "Return to the recorded spawn"],
   log: ["3C.3", 0, "Collect two logs"],
   stone: ["3C.3", 1, "Collect two cobblestone"],
@@ -51,12 +63,13 @@ export type Phase9Id =
   `phase9${"a" | "b" | "c" | "d" | "e" | "f" | "g" | "h" | "i" | "j" | "k" | "l" | "m" | "n"}`;
 export type ScenarioSpec = {
   dimension: "Overworld" | "Nether" | "End" | "Multiple";
+  events?: Hazard[];
   steps: Op[];
   blocked?: string;
 };
 export type CurriculumLesson = ScenarioSpec & {
   id: string;
-  stage: Phase9Id;
+  stage: Phase9Id | Phase4Id;
   name: string;
   objective: string;
   networks: NetworkId[];
@@ -95,9 +108,8 @@ function stage(
     }),
   };
 }
-const combat = "Requires live threat arbitration and encounter evidence",
-  nether = "Requires Nether arena and dimension verification",
-  end = "Requires End arena and dragon event verification",
+const nether = "Requires fortress detection or verified portal travel",
+  end = "Requires dragon and exit portal event verification",
   portal = "Requires a managed stronghold and portal transitions";
 export const curriculum = [
   stage("a", "Component integration", [
@@ -128,7 +140,7 @@ export const curriculum = [
     [
       "Target reacquisition",
       "Reacquire ore after a change of viewpoint",
-      "Requires occlusion and reappearance events",
+      ["turn"],
     ],
     [
       "Return to origin",
@@ -197,22 +209,26 @@ export const curriculum = [
     ],
   ]),
   stage("g", "Combat integration", [
-    ["Detect threats", "Detect a threat and reach safety", combat],
-    ["Choose response", "Select an appropriate response and survive", combat],
-    ["Protect an objective", "Preserve progress through an encounter", combat],
-    ["Resume progression", "Complete an interrupted objective", combat],
+    ["Detect threats", "Detect a threat and reach safety", ["walk"]],
+    ["Choose response", "Select an appropriate response and survive", ["walk"]],
+    ["Protect an objective", "Preserve progress through an encounter", ["log"]],
+    [
+      "Resume progression",
+      "Complete an interrupted objective",
+      ["log", "planks"],
+    ],
   ]),
   stage("h", "Exploration and memory", [
     ["Map a landmark", "Visit and remember a destination", ["walk", "back"]],
     [
       "Recall resources",
       "Return to gather at a remembered deposit",
-      "Requires resource recall across sight loss",
+      ["walk", "back", "log"],
     ],
     [
       "Revisit storage",
       "Relocate and retrieve a stored stack",
-      "Requires navigation to remembered storage",
+      ["deposit", "walk", "back", "withdraw"],
     ],
     [
       "Stale memory",
@@ -247,12 +263,12 @@ export const curriculum = [
     [
       "Iron equipment",
       "Craft and equip iron equipment",
-      "Requires extended equipment recipes",
+      ["ironPick", "equipIron"],
     ],
     [
       "Diamond acquisition",
       "Collect a diamond using an iron pickaxe",
-      "Requires diamond mining policy",
+      ["diamond"],
     ],
     ["Prepare Nether entry", "Complete and activate a portal", portal],
   ]),
@@ -260,19 +276,15 @@ export const curriculum = [
     "k",
     "Nether integration",
     [
-      ["Nether navigation", "Reach a safe Nether waypoint", nether],
-      ["Nether supplies", "Collect the requested Nether supplies", nether],
+      ["Nether navigation", "Reach a safe Nether waypoint", ["detour"]],
+      ["Nether supplies", "Collect the requested Nether supplies", ["quartz"]],
       ["Fortress", "Reach the target fortress", nether],
       ["Portal return", "Return through the entry portal", nether],
     ],
     "Nether",
   ),
   stage("l", "Stronghold and portal progression", [
-    [
-      "Prepare eyes",
-      "Craft the required eyes",
-      "Requires eye recipe controller",
-    ],
+    ["Prepare eyes", "Craft the required eyes", ["eyes"]],
     ["Locate stronghold", "Locate a stronghold using eyes", portal],
     ["Find portal room", "Reach the portal room", portal],
     ["Activate portal", "Enter the End through an activated portal", portal],
@@ -281,8 +293,12 @@ export const curriculum = [
     "m",
     "End integration",
     [
-      ["Safe arrival", "Reach the island from the spawn platform", end],
-      ["Island navigation", "Reach the marked destination in the End", end],
+      ["Safe arrival", "Reach the island from the spawn platform", ["walk"]],
+      [
+        "Island navigation",
+        "Reach the marked destination in the End",
+        ["detour"],
+      ],
       ["Dragon encounter", "Complete the controlled encounter", end],
       ["Exit portal", "Verify End return through the exit portal", end],
     ],
@@ -309,6 +325,96 @@ export const curriculum = [
   ),
 ];
 export const lessons = curriculum.flatMap((s) => s.lessons);
+export type Phase4Id = "phase4a" | "phase4b" | "phase4c";
+export function isArbitration(id?: string): id is Phase4Id {
+  return !!id && /^phase4[abc]$/.test(id);
+}
+type Exercise = [string, Op[], ...Hazard[]];
+function capabilities(steps: Op[], events: Hazard[]) {
+  const keys = new Set<NetworkId>(steps.map((k) => operations[k][0]));
+  if (events.includes("hostile")) {
+    keys.add("3D.1");
+    keys.add("3D.3");
+  }
+  if (events.includes("hunger")) keys.add("3I.2");
+  if (events.some((e) => e === "water" || e === "fire")) keys.add("3I.1");
+  return [...keys];
+}
+for (const l of lessons.filter((l) => l.stage === "phase9g")) {
+  l.events = ["hostile"];
+  l.networks = capabilities(l.steps, l.events);
+}
+function exercises(id: Phase4Id, name: string, rows: Exercise[]) {
+  const code = id.slice(5).toUpperCase();
+  return {
+    id,
+    code,
+    name,
+    lessons: rows.map(([name, steps, ...events], i): CurriculumLesson => ({
+      id: code + "." + (i + 1),
+      name,
+      stage: id,
+      objective: name,
+      dimension: "Overworld",
+      steps,
+      events,
+      networks: capabilities(steps, events),
+    })),
+  };
+}
+export const arbitrationStages = [
+  exercises("phase4a", "Rule-based arbitration", [
+    ["Gather then craft", ["log", "planks"]],
+    ["Recover hunger", ["walk"], "hunger"],
+    ["Escape fire or water", ["walk"], "fire"],
+    ["Respond to a hostile", ["walk"], "hostile"],
+    ["Resolve simultaneous hazards", ["walk"], "hunger", "fire"],
+    ["Report missing food", ["walk"], "hunger"],
+  ]),
+  exercises("phase4b", "Learned arbitration", [
+    ["Imitate routine decisions", ["walk"]],
+    ["Select a prerequisite", ["log", "planks"]],
+    ["Balance competing needs", ["walk"], "fire", "hunger"],
+    ["Improve encounter outcomes", ["log"], "hostile"],
+    ["Minimise unnecessary switches", ["log", "planks"], "hunger"],
+    ["Generalise to mixed events", ["log", "planks"], "hunger", "hostile"],
+  ]),
+  exercises("phase4c", "Interruption and resumption", [
+    ["Resume gathering", ["log"], "hunger"],
+    ["Resume after environmental danger", ["log"], "water"],
+    ["Resume after an encounter", ["log"], "hostile"],
+    ["Interrupt crafting", ["log", "planks"], "hunger"],
+    ["Nested emergencies", ["log"], "hunger", "fire"],
+    ["Recover a changed target", ["log"], "obstruction"],
+    ["Mixed sequence", ["log", "planks"], "hunger", "hostile"],
+  ]),
+];
+export const arbitrationLessons = arbitrationStages.flatMap((s) => s.lessons);
+export const allLessons = [...lessons, ...arbitrationLessons];
+export const arbitrationComponents = Object.fromEntries(
+  arbitrationStages.map((s) => [
+    s.id,
+    [s.name, s.lessons.map((l) => l.name).join(" / ")],
+  ]),
+) as Record<Phase4Id, [string, string]>;
+
+// Revisit one lesson from the preceding stage after each new stage.
+// The final pass rechecks all earlier lessons before the integrated exam.
+export function fullCurriculumQueue() {
+  const queue: string[] = [];
+  for (const [index, stage] of curriculum.entries()) {
+    if (stage.id === "phase9n") {
+      queue.push(
+        ...lessons.filter((l) => l.stage !== stage.id).map((l) => l.id),
+      );
+    }
+    queue.push(...stage.lessons.map((l) => l.id));
+    if (index > 0 && stage.id !== "phase9n") {
+      queue.push(curriculum[index - 1].lessons[(index - 1) % 4].id);
+    }
+  }
+  return queue;
+}
 export function isCurriculum(id?: string): id is Phase9Id | "phase9" {
   return id === "phase9" || curriculum.some((s) => s.id === id);
 }
@@ -324,6 +430,11 @@ export const curriculumComponents = {
 export type AgentComposition = {
   id: string;
   name: string;
+  arbitration?: {
+    version: 1;
+    rules: typeof import("./arbitration.js").defaults;
+    model?: string;
+  };
   sources: Record<string, string>;
   hashes: Record<string, string>;
   created: number;
@@ -337,6 +448,7 @@ export type Assignment = {
   offset: number;
 };
 export type DecisionTrace = {
+  arbitration?: ArbitrationTrace;
   skill: Op;
   network: NetworkId;
   before: Record<string, number>;
@@ -356,11 +468,14 @@ export type DecisionTrace = {
 export type Episode = {
   lesson: string;
   child: string;
+  agent: string;
   composition: string;
   episode: number;
   seed: number;
+  replaySeed: number;
   heldOut: boolean;
   success: boolean;
+  arbitration?: ArbitrationMetrics;
   survived: boolean;
   score: number;
   ms: number;
@@ -371,14 +486,18 @@ export type Episode = {
 export type EvaluationResult = {
   lesson: string;
   composition: string;
+  arbitration?: ReturnType<typeof summarise>;
   success: number;
   survival: number;
   score: number;
   trials: number;
+  meanMs: number;
+  failures: Record<string, number>;
   passed: boolean;
   regression: boolean;
 };
 export type CurriculumRun = {
+  version: number;
   id: string;
   created: number;
   updated: number;
@@ -426,7 +545,15 @@ export function evaluate(
   const success = mean((e) => Number(e.success)) * 100,
     alive = mean((e) => Number(e.survived)) * 100;
   const drop = baseline !== undefined && baseline - success > regression + 1e-8;
+  const failures: Record<string, number> = {};
+  for (const row of rows) {
+    if (row.success) continue;
+    const cause = row.failure ?? "Unknown";
+    failures[cause] = (failures[cause] ?? 0) + 1;
+  }
   return {
+    meanMs: mean((e) => e.ms),
+    failures,
     lesson: rows[0].lesson,
     composition: rows[0].composition,
     trials: rows.length,
@@ -441,6 +568,8 @@ export function evaluate(
 const eligible = (r: CurriculumRun) =>
   ["Evaluation", "Full Curriculum", "Regression"].includes(r.mode) &&
   r.difficulty === 4 &&
+  r.version === curriculumVersion &&
+  r.regression <= gates.regression &&
   r.trials >= gates.trials;
 export function qualification(
   runs: CurriculumRun[],
@@ -461,5 +590,9 @@ export function qualification(
           r.survival >= gates.survival,
       )
       .map((r) => r.lesson);
-  return { results, passed, qualified: passed.length === lessons.length };
+  return {
+    results,
+    passed,
+    qualified: lessons.every((l) => passed.includes(l.id)),
+  };
 }

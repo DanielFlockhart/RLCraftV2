@@ -25,7 +25,7 @@ import {
 } from "./neat-learning.js";
 import { combatBudget, combatSpeciesTarget } from "./neat-diversity.js";
 import { combatBehaviorNiche } from "./combat-diversity.js";
-import { CombatMotion, combatMotionInputs } from "./combat-motion.js";
+import { CombatMotion, combatMotionInputs, combatTrackingInputs } from "./combat-motion.js";
 
 const hotbarInputs = Array.from({ length: 9 }, (_, slot) =>
   ["melee", "ranged", "consumable"].map((kind) => `hotbar_${slot + 1}_${kind}`),
@@ -177,6 +177,7 @@ const inputNames = [
   "effect_jump_boost",
   ...hotbarInputs,
   ...combatMotionInputs,
+  ...combatTrackingInputs,
 ];
 const outputNames = [
   "forward",
@@ -392,6 +393,7 @@ export function combatFeatures(observation: PolicyObservation, motion = new Comb
       return [Number(!!item?.melee), Number(!!item?.ranged), Number(!!item?.consumable)];
     }).flat(),
     ...motion.sample(observation),
+    ...motion.tracking,
   ];
 }
 
@@ -445,6 +447,7 @@ export class CombatNeat extends NeatPopulation<CombatBehavior> {
   constructor(
     spec: RunSpec,
     private artifactRoot = process.env.ARTIFACT_DIR,
+    initialization?: "random-agent",
   ) {
     super(
       spec,
@@ -456,6 +459,11 @@ export class CombatNeat extends NeatPopulation<CombatBehavior> {
         : undefined,
     );
     this.evolutionVersion = 3;
+    // Standalone inference uses one random genome without training's seeded behaviours.
+    if (initialization === "random-agent") {
+      this.genomes.push(super.initial());
+      return;
+    }
     if (!spec.combatResume && !spec.combatSource) {
       const { population } = this.trial(1);
       for (let i = 0; i < population; i++)
@@ -701,6 +709,12 @@ export class CombatNeat extends NeatPopulation<CombatBehavior> {
       });
       if (spec.component === "evaluation")
         this.champion = { ...this.copy(source), fitness: source.fitness, wins: Number(source.wins) || 0 };
+      if (spec.combatOpponent) {
+        const other = new CombatNeat({...spec, combatOpponent:undefined,
+          combatSource:spec.combatOpponent.runId, combatCandidate:spec.combatOpponent.slot}, root);
+        if (!other.champion) throw new Error("Missing league opponent");
+        for (let i=1; i<spec.agents; i+=2) this.genomes[i] = this.copy(other.champion);
+      }
     }
   }
   private restoreLegacyPopulation(checkpoint: any) {
@@ -824,6 +838,10 @@ export class CombatNeat extends NeatPopulation<CombatBehavior> {
     super.assignGenome(index, candidate);
   }
   override assign(index: number) {
+    if (this.spec.combatOpponent) {
+      this.assignGenome(index, index ^ (this.episode % 2));
+      return;
+    }
     if (!this.spec.combatDuel || this.spec.component === "evaluation") {
       super.assign(index);
       return;
@@ -909,7 +927,7 @@ export class CombatNeat extends NeatPopulation<CombatBehavior> {
     return {
       kind: "neat-rl",
       session: this.spec.combat,
-      combatRevision: 4,
+      combatRevision: 5,
       duel: this.spec.combatDuel ?? false,
       sourceRunId: this.spec.combatSource,
       resumeRunId: this.spec.combatResume,
@@ -945,11 +963,11 @@ export class CombatNeat extends NeatPopulation<CombatBehavior> {
         population: this.genomes.length,
         generation: this.generation,
         species: this.species,
-        ...(candidate !== undefined && this.spec.component !== "evaluation"
+        ...(candidate !== undefined && (this.spec.component !== "evaluation" || this.spec.combatOpponent)
           ? { genomeIndex: candidate }
           : {}),
         ...(this.spec.combatDuel ? {
-          duelMatchmaking: this.episode + 1 >= this.duelPopulationPairingFrom ? "population" : "batch",
+          duelMatchmaking: this.spec.combatOpponent ? "league" : this.episode + 1 >= this.duelPopulationPairingFrom ? "population" : "batch",
         } : {}),
         ...(role === "policy" && candidate === undefined
           ? {
@@ -972,7 +990,7 @@ export class CombatNeat extends NeatPopulation<CombatBehavior> {
         targetSpecies: combatSpeciesTarget(this.genomes.length),
         preservedSpeciesCap: combatBudget(this.genomes.length).species,
         evolutionVersion: this.evolutionVersion,
-        immigrantGenomesPerEvolution: combatBudget(this.genomes.length).fresh,
+        immigrantGenomesPerEvolution: this.diversity.history.at(-1)?.allocations.fresh ?? combatBudget(this.genomes.length).fresh,
         architectureCells: this.diversity.archive.length,
         generationsWithoutImprovement: this.diversity.stale,
         speciesStagnationGenerations: SPECIES_STAGNATION_GENERATIONS,

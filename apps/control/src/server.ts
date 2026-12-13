@@ -53,17 +53,19 @@ export class MinecraftServer {
       args: string[],
       options: SpawnOptions,
     ) => ChildProcess = spawn,
+    private simulationDir?: string,
   ) {}
   private log(message: string, level: "info" | "warn" | "error" = "info") {
-    this.store.log({ at: Date.now(), source: "minecraft", level, message });
+    this.store.log({ at: Date.now(), source: this.simulationDir ? "simulation-server" : "minecraft", level, message });
     this.publish();
   }
   start() {
     if (this.child) throw new Error("Managed server already exists");
-    const jar = resolve(config.serverDir, "server.jar");
+    const serverDir = this.simulationDir ?? config.serverDir;
+    const jar = resolve(serverDir, "server.jar");
     if (!existsSync(jar))
       throw new Error("Server jar missing. Run npm run server:prepare first.");
-    const eula = resolve(config.serverDir, "eula.txt");
+    const eula = resolve(serverDir, "eula.txt");
     if (
       !existsSync(eula) ||
       !/^eula=true\s*$/m.test(readFileSync(eula, "utf8"))
@@ -71,22 +73,23 @@ export class MinecraftServer {
       throw new Error(
         "Accept the Minecraft EULA in runtime/server/eula.txt before starting.",
       );
-    ensurePlayerCapacity(
-      resolve(config.serverDir, "server.properties"),
+    if (!this.simulationDir) ensurePlayerCapacity(
+      resolve(serverDir, "server.properties"),
       Math.max(config.MC_MAX_PLAYERS, config.MAX_AGENTS + 4),
     );
     this.state = { status: "starting", startedAt: new Date().toISOString() };
     const child = this.launch(
       config.JAVA_PATH,
       [
-        `-Xms${config.MC_MIN_MEMORY}`,
-        `-Xmx${config.MC_MAX_MEMORY}`,
+        ...(this.simulationDir
+          ? ["-Xms512M", "-Xmx2G", "-XX:ActiveProcessorCount=2"]
+          : [`-Xms${config.MC_MIN_MEMORY}`, `-Xmx${config.MC_MAX_MEMORY}`]),
         "-jar",
         jar,
         "nogui",
       ],
       {
-        cwd: config.serverDir,
+        cwd: serverDir,
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
       },
@@ -114,7 +117,7 @@ export class MinecraftServer {
         for (const line of lines) {
           if (line.includes("Training progress protocol 1 ready"))
             this.state.progressReady = true;
-          if (config.MC_VERSION === "1.18.1" && this.state.progressReady)
+          if (!this.simulationDir && config.MC_VERSION === "1.18.1" && this.state.progressReady)
             receiveServerProgress(this.store, line);
           if (line.includes("Training setup protocol 2 ready"))
             this.state.setupReady = true;
@@ -380,7 +383,7 @@ export class MinecraftServer {
     if (operation !== undefined && operation !== "release" &&
       !(Number.isInteger(operation) && typeof operation === "number" && operation >= 0 && operation < 128) &&
       !(typeof operation === "string" &&
-        (/^tick:\d{1,10}$/.test(operation) || /^stream:\d{4,5}:[a-f0-9]{32}$/.test(operation))))
+        (/^event:[0-7]:(hunger|fire|water|hostile|safe|obstruction)$/.test(operation) || /^tick:\d{1,10}$/.test(operation) || /^stream:\d{4,5}:[a-f0-9]{32}$/.test(operation))))
       throw new Error("Invalid combat arena status operation");
     return new Promise<CombatArenaSnapshot>((resolve, reject) => {
       const timeout = typeof operation === "string" && operation.startsWith("tick:") ? 60000 : 15000;
@@ -437,7 +440,7 @@ export class MinecraftServer {
     // Backpressure drops a frame; the next one replaces it entirely.
     if (this.child.stdin.writableLength > 65536) return;
     const payload = Buffer.from(
-      JSON.stringify({ runs: viewerHudRuns(this.store.runs(128), Date.now(),
+      JSON.stringify({ runs: viewerHudRuns(this.store.runs(128).filter(r => !r.spec.simulation), Date.now(),
         (runId) => this.store.agents(runId)) }),
     ).toString("base64url");
     if (payload.length <= 32768)

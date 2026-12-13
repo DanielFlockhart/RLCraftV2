@@ -1,6 +1,12 @@
 import type { ArenaPoint, ArenaSpec, AgentSetup } from "./index.js";
 import type { SkillFixture, SkillSession } from "./phase3.js";
 import { networkOperations } from "./phase3.js";
+import { family, lessons, validLesson } from "./generalist.js";
+import { miningFixture } from "./mining-fixtures.js";
+import { motorArena, motorTarget, motorSessions } from "./motor.js";
+import { arenaCellOrigin } from "./arenas.js";
+import { locomotionScenario, locomotionSessions } from "./locomotion.js";
+import { travelCourse, travelStep } from "./travel-lessons.js";
 import { motorTrialPlan } from "./motor.js";
 
 export function skillFixture(
@@ -10,6 +16,107 @@ export function skillFixture(
   agents: number,
   frozen = false,
 ): SkillFixture {
+  if (session.network.startsWith("3B") && session.travelVersion !== 1 &&
+      (session.generalist || (session.travelVersion===2 && session.foundationRunId))) {
+    if(!validLesson(session))throw Error("Invalid travel lesson");
+    const trial=motorTrialPlan(episode,agents,session.population);
+    const held=!frozen && trial.scenario===2;
+    const ordinal=frozen?episode-1:held?trial.evolution:2*trial.evolution+trial.scenario;
+    const specialists:Record<string,number[]>={"3B.1":[0,16,11,19],"3B.2":[32,33,37,36],"3B.3":[6,25,27,29]};
+    const lesson=session.generalist?travelStep(session.step,ordinal,seed,session.mixed):specialists[session.network][session.step];
+    const key=(seed ^ Math.imul(ordinal+1,0x9e3779b9) ^ Math.imul(lesson+1,0x85ebca6b) ^ (frozen?0x51ed270b:held?0x3419bad3:0))>>>0;
+    const base=skillFixture({network:"3B.1",step:0,population:session.population},seed,episode,agents,frozen);
+    return {...base,session,route:"locomotion",...travelCourse(lesson,key)};
+  }
+  if (
+    session.generalist ||
+    (session.foundationRunId && session.network.startsWith("3C"))
+  ) {
+    if (!validLesson(session)) throw Error("Invalid generalist lesson");
+    const trial = motorTrialPlan(episode, agents, session.population);
+    const seq = frozen ? episode - 1 : trial.evolution * 3 + trial.scenario;
+    const key =
+      (seed + Math.imul(seq + 1, 2654435761) + (frozen ? 1000003 : 0)) >>> 0;
+    // Independent cycles keep every lesson in both the training and held-out pools.
+    const heldOut = !frozen && trial.scenario === 2;
+    const ordinal = frozen
+      ? seq
+      : heldOut
+        ? trial.evolution
+        : trial.evolution * 2 + trial.scenario;
+    const size = session.travelVersion===1 ? locomotionSessions.length : lessons(session.network).length;
+    const step = session.mixed
+      ? (seed + ordinal + (heldOut ? Math.ceil(size / 2) : 0)) % size
+      : session.step;
+    if (session.network.startsWith("3C")) {
+      const lesson = session.generalist
+        ? step
+        : session.network === "3C.1"
+          ? [1, 6, 2, 3][step]
+          : session.network === "3C.2"
+            ? 16 + step
+            : 32 + step;
+      const sample = session.mixed ? Math.floor(ordinal / size) : ordinal;
+      return miningFixture(
+        session,
+        lesson,
+        key,
+        seq,
+        frozen,
+        seed + sample + (heldOut ? 7 : 0),
+      );
+    }
+    if (session.network === "3A.1" || session.network === "3B.1") {
+      const base = skillFixture(
+        { ...session, generalist: false, mixed: false, step: 0 },
+        seed,
+        episode,
+        agents,
+        frozen,
+      );
+      if (session.network === "3B.1") {
+        const course = locomotionScenario(
+          locomotionSessions[step].id,
+          key,
+          seq + 1,
+          1,
+        );
+        return {
+          ...base,
+          route: "locomotion",
+          arena: course.arena,
+          targets: course.points,
+          yaw: course.yaw,
+        };
+      }
+      const id = motorSessions[step].id;
+      const arena = motorArena(id, key);
+      arena.resetEachEpisode = true;
+      const origin = arenaCellOrigin(arena, 0),
+        t = motorTarget(arena, id, 0, seq + 1, key);
+      return {
+        ...base,
+        route: "motor",
+        arena,
+        yaw: -Math.PI / 2,
+        targets: [
+          {
+            x: t.x - origin.x - 1.5,
+            y: t.y - origin.y - 1,
+            z: t.z - origin.z - 1.5,
+          },
+        ],
+      };
+    }
+    const network = family(session.network)[Math.floor(step / 4)];
+    return skillFixture(
+      { ...session, network, generalist: false, mixed: false, step: step % 4 },
+      seed,
+      episode,
+      agents,
+      frozen,
+    );
+  }
   const { network: id, step: k, population } = session;
   if (id.startsWith("3D") || !Number.isInteger(k) || k < 0 || k > 3)
     throw new Error("Invalid individual skill fixture");
@@ -65,7 +172,21 @@ export function skillFixture(
     item = "",
     output = "",
     quantity = 1;
-  let yaw = (random - 0.5) * (0.15 + k * 0.7);
+  // Interleave four disjoint sets of camera starts across the same difficulty range.
+  // Reference and regression deliberately share a set for paired comparisons.
+  const lane =
+    session.panel === "screen"
+      ? 0
+      : session.panel === "confirmA"
+        ? 1
+        : session.panel === "confirmB"
+          ? 2
+          : 3;
+  const start =
+    frozen && session.panel
+      ? ((((episode - 1) * 5) % 8) * 4 + lane + random) / 32
+      : random;
+  let yaw = (start - 0.5) * (0.15 + k * 0.7);
   const travel = (z = 3, y = 0) => {
     targets = [point(x, y, z)];
   };

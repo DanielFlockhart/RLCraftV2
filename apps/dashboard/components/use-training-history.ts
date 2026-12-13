@@ -1,4 +1,8 @@
-import {isCurriculum,lessons,type CurriculumRun} from "../../../packages/core/src/curriculum";
+import {networkPhase} from "../../../packages/core/src/phase3";
+import {lessons as stageLessons} from "../../../packages/core/src/generalist";
+import type {SkillPlan} from "../../../packages/core/src/skill-plan";
+import {speedrunGate, type SpeedrunReport} from "../../../packages/core/src/speedrun";
+import {isArbitration,arbitrationLessons,isCurriculum,lessons,type CurriculumRun} from "../../../packages/core/src/curriculum";
 import { isGoal, isPerception,isMemory } from "../lib/training-progress";
 import { useEffect, useState } from "react";
 import type { GoalModelSnapshot, Metric, Run } from "@mlcraft/core";
@@ -17,6 +21,8 @@ import {
 } from "../lib/training-progress";
 
 type History = {
+  generalists?:SkillPlan[]|null;
+  speedruns?: SpeedrunReport | null;
   curriculum?: CurriculumRun[]|null;
   goals?: GoalModelSnapshot["jobs"] | null;
   planning?: {jobs:SegmentationJob[];sessions:{id:string;watch:boolean}[]}|null;
@@ -44,12 +50,14 @@ function useTrainingHistory(online: boolean) {
       return null;
     }
     async function poll() {
-      const [goals, segmentation, perception, planning,curriculum,...plans] = await Promise.all([
+      const [goals, segmentation, perception, planning,curriculum,speedruns,generalists,...plans] = await Promise.all([
         read<GoalModelSnapshot>("goal-models"),
         read<{ jobs: SegmentationJob[] }>("segmentation"),
         read<{ jobs: SegmentationJob[] }>("perception"),
         read<NonNullable<History["planning"]>>("planning"),
         read<CurriculumRun[]>("curriculum/runs"),
+        read<SpeedrunReport>("speedruns"),
+        read<SkillPlan[]>("phase3/skills/full-runs"),
         ...fullRunSkills.map((id) => read<Plan[]>(id + "/full-runs")),
       ] as const);
       if (signal.aborted) return;
@@ -59,7 +67,7 @@ function useTrainingHistory(online: boolean) {
           goals?.jobs
             .filter((job) => !job.stageId || isGoal(job.stageId))
             .sort((a, b) => b.createdAt - a.createdAt) ?? null,
-        planning,curriculum,
+        planning,curriculum,speedruns,generalists,
         perception: perception?.jobs ?? null,
         segmentation:
           segmentation?.jobs.sort((a, b) => b.createdAt - a.createdAt) ?? null,
@@ -125,8 +133,20 @@ export function useTrainingProgress(
 
   function progressFor(id: ComponentId): Progress {
     if (!online) return { status: "offline", detail: "No connection" };
-    if(isCurriculum(id)){
-      const items=lessons.filter(l=>id==="phase9"||l.stage===id);
+    if (id === "phase12") {
+      const status = history.speedruns;
+      if (!status) return status === null
+        ? { status: "unavailable", detail: "History unavailable" }
+        : { status: "loading", detail: "Checking full runs" };
+      const run = runs.find(r => r.spec.speedrun && active(r.status));
+      return {
+        status: run?.status ?? (status.ready && status.trainerAvailable ? "ready" : "unavailable"),
+        detail: run ? "Timed attempt" : !status.ready ? "Awaiting consistent wins" : status.trainerAvailable ? "Qualified" : "Awaiting full-game trainer",
+        metric: {label:"Verified wins", rate:status.wins/speedrunGate.window, value:status.wins+" / "+speedrunGate.window}
+      };
+    }
+    if(isCurriculum(id)||isArbitration(id)){
+      const items=(isArbitration(id)?arbitrationLessons:lessons).filter(l=>id==="phase9"||l.stage===id);
       const current=history.curriculum?.find(r=>r.queue.some(key=>items.some(l=>l.id===key)));
       const completed=new Set(current?.results.filter(v=>v.passed&&items.some(l=>l.id===v.lesson)).map(v=>v.lesson));
       const available=items.filter(l=>!l.blocked).length;
@@ -159,9 +179,19 @@ export function useTrainingProgress(
     }
     const source = isGoal(id) ? history.goals : history.plans[id];
     if (!isGoal(id)) {
-      const matching = runs.filter((run) => runStage(run) === id &&
+      const matching = runs.filter((run) => runStage(run) === id && (!run.spec.skill || run.spec.skill.generalist) && run.spec.component==="pipeline" &&
         (id !== "phase3d" || (!run.spec.skill && run.spec.component === "pipeline")));
       const run = matching.find((run) => active(run.status)) ?? matching[0];
+      const general = history.generalists?.find(p=>p.settings.generalist && networkPhase(p.settings.network)===id);
+      if(general && (general.status==="running" || general.status==="paused" ||
+          run?.spec.skill?.planId===general.id || !run)) {
+        const course=stageLessons(general.settings.network);
+        return {
+          status:general.status==="unqualified"?"ready":general.status,
+          detail:[general.mixed?"Mixed practice":course[general.step],general.status==="unqualified"?"Unqualified":general.phase].join(" / "),
+          metric:{label:"Lessons qualified",rate:general.champions.length/(course.length-general.settings.step)}
+        };
+      }
       const plans = history.plans[id];
       const plan = plans?.find((plan) => active(plan.status)) ?? plans?.[0];
       if (run || plan || !fullRunSkills.some(key=>key===id)) return skillProgress(run, plan, metrics);

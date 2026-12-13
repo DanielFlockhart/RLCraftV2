@@ -1,3 +1,18 @@
+.inline {
+  min-width: 0;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  border-radius: 12px;
+}
+.inline .body {
+  padding: clamp(12px, 2vw, 20px);
+}
+.inline .heading {
+  flex-wrap: wrap;
+}
+.inline .plot {
+  height: clamp(290px, 53dvh, 640px);
+}
 .dialog {
   margin: auto;
   width: min(850px, 96vw);
@@ -27,7 +42,7 @@
 .switcher,
 .legend,
 .legend span,
-.dialog button {
+:is(.dialog, .inline) button {
   display: flex;
   align-items: center;
   gap: 7px;
@@ -53,7 +68,7 @@
   flex: 1;
   min-width: 0;
 }
-.dialog button {
+:is(.dialog, .inline) button {
   padding: 8px 10px;
   min-height: 34px;
   justify-content: center;
@@ -63,7 +78,7 @@
   border-radius: 6px;
   font-size: 12px;
 }
-.dialog button[aria-pressed="true"] {
+:is(.dialog, .inline) button[aria-pressed="true"] {
   background: #224632;
   border-color: #51976d;
   color: #b1f4c6;
@@ -217,7 +232,16 @@
     gap: 5px 10px;
     font-size: 11px;
   }
-  .dialog button:not(.marker) {
+  :is(.dialog, .inline) button:not(.marker) {
     padding: 6px 8px;
+  }
+}
+
+.inline .heading h2 {
+  overflow-wrap: anywhere;
+}
+@media (max-width: 600px) {
+  .inline .plot {
+    height: clamp(290px, 44dvh, 400px);
   }
 }

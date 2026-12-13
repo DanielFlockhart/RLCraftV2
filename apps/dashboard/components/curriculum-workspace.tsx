@@ -13,8 +13,12 @@ import {
 } from "lucide-react";
 import type { AgentState, Run } from "@mlcraft/core";
 import {
-  curriculum,
-  lessons,
+  curriculum as phase9,
+  lessons as phase9Lessons,
+  arbitrationStages,
+  arbitrationLessons,
+  isArbitration,
+  type Phase4Id,
   operations,
   modes,
   difficulties,
@@ -35,6 +39,15 @@ import { MinecraftIcon } from "./minecraft-icon";
 import { trainingStages } from "../lib/training-stages";
 import s from "./curriculum.module.css";
 
+import { defaults } from "../../../packages/core/src/arbitration";
+type Selector = {
+  id: string;
+  status: string;
+  error?: string;
+  loss?: number[];
+  samples?: number;
+  promoted?: string;
+};
 const tabs = [
   "Overview",
   "Configuration",
@@ -42,13 +55,20 @@ const tabs = [
   "Results",
   "Diagnostics",
   "History",
+  "Training",
+  "Comparison",
 ] as const;
 const base = "/api/control/curriculum";
 const href = (id: string) => "/?view=training&stage=" + id;
 const short = (id?: string) => id?.slice(0, 8) ?? "—";
 const pct = (v?: number) => (v === undefined ? "—" : v.toFixed(1) + "%");
-const networks = [...new Set(Object.values(operations).map((row) => row[0]))];
+const networks: NetworkId[] = [
+  ...new Set(Object.values(operations).map((row) => row[0])),
+  "3D.1",
+  "3D.3",
+];
 type Inventory = {
+  models: { network: string; label: string; id: string }[];
   choices: { id: string; step: number; network: NetworkId; status: string }[];
   world: { ready: boolean; reason: string };
 };
@@ -61,16 +81,19 @@ type Trace = DecisionTrace & {
   heldOut: boolean;
 };
 async function read<T>(path: string, body?: unknown): Promise<T> {
-  const res = await fetch(base + path, {
-    cache: "no-store",
-    ...(body
-      ? {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(body),
-        }
-      : {}),
-  });
+  const res = await fetch(
+    (path.startsWith("/models") ? "/api/control/arbitration" : base) + path,
+    {
+      cache: "no-store",
+      ...(body
+        ? {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(body),
+          }
+        : {}),
+    },
+  );
   const data = await res.json();
   if (!res.ok) throw Error(data.error ?? "Request failed");
   return data;
@@ -90,11 +113,18 @@ export function CurriculumWorkspace({
   runs,
   agents,
 }: {
-  stage: Phase9Id | "phase9";
+  stage: Phase4Id | Phase9Id | "phase9";
   online: boolean;
   runs: Run[];
   agents: AgentState[];
 }) {
+  const phase4 = isArbitration(stage),
+    curriculum = phase4 ? arbitrationStages : phase9,
+    lessons = phase4 ? arbitrationLessons : phase9Lessons;
+  const [selectors, setSelectors] = useState<Selector[]>([]),
+    [model, setModel] = useState(""),
+    [rules, setRules] = useState(defaults),
+    [practice, setPractice] = useState<string[]>([]);
   const group = curriculum.find((c) => c.id === stage);
   const [tab, show] = useState<(typeof tabs)[number]>("Overview"),
     [key, pick] = useState((group ?? curriculum[0]).lessons[0].id);
@@ -127,12 +157,16 @@ export function CurriculumWorkspace({
   const config = configs.find((c) => c.id === composition) ?? configs[0];
   const current =
     jobs.find((r) => r.id === id) ??
-    jobs.find(
-      (r) => !group || r.queue.some((k) => k.startsWith(group.code + ".")),
+    jobs.find((r) =>
+      !group
+        ? r.queue[0].startsWith("9")
+        : r.queue.some((k) => k.startsWith(group.code + ".")),
     );
   const lesson = lessons.find((l) => l.id === key)!;
   const report = qualification(jobs, config?.id ?? "");
-  const passed = new Set(report.passed);
+  const passed = new Set(
+    report.passed.filter((id) => lessons.some((l) => l.id === id)),
+  );
   const recommended = lessons.find((l) => !passed.has(l.id));
   const active = jobs.find((r) => ["running", "paused"].includes(r.status));
   const missing = lesson.networks.filter((n) => !config?.sources[n]);
@@ -143,6 +177,11 @@ export function CurriculumWorkspace({
   const latest = history.at(-1);
   const planReasons = (l: typeof lesson) =>
     l.blocked ??
+    (l.stage === "phase4b" &&
+    !config?.arbitration?.model &&
+    mode !== "Comparison"
+      ? "Train or select a 4B model"
+      : undefined) ??
     (l.networks.some((n) => !config?.sources[n])
       ? "Missing checkpoint"
       : undefined);
@@ -155,7 +194,9 @@ export function CurriculumWorkspace({
     [
       "Stages passed",
       curriculum.filter((g) => g.lessons.every((l) => passed.has(l.id)))
-        .length + " / 14",
+        .length +
+        " / " +
+        curriculum.length,
     ],
     ["Blocked lessons", blocked],
     ["Latest success", pct(latest?.success)],
@@ -186,7 +227,11 @@ export function CurriculumWorkspace({
     async function poll() {
       try {
         const list = await read<CurriculumRun[]>("/runs");
-        if (live) setJobs(list);
+        const models = await read<Selector[]>("/models");
+        if (live) {
+          setJobs(list);
+          setSelectors(models);
+        }
         if (current && ["Live", "Results", "Diagnostics"].includes(tab)) {
           const prefix = "/runs/" + current.id + "/";
           const items = await read<{
@@ -244,13 +289,19 @@ export function CurriculumWorkspace({
     }
   }
   function setup(m: typeof mode, l = lesson) {
-    pick(l.id);
+    pick(m === "Full Curriculum" ? lessons[0].id : l.id);
     method(m);
     update((v) => ({
       ...v,
       ...(m === "Practice" || m === "Diagnostic"
         ? { difficulty: 2, trials: 3 }
-        : { difficulty: 4, ...gates }),
+        : {
+            difficulty: 4,
+            trials: gates.trials,
+            threshold: gates.success,
+            survival: gates.survival,
+            regression: gates.regression,
+          }),
     }));
     show("Configuration");
   }
@@ -279,9 +330,9 @@ export function CurriculumWorkspace({
     <div className={s.workspace}>
       <div className={s.banner}>
         <div className={s.line}>
-          <Link href={href("phase9")}>
+          <Link href={href(phase4 ? "phase4a" : "phase9")}>
             <Layers3 size={16} />
-            Curriculum
+            {phase4 ? "Skill arbitration" : "Curriculum"}
           </Link>
           <span> / </span>
           <select
@@ -289,7 +340,7 @@ export function CurriculumWorkspace({
             value={stage}
             onChange={(e) => location.assign(href(e.target.value))}
           >
-            <option value="phase9">All stages</option>
+            {!phase4 && <option value="phase9">All stages</option>}
             {curriculum.map((g) => (
               <option key={g.id} value={g.id}>
                 {g.code} · {g.name}
@@ -312,7 +363,7 @@ export function CurriculumWorkspace({
         <div className={s.line}>
           <span>
             <Flag size={14} />{" "}
-            {report.qualified
+            {passed.size === lessons.length
               ? "Qualified"
               : recommended
                 ? "Next · " + recommended.id + " " + recommended.name
@@ -323,22 +374,26 @@ export function CurriculumWorkspace({
             Configure agent
           </button>
           <button onClick={() => setup("Evaluation")}>Evaluate</button>
-          <button
-            className={s.primary}
-            onClick={() => setup("Full Curriculum", lessons[0])}
-          >
-            <Play size={14} />
-            Full curriculum
-          </button>
+          {!phase4 && (
+            <button
+              className={s.primary}
+              onClick={() => setup("Full Curriculum", lessons[0])}
+            >
+              <Play size={14} />
+              Full curriculum
+            </button>
+          )}
         </div>
       </div>
-      <nav className={s.tabs}>
-        {tabs.map((t) => (
-          <button key={t} aria-pressed={tab === t} onClick={() => show(t)}>
-            {t}
-          </button>
-        ))}
-      </nav>
+      <div role="group" aria-label="Curriculum views" className={s.tabs}>
+        {tabs
+          .filter((t) => phase4 || !["Training", "Comparison"].includes(t))
+          .map((t) => (
+            <button key={t} aria-pressed={tab === t} onClick={() => show(t)}>
+              {t}
+            </button>
+          ))}
+      </div>
       {error && (
         <div role="alert" className={s.problem}>
           {error} <button onClick={() => warn("")}>Dismiss</button>
@@ -433,12 +488,15 @@ export function CurriculumWorkspace({
                           : "Ready"}
                     </span>
                   </div>
-                  <p>{l.objective}</p>
+                  {l.objective !== l.name && <p>{l.objective}</p>}
                   <small>
                     {l.dimension} ·{" "}
                     {l.networks.join(" → ") || "Pending controller"}
                   </small>
                   <ol>
+                    {l.events?.map((e) => (
+                      <li key={e}>Respond to {e}</li>
+                    ))}
                     {l.steps.map((op, i) => (
                       <li key={i}>{operations[op][2]}</li>
                     ))}
@@ -476,9 +534,11 @@ export function CurriculumWorkspace({
                   value={mode}
                   onChange={(e) => setup(e.target.value as typeof mode)}
                 >
-                  {modes.map((m) => (
-                    <option key={m}>{m}</option>
-                  ))}
+                  {modes
+                    .filter((m) => !phase4 || m !== "Full Curriculum")
+                    .map((m) => (
+                      <option key={m}>{m}</option>
+                    ))}
                 </select>
               </label>
               <label>
@@ -559,7 +619,7 @@ export function CurriculumWorkspace({
             </div>
             <p>
               {mode === "Full Curriculum"
-                ? "Starts at 9A.1 and pauses at missing capabilities."
+                ? "Starts at 9A.1, rechecks earlier lessons after each stage and stops at missing capabilities."
                 : mode === "Regression"
                   ? "Repeats previously qualified lessons."
                   : lesson.objective}{" "}
@@ -567,7 +627,10 @@ export function CurriculumWorkspace({
             </p>
             {mode !== "Regression" && planReasons(lesson) && (
               <p className={s.problem}>
-                {lesson.blocked ?? "Missing champions · " + missing.join(", ")}
+                {!missing.length
+                  ? planReasons(lesson)
+                  : (lesson.blocked ??
+                    "Missing champions · " + missing.join(", "))}
               </p>
             )}
             {!world?.ready && (
@@ -593,6 +656,8 @@ export function CurriculumWorkspace({
                   !!active ||
                   !config ||
                   !world?.ready ||
+                  (mode === "Comparison" &&
+                    (!compare || compare === config?.id)) ||
                   (mode !== "Regression" && !!planReasons(lesson))
                 }
                 onClick={() =>
@@ -612,8 +677,10 @@ export function CurriculumWorkspace({
           <section className={s.card}>
             <h3>Agent composition</h3>
             <p>
-              Frozen specialist champions · Mineflayer observations · Rule-based
-              sequencing
+              Frozen specialist champions · Mineflayer observations ·{" "}
+              {config?.arbitration?.model
+                ? "Learned arbitration"
+                : "Rule-based arbitration"}
             </p>
             <div className={s.line}>
               <input
@@ -624,7 +691,13 @@ export function CurriculumWorkspace({
               />
               <button
                 disabled={!config}
-                onClick={() => config && setSources(config.sources)}
+                onClick={() => {
+                  if (config) {
+                    setSources(config.sources);
+                    setRules(config.arbitration?.rules ?? defaults);
+                    setModel(config.arbitration?.model ?? "");
+                  }
+                }}
               >
                 Copy selected agent
               </button>
@@ -644,6 +717,90 @@ export function CurriculumWorkspace({
               >
                 Latest completed
               </button>
+            </div>
+            <p>
+              Optional frozen models provide predictions alongside the lesson
+              policy.
+            </p>
+            {["goal", "perception", "memory"].map((n) => (
+              <div className={s.row} key={n}>
+                <Link
+                  href={href(
+                    n === "goal"
+                      ? "phase1f"
+                      : n === "perception"
+                        ? "phase2d"
+                        : "phase7a",
+                  )}
+                >
+                  {n} ↗
+                </Link>
+                <select
+                  aria-label={n}
+                  value={sources[n] ?? ""}
+                  onChange={(e) =>
+                    setSources(
+                      Object.fromEntries(
+                        Object.entries({
+                          ...sources,
+                          [n]: e.target.value,
+                        }).filter(([, v]) => v),
+                      ),
+                    )
+                  }
+                >
+                  <option value="">No checkpoint</option>
+                  {inventory?.models
+                    .filter((m) => m.network === n)
+                    .map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label} · {short(m.id)}
+                      </option>
+                    ))}
+                </select>
+                <small>Optional</small>
+              </div>
+            ))}
+            <div className={s.form}>
+              <label>
+                Arbitration policy
+                <select
+                  value={model}
+                  onChange={(e) => setModel(e.target.value)}
+                >
+                  <option value="">4A rules</option>
+                  {selectors
+                    .filter((m) => m.status === "completed")
+                    .map((m) => (
+                      <option value={m.id} key={m.id}>
+                        4B {short(m.id)}{" "}
+                        {m.promoted ? "(promoted)" : "(candidate)"}
+                      </option>
+                    ))}
+                </select>
+              </label>
+              {Object.entries(rules).map(([k, v]) => (
+                <label key={k}>
+                  {
+                    (
+                      {
+                        criticalHealth: "Critical health",
+                        hunger: "Hunger threshold",
+                        air: "Low air",
+                        stableTicks: "Recovery ticks",
+                        commit: "Commitment ticks",
+                      } as Record<string, string>
+                    )[k]
+                  }
+                  <input
+                    type="number"
+                    value={v}
+                    onChange={(e) =>
+                      setRules({ ...rules, [k]: Number(e.target.value) })
+                    }
+                  />
+                </label>
+              ))}
             </div>
             {networks.map((n) => (
               <div className={s.row} key={n}>
@@ -683,46 +840,193 @@ export function CurriculumWorkspace({
               disabled={
                 !online || busy || !name.trim() || !Object.keys(sources).length
               }
-              onClick={() => act("/compositions", { name, sources })}
+              onClick={() =>
+                act("/compositions", {
+                  name,
+                  sources,
+                  arbitration: { version: 1, rules, model: model || undefined },
+                })
+              }
             >
               Validate and save agent
             </button>
           </section>
         </>
       )}
+      {tab === "Training" && (
+        <section className={s.card}>
+          <h3>Train a 4B selector</h3>
+          <p>
+            Choose completed practice runs with matching champions. Include
+            routine tasks and emergencies. Training uses rule decisions and
+            recorded outcomes.
+          </p>
+          {jobs
+            .filter(
+              (j) =>
+                j.mode === "Practice" &&
+                j.status === "completed" &&
+                /^(4|9G)/.test(j.queue[0]),
+            )
+            .map((j) => (
+              <label key={j.id} className={s.line}>
+                <input
+                  type="checkbox"
+                  checked={practice.includes(j.id)}
+                  onChange={(e) =>
+                    setPractice(
+                      e.target.checked
+                        ? [...practice, j.id]
+                        : practice.filter((k) => k !== j.id),
+                    )
+                  }
+                />
+                {j.queue[0]} / {j.compositions[0].name} / {j.trials} trials /{" "}
+                {short(j.id)}
+              </label>
+            ))}
+          <button
+            className={s.primary}
+            disabled={busy || !online || !practice.length}
+            onClick={() => act("/models", { runs: practice })}
+          >
+            Train selector
+          </button>
+          {selectors.map((m) => (
+            <div key={m.id} className={s.row}>
+              <strong>
+                {short(m.id)} / {m.status} {m.promoted ? " / Promoted" : ""}
+              </strong>
+              {m.status === "running" && (
+                <button onClick={() => act("/models/" + m.id + "/cancel")}>
+                  Cancel
+                </button>
+              )}
+              {m.error && <p>{m.error}</p>}
+              {m.loss && (
+                <>
+                  <span>
+                    {m.samples} decisions / final loss{" "}
+                    {m.loss.at(-1)?.toFixed(3)}
+                  </span>
+                  <svg
+                    width="180"
+                    height="40"
+                    role="img"
+                    aria-label="Training loss over 60 epochs"
+                  >
+                    <polyline
+                      fill="none"
+                      stroke="currentColor"
+                      points={m.loss
+                        .map(
+                          (v, i) =>
+                            i * 3 +
+                            "," +
+                            (38 - (36 * v) / Math.max(...m.loss!)),
+                        )
+                        .join(" ")}
+                    />
+                  </svg>
+                  <button
+                    onClick={() => {
+                      setModel(m.id);
+                      show("Configuration");
+                    }}
+                  >
+                    Use in new agent
+                  </button>
+                </>
+              )}
+            </div>
+          ))}
+        </section>
+      )}
+      {tab === "Comparison" && (
+        <section className={s.card}>
+          <h3>Matched scenarios</h3>
+          <p>
+            Compare rules against a 4B candidate using identical specialists,
+            thresholds and seeds. Promotion requires a qualifying improvement at
+            difficulty 4 over at least 40 trials.
+          </p>
+          <button onClick={() => setup("Comparison")}>
+            Configure comparison
+          </button>
+          {jobs
+            .filter(
+              (j) => j.mode === "Comparison" && j.queue[0].startsWith("4"),
+            )
+            .map((j) => (
+              <div key={j.id}>
+                <h4>
+                  {j.queue[0]} / Seed {j.seed} / {j.status}
+                </h4>
+                {j.results.map((r) => (
+                  <p key={r.composition}>
+                    {j.compositions.find((c) => c.id === r.composition)?.name} /{" "}
+                    {pct(r.success)} success / {pct(r.survival)} survival /{" "}
+                    {r.arbitration?.switches} switches /{" "}
+                    {r.arbitration?.inferenceMs.toFixed(1)} ms inference
+                  </p>
+                ))}
+                {j.queue[0].startsWith("4B") &&
+                  j.status === "completed" &&
+                  j.compositions.map(
+                    (c) =>
+                      c.arbitration?.model && (
+                        <button
+                          key={c.id}
+                          onClick={() =>
+                            act(
+                              "/models/" + c.arbitration!.model + "/promote",
+                              { comparison: j.id },
+                            )
+                          }
+                        >
+                          Promote {short(c.arbitration.model)}
+                        </button>
+                      ),
+                  )}
+              </div>
+            ))}
+        </section>
+      )}
       {tab === "History" && (
         <section className={s.card}>
           <h3>Curriculum runs</h3>
           {!jobs.length && <p>No recorded runs.</p>}
-          {jobs.map((r) => (
-            <div key={r.id} className={s.row}>
-              <div>
-                <strong>
-                  {r.mode} · {r.queue[0]} · {r.status}
-                </strong>
-                <p>
-                  {new Date(r.created).toLocaleString()} ·{" "}
-                  {r.compositions.map((c) => c.name).join(" / ")}
-                </p>
+          {jobs
+            .filter((r) => r.queue[0].startsWith(phase4 ? "4" : "9"))
+            .map((r) => (
+              <div key={r.id} className={s.row}>
+                <div>
+                  <strong>
+                    {r.mode} · {r.queue[0]} · {r.status}
+                  </strong>
+                  <p>
+                    {new Date(r.created).toLocaleString()} ·{" "}
+                    {r.compositions.map((c) => c.name).join(" / ")}
+                  </p>
+                </div>
+                <button
+                  onClick={() => {
+                    select(r.id);
+                    show("Results");
+                  }}
+                >
+                  Results
+                </button>
+                <button
+                  onClick={() => {
+                    select(r.id);
+                    show("Diagnostics");
+                  }}
+                >
+                  Inspect
+                </button>
               </div>
-              <button
-                onClick={() => {
-                  select(r.id);
-                  show("Results");
-                }}
-              >
-                Results
-              </button>
-              <button
-                onClick={() => {
-                  select(r.id);
-                  show("Diagnostics");
-                }}
-              >
-                Inspect
-              </button>
-            </div>
-          ))}
+            ))}
         </section>
       )}
       {["Live", "Results", "Diagnostics"].includes(tab) &&
@@ -753,6 +1057,62 @@ export function CurriculumWorkspace({
                 {current.agents} agents · Seed {current.seed} ·{" "}
                 {current.compositions.map((c) => c.name).join(" vs ")}
               </p>
+              {current.mode === "Full Curriculum" && (
+                <p>
+                  Queue · {Math.min(current.cursor + 1, current.queue.length)} /{" "}
+                  {current.queue.length} including regression checks
+                </p>
+              )}
+              {history.map(
+                (r, i) =>
+                  r.arbitration && (
+                    <p key={i}>
+                      {r.lesson} / Precedence {pct(r.arbitration.precedence)} /
+                      Resumed {pct(r.arbitration.resumption)} / p95{" "}
+                      {r.arbitration.p95} ticks / slowest handover{" "}
+                      {r.arbitration.maxResponseMs.toFixed(1)} ms /{" "}
+                      {r.arbitration.calls} calls / {r.arbitration.switches}{" "}
+                      switches / {r.arbitration.overrides} overrides
+                    </p>
+                  ),
+              )}
+              {tab === "Live" && decisions[0]?.arbitration && (
+                <div className={s.grid}>
+                  {Array.from(new Set(decisions.map((d) => d.agent))).map(
+                    (agent) => {
+                      const entry = decisions.find((d) => d.agent === agent)!,
+                        a = entry.arbitration;
+                      return (
+                        a && (
+                          <div key={agent} className={s.card}>
+                            <strong>
+                              {agent} / {entry.network}
+                            </strong>
+                            <h3>
+                              {a.executed} / {a.state.goal}
+                            </h3>
+                            <p>
+                              {a.decision.reason} / {a.transition} /{" "}
+                              {a.stack.length} suspended
+                            </p>
+                            <p>
+                              Health {a.state.health} / Food {a.state.food} /
+                              Air {a.state.air}
+                            </p>
+                            {a.decision.ranking
+                              .filter((c) => c.eligible)
+                              .map((c) => (
+                                <span className={s.pill} key={c.skill}>
+                                  {c.operation} {c.score.toFixed(2)}
+                                </span>
+                              ))}
+                          </div>
+                        )
+                      );
+                    },
+                  )}
+                </div>
+              )}
               {current.reason && <p className={s.problem}>{current.reason}</p>}
               {["blocked", "failed", "interrupted"].includes(
                 current.status,
@@ -798,6 +1158,20 @@ export function CurriculumWorkspace({
                   .map((a) => (
                     <div className={s.row} key={a.id}>
                       <strong>{a.username}</strong>
+                      {a.curriculum && (
+                        <span>
+                          Trial {a.curriculum.episode} · {a.curriculum.network}{" "}
+                          · {a.curriculum.objective} · {a.curriculum.status} (
+                          {a.curriculum.completed}/{a.curriculum.total})
+                        </span>
+                      )}
+                      {a.inventory && (
+                        <small>
+                          {Object.entries(a.inventory)
+                            .map(([item, n]) => n + " × " + item)
+                            .join(", ") || "Empty inventory"}
+                        </small>
+                      )}
                       <span>
                         Health {a.health} · Food {a.food}
                       </span>
@@ -828,11 +1202,21 @@ export function CurriculumWorkspace({
                       <span>
                         {pct(v.success)} success · {pct(v.survival)} survival ·{" "}
                         {v.score.toFixed(1)} score
+                        {v.meanMs !== undefined &&
+                          " · " + (v.meanMs / 1000).toFixed(1) + " s average"}
                       </span>
                     </div>
                     <div className={s.bar}>
                       <i style={{ width: v.success + "%" }} />
                     </div>
+                    {Object.entries(v.failures ?? {}).map(
+                      ([network, count]) => (
+                        <small key={network}>
+                          {network} · {count} failed out of {v.trials}{" "}
+                          trials{" "}
+                        </small>
+                      ),
+                    )}
                   </div>
                 ))}
                 <h3>Episodes</h3>
@@ -850,13 +1234,33 @@ export function CurriculumWorkspace({
                 {episodes.map((e, i) => (
                   <div key={i} className={s.row}>
                     <span>
-                      {e.lesson} · Trial {e.episode}
+                      {e.lesson} · {e.agent} · Trial {e.episode} · Seed {e.seed}
                     </span>
                     <span>
                       {e.success ? "Verified" : (e.reason ?? "Failed")} ·{" "}
                       {e.steps} milestones
                     </span>
                     <small>{(e.ms / 1000).toFixed(1)} s</small>
+                    {!e.success && !e.heldOut && e.replaySeed !== undefined && (
+                      <button
+                        onClick={() => {
+                          const l = lessons.find((l) => l.id === e.lesson);
+                          if (!l) return;
+                          choose(e.composition);
+                          setup("Diagnostic", l);
+                          update((v) => ({
+                            ...v,
+                            difficulty: current.difficulty,
+                            seed: e.replaySeed,
+                            trials: 1,
+                            ticks: current.ticks,
+                            agents: current.agents,
+                          }));
+                        }}
+                      >
+                        Configure replay
+                      </button>
+                    )}
                   </div>
                 ))}
                 {pager}
@@ -871,25 +1275,31 @@ export function CurriculumWorkspace({
                   <details key={i}>
                     <summary>
                       {d.lesson} · {d.agent} · Trial {d.episode} · {d.goal} ·{" "}
-                      {d.status}
+                      {d.status}{" "}
+                      {d.prediction !== undefined &&
+                        " · predicted " + pct(d.prediction * 100)}
                     </summary>
                     <p>
                       {d.reason} · {d.calls} calls · {d.inferenceMs.toFixed(1)}{" "}
                       ms inference · {d.ms} ms elapsed
                     </p>
-                    <pre>
-                      {JSON.stringify(
-                        {
-                          target: d.target,
-                          before: d.before,
-                          after: d.after,
-                          health: d.health,
-                          food: d.food,
-                        },
-                        null,
-                        2,
-                      )}
-                    </pre>
+                    {d.arbitration && (
+                      <>
+                        <p>
+                          Suspended tasks{" "}
+                          {d.arbitration.stack
+                            .map((f) => f.goal + " / " + f.skill)
+                            .join(", ") || "None"}
+                        </p>
+                        {d.arbitration.decision.ranking.map((c) => (
+                          <div className={s.line} key={c.skill}>
+                            <strong>{c.operation}</strong>
+                            {c.eligible ? c.score.toFixed(2) : c.reason}
+                          </div>
+                        ))}
+                      </>
+                    )}
+                    <pre>{JSON.stringify(d, null, 2)}</pre>
                     <Link href={href(networkPhase(d.network))}>
                       Open {d.network} training ↗
                     </Link>

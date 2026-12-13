@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import type { Run, RunSpec } from "@mlcraft/core";
 import type { Store } from "./store.js";
+import { reconcileCombat } from "./combat-commit.js";
 
 /** Resume only complete episode-boundary learner state, never partial world state. */
 export function recoverySpec(
@@ -130,6 +131,7 @@ export async function recoverRuns(deps: {
       // Detect a replacement persisted before a crash between admission and intent acknowledgement.
       let replacement = store.continuationOf(source.id);
       if (!replacement) {
+        await reconcileCombat(deps.artifactDir,source,store);
         const checkpoint = JSON.parse(
           await readFile(
             resolve(deps.artifactDir, source.id, "checkpoint.json"),

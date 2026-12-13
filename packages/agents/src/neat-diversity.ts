@@ -34,6 +34,44 @@ export function combatBudget(size: number) {
   };
 }
 
+// Use only previous, completed training results. Partial generations and
+// held-out trials must never change the mix or consume random numbers.
+export function adaptiveCombatBudget(
+  size: number,
+  state: Diversity,
+  stage: string,
+) {
+  const budget = combatBudget(size);
+  const recent = state.history.slice(-3);
+  if (
+    budget.fresh < 2 ||
+    state.stale >= 26 ||
+    recent.length < 3 ||
+    recent.some(
+      (h) =>
+        h.stage !== stage ||
+        h.points.length !== size ||
+        (h.functional ?? 0) < size / 3,
+    )
+  )
+    return budget;
+  const points = recent.flatMap((h) => h.points);
+  const rate = (kind: string) => {
+    const group = points.filter((p) => p.kind === kind);
+    return group.length
+      ? group.reduce((sum, p) => sum + p.wins, 0) / (2 * group.length)
+      : undefined;
+  };
+  const fresh = rate("fresh"),
+    explore = rate("explore");
+  if (fresh !== undefined && explore !== undefined && explore - fresh >= 0.2) {
+    const shift = Math.floor(budget.fresh / 2);
+    budget.fresh -= shift;
+    budget.explore += shift;
+  }
+  return budget;
+}
+
 export function seedFamily(random: () => number) {
   const roll = random();
   const [low, high, minDepth, maxDepth] =
@@ -157,6 +195,7 @@ export function emptyDiversity(): Diversity {
   return { archive: [], history: [], origins: [], stale: 0 };
 }
 type Hooks = {
+  adaptiveCombat?: boolean;
   random: () => number;
   copy: (g: Genome) => Genome;
   fresh: () => Genome;
@@ -182,7 +221,9 @@ export function reproduce(
   stagnation: number,
 ) {
   const size = pop.length,
-    budget = combatBudget(size);
+    budget = hooks.adaptiveCombat
+      ? adaptiveCombatBudget(size, state, stage)
+      : combatBudget(size);
   const ranks = [...pop].sort(compare);
   const slotOf = new Map(pop.map((g, i) => [g, i]));
   const groupOf = new Map(

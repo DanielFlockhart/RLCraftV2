@@ -34,11 +34,17 @@ export function panelArena(
   return arena;
 }
 
-type Task = { panel: CombatPanel; candidate: CombatChampion; episodes: number };
+type Task = {
+  panel: CombatPanel;
+  candidate: CombatChampion;
+  episodes: number;
+  opponent?: CombatChampion;
+};
 export function nextPanel(
   review: CombatReview,
   session: CombatSession,
   gate?: number,
+  retest = false,
 ): Task | undefined {
   const scores = review.scores;
   const current = (slot?: number) => ({ runId: review.source, session, slot });
@@ -76,6 +82,30 @@ export function nextPanel(
       };
     review.regressionDelta =
       rate(find("regression")!) - rate(find("reference")!);
+    if (retest && review.regressionDelta < -0.1 - Number.EPSILON) {
+      if (!find("repeatReference"))
+        return {
+          panel: "repeatReference",
+          candidate: review.prior,
+          episodes: 4,
+        };
+      if (!find("repeatRegression"))
+        return {
+          panel: "repeatRegression",
+          candidate: {
+            ...current(review.selected),
+            session: review.prior.session,
+          },
+          episodes: 4,
+        };
+      review.repeatDelta =
+        rate(find("repeatRegression")!) - rate(find("repeatReference")!);
+    }
+  }
+  for (const [i, opponent] of (review.opponents ?? []).entries()) {
+    const panel = i === 0 ? "league" : "historical";
+    if (!find(panel))
+      return { panel, opponent, candidate: current(), episodes: 4 };
   }
   review.complete = true;
 }

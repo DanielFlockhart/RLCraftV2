@@ -319,8 +319,23 @@ function recordLink(row: Row) {
 }
 const day = 86400000;
 export default function DataScience() {
-  const [tab, setTab] = useState("Overview"),
-    [q, setQ] = useState<Analysis>(() => start("Overview"));
+  const [batch] = useState(() =>
+    typeof window === "undefined"
+      ? null
+      : new URLSearchParams(window.location.search).get("simulation"),
+  );
+  const [tab, setTab] = useState(batch ? "Experiments" : "Overview"),
+    [q, setQ] = useState<Analysis>(() =>
+      batch
+        ? {
+            ...preset("trials"),
+            chart: "bar",
+            x: "model",
+            group: "",
+            filters: { stage: "simulation", plan: batch },
+          }
+        : start("Overview"),
+    );
   const [status, setStatus] = useState<IndexStatus>(),
     [r, setReport] = useState<Report>();
   const [error, setError] = useState(""),

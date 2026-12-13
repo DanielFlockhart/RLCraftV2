@@ -67,13 +67,15 @@ export type MotorSession =
   "M0" | "M1" | "M2" | "M3" | "M4" | "M5" | "M6" | "M7" | "M8";
 export type CombatSession = import("./combat.js").CombatSession;
 export type InteractionSession = import("./interaction.js").InteractionSession;
-export type CombatPanel = "screen" | "confirmA" | "confirmB" | "reference" | "regression";
+export type CombatPanel = "screen" | "confirmA" | "confirmB" | "reference" | "regression"
+  | "repeatReference" | "repeatRegression" | "league" | "historical";
 export interface CombatChampion {
   runId: string;
   slot?: number;
   session: CombatSession;
 }
 export interface CombatPanelScore {
+  draws?: number;
   panel: CombatPanel;
   runId: string;
   slot?: number;
@@ -82,6 +84,8 @@ export interface CombatPanelScore {
   layouts: number;
 }
 export interface CombatReview {
+  repeatDelta?: number;
+  opponents?: CombatChampion[];
   source: string;
   round: number;
   candidates: number[];
@@ -120,6 +124,15 @@ export interface CombatFullRunStage {
   lastWinRate?: number;
 }
 export interface CombatFullRun {
+  retention?: Partial<Record<CombatSession, {
+    round: number; delta: number; repeat?: number; practice: boolean; reference: CombatChampion;
+  }>>;
+  league?: {
+    players: Record<string, CombatChampion & {rating: number; wins: number; draws: number; losses: number}>;
+    results: {runId: string; session: CombatSession; challenger: string; opponent: string;
+      wins: number; draws: number; losses: number; change: number}[];
+  };
+  recovery?: {runId: string; episode: number; message: string};
   id: string;
   /** The entire numbered catalog, or the legacy melee curriculum when omitted. */
   curriculum?: "catalog";
@@ -210,6 +223,10 @@ export interface InteractionFullRun {
 }
 export type Component = "pipeline" | "environment" | "evaluation";
 export interface RunSpec {
+  /** Internal frozen evaluation. Never admitted by the general run schema. */
+  simulation?: import("./simulation.js").SimulationTag;
+  /** Phase 12 uses only the time to a verified full-game finish. */
+  speedrun?: boolean;
   curriculum?: import("./curriculum.js").Assignment;
   skill?: import("./phase3.js").SkillSession;
   /** Phase 3B shares the transferable motor population and controls. */
@@ -239,6 +256,8 @@ export interface RunSpec {
   combatCandidate?: number;
   combatPanel?: CombatPanel;
   combatRecall?: CombatChampion;
+  combatOpponent?: CombatChampion;
+  combatPractice?: {session: CombatSession; fromGeneration: number};
   combatMirroredFrom?: number;
   combatBaseline?: boolean;
   combatObjective?: "defeat" | "defend" | "retreat";
@@ -345,6 +364,8 @@ export interface ArenaBlueprint {
   }[];
 }
 export interface ArenaSpec {
+  /** Internal, applied only to managed curriculum arenas after schema validation. */
+  curriculumDimension?: "nether" | "end";
   blueprint: ArenaBlueprint;
   origin: ArenaPoint;
   layout: "individual" | "shared" | "paired";
@@ -380,7 +401,7 @@ export const DEFAULT_ARENA_SPEC: ArenaSpec = {
   resetEachEpisode: true,
 };
 export interface AgentSetup {
-  items: { slot: number; item: string; count: number }[];
+  items: { remainingUses?: number; slot: number; item: string; count: number }[];
   clearInventory: boolean;
   resetVitals: boolean;
   health: number;
@@ -457,6 +478,7 @@ export function effectiveStepMs(
   return Math.max(spec.mode === "minecraft" ? 50 : 1, spec.tickMs / speed);
 }
 export interface TrainingTiming {
+  speedrun?: import("./speedrun.js").SpeedrunClock;
   sampledAt: number;
   totalElapsedMs: number;
   generationElapsedMs: number;
@@ -502,6 +524,15 @@ export interface WorldCatalog {
   reason?: string;
 }
 export interface AgentState {
+  curriculum?: {
+    episode: number;
+    lesson: string;
+    network: string;
+    objective: string;
+    completed: number;
+    total: number;
+    status: string;
+  };
   id: string;
   runId: string;
   username: string;
@@ -579,6 +610,9 @@ export interface Metric {
     scenarioIndex?: number;
     duel?: boolean;
     draws?: number;
+    league?: {wins: number; draws: number; losses: number; seat: number};
+    rehearsal?: boolean;
+    targeting?: {switches: number; replacements: number; secondHits: number; delaySteps: number};
     duelMatchmaking?: "population" | "batch";
     panel?: CombatPanel;
     mirrored?: boolean;
@@ -600,6 +634,8 @@ export interface Metric {
     partialClears?: number;
   };
   interaction?: {
+    travel?: Record<string,number>;
+    mining?: Record<string,number|string>;
     trials: number;
     successes: number;
     successRate: number;
@@ -805,7 +841,7 @@ export interface CombatSwings {
   aim: number;
   range: number;
 }
-export type CombatArenaOperation = "release" | number | `tick:${number}` | `stream:${number}:${string}`;
+export type CombatArenaOperation = `event:${number}:${import("./arbitration.js").Hazard|"safe"}` | "release" | number | `tick:${number}` | `stream:${number}:${string}`;
 export type CombatArenaSnapshot = {
   cells: { alive: number; kills: number; damage: number }[];
   serverTick?: number;
@@ -830,6 +866,8 @@ export interface CombatTrialTiming {
 }
 export interface Action {
   operation?: import("./phase3.js").Operation;
+  miningSlot?: number;
+  cancelDig?: boolean;
   controls?: Partial<
     Record<
       "forward" | "back" | "left" | "right" | "jump" | "sprint" | "sneak",
@@ -892,6 +930,7 @@ export interface TerrainFrame {
   heights: number[];
 }
 export interface Environment {
+  createSurvivalPolicy?(agent: import("./simulation.js").SimulationSource, root: string): Policy;
   terrain?(layer: TerrainLayer): Promise<TerrainFrame | undefined>;
   /** Execute a requested Phase 3C skill through normal client controls. */
   createSkillTrial?(fixture: import("./phase3.js").SkillFixture, index: number): Promise<import("./phase3.js").SkillTrial>;

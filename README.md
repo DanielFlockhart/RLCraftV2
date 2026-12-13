@@ -18,6 +18,12 @@ Open **http://127.0.0.1:3000**. The control service listens at **127.0.0.1:4100*
 
 For a production dashboard build: `npm run build`, then `npm start`. Scripts work on Windows, Linux and macOS. Set `DASHBOARD_PORT` and `CONTROL_PORT` in `.env` if needed.
 
+See [Phase 4 skill arbitration](docs/arbitration.md) for specialist readiness, practice, selector training and interruption tests.
+
+Use [Simulate](docs/simulate.md) to play full Minecraft survival runs with saved agents or a randomly initialized agent. Its dedicated local server lets training continue during simulations.
+
+See [Phase 9 curriculum integration](docs/curriculum.md) for lesson setup, frozen model selection, evaluation gates and current coverage.
+
 ## Minecraft server
 
 ```powershell

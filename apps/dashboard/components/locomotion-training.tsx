@@ -7,6 +7,7 @@ import {
   type LocomotionFullRun,
 } from "../../../packages/core/src/locomotion";
 import { motorTrialPlan } from "../../../packages/core/src/motor";
+import { PopulationFitnessChart } from "./neat-stage-fitness";
 import { NeatTrainingCharts, neatChartSeries } from "./neat-training-charts";
 
 type Trial = {
@@ -25,6 +26,7 @@ type Trial = {
   failures: Record<string, number>;
 };
 type Evolution = {
+  generationMeanFitness?: number;
   generation: number;
   generationBestFitness: number;
   species: number;
@@ -651,6 +653,9 @@ export function LocomotionTraining({
                   Continue checkpoint for {allGenerations} generations
                 </button>
               )}
+            {selected.spec.component === "pipeline" && (
+              <PopulationFitnessChart generations={evolutions} complete={!active.has(selected.status)} />
+            )}
             <NeatTrainingCharts
               outcome={{
                 name: "success",

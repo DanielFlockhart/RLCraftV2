@@ -36,7 +36,7 @@ type RankedGenome = Omit<CombatArchitecture, "nodes" | "connections" | "pathDept
 const compare = (a: RankedGenome, b: RankedGenome) => b.wins - a.wins || b.fitness - a.fitness;
 
 export function summarizeCombatArchitectures(checkpoint: CombatCheckpoint) {
-  if (checkpoint.kind !== "neat-rl" || !/^(?:[CLAM]\d+|3[A-L]\.\d+\/[1-4])$/.test(checkpoint.session) ||
+  if (checkpoint.kind !== "neat-rl" || !/^(?:[CLAM]\d+|3[A-L]\.\d+\/[1-4]|3[A-L] general\/(?:\d+|mixed))$/.test(checkpoint.session) ||
     !Array.isArray(checkpoint.inputs) || !Array.isArray(checkpoint.outputs) ||
     !Array.isArray(checkpoint.population)) return null;
   const { inputs, outputs, population, generation, episode, champion, resumeState } = checkpoint;

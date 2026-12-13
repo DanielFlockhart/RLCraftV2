@@ -87,6 +87,15 @@ const flow: Track[][] = [
   ],
   [
     {
+      title: "Skill arbitration",
+      phase: "4",
+      icon: Workflow,
+      tone: "amber",
+      steps: [["phase4a"], ["phase4b"], ["phase4c"]],
+    },
+  ],
+  [
+    {
       title: "Player skills",
       phase: "3",
       icon: Waypoints,
@@ -109,18 +118,14 @@ const flow: Track[][] = [
       ],
     },
   ],
-  [
-    {
-      title: "Skill arbitration",
-      phase: "4",
-      icon: Workflow,
-      tone: "amber",
-      steps: [["phase4a"], ["phase4b"], ["phase4c"]],
-    },
-  ],
 ];
 
-const loopSteps = new Set<TrainingStageId>(["phase9", "phase10", "phase11"]);
+const loopSteps = new Set<TrainingStageId>([
+  "phase9",
+  "phase10",
+  "phase11",
+  "phase12",
+]);
 
 const memoryTitle = "Memory & planning";
 const memoryPhases = [
@@ -193,7 +198,8 @@ function StageNode({
   onInspect,
   previewLive,
   combatHistory,
-}: MapProps & { stage: Stage }) {
+  children,
+}: MapProps & { stage: Stage; children?: ReactNode }) {
   const progress = isTrainer(stage.id) ? progressFor(stage.id) : undefined;
   const metric = progress?.metric;
   const name = isTrainer(stage.id)
@@ -276,6 +282,7 @@ function StageNode({
       >
         <Info size={15} />
       </button>
+      {children}
     </div>
   );
 }
@@ -290,6 +297,12 @@ function TrainingLoop({
 }) {
   if (!stages.length) return children;
   const groups = stages.filter((s) => s.phase === 9 && s.id !== "phase9");
+  const partners = stages.filter(
+    (s) => loopSteps.has(s.id) && s.id !== "phase11",
+  );
+  const detector = stages.find((s) => s.id === "phase11");
+  const linked = !!detector && partners.length > 0;
+  const showLearningPath = partners.some((stage) => stage.id === "phase10");
   const complete =
     stages.filter((s) => loopSteps.has(s.id)).length === loopSteps.size;
   return (
@@ -305,10 +318,10 @@ function TrainingLoop({
         </h2>
         {children ? (
           <a href="#training-steps">
-            Phases 9–11 <ArrowDown size={13} />
+            Phases 9–12 <ArrowDown size={13} />
           </a>
         ) : (
-          <span>Phases 9–11</span>
+          <span>Phases 9–12</span>
         )}
         {complete && children && (
           <ArrowLeft
@@ -320,33 +333,54 @@ function TrainingLoop({
       </header>
       {children}
       <div id="training-steps" className={styles.cycle}>
-        {stages.some((s) => s.phase === 9) && (
-          <section
-            className={styles.integration}
-            aria-label="Curriculum integration"
-          >
-            {stages
-              .filter((s) => s.id === "phase9")
-              .map((stage) => (
-                <StageNode key={stage.id} {...props} stage={stage} />
-              ))}
-            {groups.length > 0 && (
-              <div className={styles.lessonGrid}>
-                {groups.map((stage) => (
-                  <StageNode key={stage.id} {...props} stage={stage} />
-                ))}
-              </div>
-            )}
-          </section>
-        )}
-        {stages
-          .filter((s) => s.phase !== 9)
-          .map((stage) => (
-            <div className={styles.cycleStep} key={stage.id}>
-              {complete && <ArrowDown size={18} aria-hidden="true" />}
-              <StageNode {...props} stage={stage} />
+        <div
+          className={styles.trainingPath}
+          data-feedback={linked}
+          style={
+            linked
+              ? { gridTemplateRows: "repeat(" + partners.length + ", auto)" }
+              : undefined
+          }
+        >
+          {partners.map((stage, index) => (
+            <div
+              key={stage.id}
+              className={styles.cycleStep}
+              data-phase={stage.phase}
+            >
+              {index > 0 && showLearningPath && (
+                <ArrowDown size={18} aria-hidden="true" />
+              )}
+              <StageNode {...props} stage={stage}>
+                {stage.id === "phase9" && groups.length > 0 && (
+                  <section
+                    className={styles.lessonGrid}
+                    aria-label="Curriculum stages"
+                  >
+                    {groups.map((group) => (
+                      <StageNode key={group.id} {...props} stage={group} />
+                    ))}
+                  </section>
+                )}
+              </StageNode>
+              {linked && (
+                <span
+                  className={styles.feedbackLink}
+                  role="img"
+                  aria-label={
+                    stage.name +
+                    " sends performance data to sticking point detection and receives retraining recommendations"
+                  }
+                />
+              )}
             </div>
           ))}
+          {detector && (
+            <div className={styles.detection}>
+              <StageNode {...props} stage={detector} />
+            </div>
+          )}
+        </div>
       </div>
       {complete && children && (
         <div className={styles.returnPath}>
@@ -404,6 +438,11 @@ export function ArchitectureMap(props: MapProps) {
   const [search, setSearch] = useState("");
   const query = search.trim().toLowerCase();
   const filtered = filter !== "All" || !!query;
+  const showSimulate =
+    filter !== "Planned" &&
+    "simulate survival complete minecraft trained random agents".includes(
+      query,
+    );
   function matches(stage: Stage, title: string) {
     if (filter !== "All" && available(stage) !== (filter === "Available"))
       return false;
@@ -439,6 +478,13 @@ export function ArchitectureMap(props: MapProps) {
           stage.description,
       ),
   );
+  // Keep matching lessons inside their parent, even for a lesson-only search.
+  if (
+    training.some((stage) => stage.phase === 9) &&
+    !training.some((stage) => stage.id === "phase9")
+  ) {
+    training.unshift(trainingStages.find((stage) => stage.id === "phase9")!);
+  }
   const visible = flow
     .map((level) =>
       level
@@ -456,6 +502,9 @@ export function ArchitectureMap(props: MapProps) {
         .filter((track) => track.steps.length),
     )
     .filter((level) => level.length);
+  const memoryLevel = visible.find((level) =>
+    level.some(({ phase }) => phase === "1" || phase === "2"),
+  );
   return (
     <div className={styles.page}>
       <header className={styles.heading}>
@@ -503,7 +552,10 @@ export function ArchitectureMap(props: MapProps) {
           )}
         </div>
       </div>
-      {!visible.length && !memory.length && !training.length ? (
+      {!visible.length &&
+      !memory.length &&
+      !training.length &&
+      !showSimulate ? (
         <p className={styles.empty}>
           No matching components.{" "}
           <button
@@ -518,27 +570,18 @@ export function ArchitectureMap(props: MapProps) {
       ) : (
         <TrainingLoop stages={training} {...props}>
           {(!!visible.length || !!memory.length) && (
-            <div
-              className={styles.flow}
-              data-filtered={filtered}
-              data-linked={visible.length > 0 && memory.length > 0}
-            >
+            <div className={styles.flow} data-filtered={filtered}>
               {visible.length > 0 && (
                 <div className={styles.levels}>
                   {visible.map((level, index) => (
                     <div
                       key={level[0].phase}
                       className={styles.level}
-                      data-parallel={level.length > 1}
+                      data-parallel={
+                        level.length > 1 ||
+                        (level === memoryLevel && memory.length > 0)
+                      }
                     >
-                      {!filtered &&
-                        (level[0].phase === "1" || level[0].phase === "3") && (
-                          <span
-                            className={styles.bridge}
-                            data-feedback={level[0].phase === "3"}
-                            aria-hidden="true"
-                          />
-                        )}
                       {index > 0 && !filtered && (
                         <Connection
                           from={visible[index - 1].length}
@@ -583,16 +626,26 @@ export function ArchitectureMap(props: MapProps) {
                           </section>
                         ),
                       )}
+                      {level === memoryLevel && memory.length > 0 && (
+                        <MemoryPlanning groups={memory} {...props} />
+                      )}
                     </div>
                   ))}
                 </div>
               )}
-              {memory.length > 0 && (
+              {!memoryLevel && memory.length > 0 && (
                 <MemoryPlanning groups={memory} {...props} />
               )}
             </div>
           )}
         </TrainingLoop>
+      )}
+      {showSimulate && (
+        <Link className={styles.simulate} href="/?view=training&stage=simulate">
+          <MinecraftIcon name="ender_eye" size={25} />
+          <strong>Simulate</strong>
+          <ArrowUpRight size={17} />
+        </Link>
       )}
     </div>
   );

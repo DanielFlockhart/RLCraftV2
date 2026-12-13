@@ -69,7 +69,7 @@ export function receiveServerProgress(store: Store, line: string) {
   if (agents.length !== 1) return false;
   const agent = agents[0];
   const run = store.getRun(agent.runId);
-  if (!run || run.spec.mode !== "minecraft") return false;
+  if (!run || run.spec.mode !== "minecraft" || run.spec.simulation) return false;
   return store.saveProgress({
     runId: run.id,
     agentId: agent.id,

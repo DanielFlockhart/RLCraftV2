@@ -680,12 +680,13 @@ export abstract class NeatPopulation<Behavior> {
     }
     if (this.evolutionVersion === 3) {
       const result = reproduce(this.genomes, groups, this.lineages, elite, completedGeneration,
-        this.diversity, (this.spec.combat ?? this.spec.skill?.network ?? this.spec.locomotion ?? this.spec.interaction ?? this.spec.motor ?? this.spec.stage) + (this.spec.combatDuel ? " duel" : ""),
+        this.diversity, (this.spec.skill ? (this.spec.skill.generalist?"general/":"")+this.spec.skill.network + "/" + (this.spec.skill.mixed?"mixed":this.spec.skill.step) : this.spec.combat ?? this.spec.locomotion ?? this.spec.interaction ?? this.spec.motor ?? this.spec.stage) + (this.spec.combatDuel ? " duel" : ""),
         {
           random: () => this.random(), copy: g => this.copy(g), fresh: () => this.initial(),
           compatible: (a,b) => this.distance(weightsOf(a),weightsOf(b)) <= this.compatibilityThreshold * 1.15,
           behavior: i => this.signature(this.trainingBehaviors.get(i) ?? []),
           recall: this.recall,
+          adaptiveCombat: this.spec.stage === "pvp" || this.spec.stage === "skill",
           breed: (a,b,rates) => {
             if (rates === standardRates && this.random() < 0.2) {
               const child = this.copy(a);

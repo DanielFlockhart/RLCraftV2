@@ -251,16 +251,17 @@ export class Scheduler {
     private naturalSpawn?: (username: string, radius: number) => void,
     private naturalTarget?: (requestId: string, username: string, target: import("@mlcraft/core").ArenaPoint) => Promise<import("@mlcraft/core").ArenaPoint>,
     private canLaunch: (run: Run) => boolean = () => true,
+    private pool: "training" | "simulation" = "training",
   ) {}
   capacity() {
     return {
       activeRuns: this.workers.size,
-      maxRuns: config.MAX_CONCURRENT_RUNS,
+      maxRuns: this.pool === "simulation" ? 1 : config.MAX_CONCURRENT_RUNS,
       activeAgents: [...this.workers.keys()].reduce(
         (n, id) => n + (this.store.getRun(id)?.spec.agents ?? 0),
         0,
       ),
-      maxAgents: config.MAX_AGENTS,
+      maxAgents: this.pool === "simulation" ? 1 : config.MAX_AGENTS,
     };
   }
   hasMinecraftWorkers() {
@@ -269,6 +270,11 @@ export class Scheduler {
     );
   }
   enqueue(spec: RunSpec, world?: WorldRunContext, backend?: BackendSnapshot) {
+    if (Boolean(spec.simulation) !== (this.pool === "simulation"))
+      throw Error("Run assigned to the wrong scheduler");
+    if (spec.simulation && (spec.agents !== 1 || spec.mode !== "minecraft" ||
+        spec.stage !== "survival" || spec.component !== "evaluation" || !world))
+      throw Error("Simulate requires one survival player in a dedicated world");
     if (
       (backend?.descriptor.id ?? spec.backend) === "fabric" &&
       spec.agents > config.MAX_RENDER_CLIENTS
@@ -278,7 +284,7 @@ export class Scheduler {
       );
     if (spec.agents > config.MAX_AGENTS)
       throw new Error(`Agent count exceeds capacity ${config.MAX_AGENTS}`);
-    if (this.store.queued().length >= 100)
+    if (this.store.queued(this.pool).length >= 100)
       throw new Error("Queue is full (100 runs)");
     const now = new Date().toISOString();
     const run: Run = {
@@ -321,7 +327,7 @@ export class Scheduler {
   }
   pump() {
     if (this.closing) return;
-    for (const run of this.store.queued()) {
+    for (const run of this.store.queued(this.pool)) {
       if (!this.canLaunch(run)) continue;
       const cap = this.capacity();
       if (cap.activeRuns >= cap.maxRuns) break;
@@ -541,16 +547,16 @@ export class Scheduler {
             }
             Promise.resolve()
               .then(() => {
-                const submitted = run.spec.continuous && message.setup
+                const submitted = (run.spec.stage==="skill" || run.spec.continuous || run.spec.combatPractice) && message.setup
                   ? agentSetupSchema.parse(message.setup)
                   : undefined;
-                const arena = run.spec.stage === "pvp" ? activeArena : run.spec.arena;
+                const arena = run.spec.stage === "pvp" || run.spec.stage==="skill" || run.spec.curriculum ? activeArena : run.spec.arena;
                 const managed = {
                   ...(submitted ?? run.spec.setup ?? DEFAULT_AGENT_SETUP),
                   ...(arena ? { spawn: arenaSpawn(arena, Number(suffix)) } : {}),
                 };
                 return this.setupAgent!(message.requestId, message.username,
-                  submitted && run.spec.stage !== "pvp" ? submitted : managed);
+                  submitted && run.spec.stage !== "pvp" && run.spec.stage!=="skill" ? submitted : managed);
               })
               .then(
                 () => result(),
@@ -597,7 +603,7 @@ export class Scheduler {
           case "game-progress": {
             const record = progressRecordSchema.safeParse(message.record);
             if (
-              current.spec.mode === "minecraft" &&
+              !current.spec.simulation && current.spec.mode === "minecraft" &&
               record.success &&
               ownsProgress(run.id, current.spec.agents, record.data)
             )
@@ -607,7 +613,7 @@ export class Scheduler {
           case "progress-tracker": {
             const agent = progressAgentSchema.safeParse(message.agent);
             if (
-              current.spec.mode === "minecraft" &&
+              !current.spec.simulation && current.spec.mode === "minecraft" &&
               agent.success &&
               ownsProgress(run.id, current.spec.agents, agent.data)
             )
@@ -650,7 +656,7 @@ export class Scheduler {
             break;
           case "done":
             this.update(run.id, { status: "completed", progress: 1 });
-            this.log(run.id, "Run completed; checkpoint saved");
+            this.log(run.id, run.spec.simulation ? "Survival attempt finished" : "Run completed; checkpoint saved");
             this.kills.set(
               run.id,
               setTimeout(() => child.kill("SIGKILL"), 5000),
@@ -722,7 +728,8 @@ export class Scheduler {
   }
   action(id: string, action: "pause" | "resume" | "cancel") {
     const run = this.store.getRun(id);
-    if (!run) throw new Error("Run not found");
+    if (!run || Boolean(run.spec.simulation) !== (this.pool === "simulation"))
+      throw new Error("Run not found");
     const child = this.workers.get(id);
     if (action === "cancel") {
       if (!["queued", "running", "paused", "pausing"].includes(run.status))
@@ -761,7 +768,8 @@ export class Scheduler {
   }
   async playback(id: string, command: PlaybackCommand) {
     const run = this.store.getRun(id);
-    if (!run) throw new Error("Run not found");
+    if (!run || Boolean(run.spec.simulation) !== (this.pool === "simulation"))
+      throw new Error("Run not found");
     if (!["queued", "running", "paused"].includes(run.status))
       throw new Error(`Cannot change playback of a ${run.status} run`);
     if ([...this.playbackRequests.values()].some((r) => r.runId === id))

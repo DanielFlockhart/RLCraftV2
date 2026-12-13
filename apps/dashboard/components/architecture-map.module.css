@@ -1,3 +1,7 @@
+:global(.content):has(> .page) {
+  max-width: none;
+  padding-inline: 18px;
+}
 .page {
   container: architecture / inline-size;
   --subtle: #a0b5a9;
@@ -102,12 +106,28 @@
   color: #98ada1;
 }
 
+.simulate {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 18px 22px;
+  margin: 24px auto 0;
+  border: 1px solid #365647;
+  background: #12251d;
+  border-radius: 14px;
+  color: var(--green);
+}
+.simulate:hover {
+  border-color: var(--green);
+}
+.simulate svg {
+  margin-left: auto;
+}
 .training {
   --tone: #96c9fb;
   --path: #669dca;
   --inset: clamp(12px, 1.5cqw, 22px);
   position: relative;
-  max-width: 1380px;
   margin: 24px auto 0;
   border: 1px solid #294454;
   border-radius: 16px;
@@ -161,35 +181,111 @@
   padding-block: 18px;
   border-top: 1px solid #294454;
 }
-.integration {
-  display: grid;
-  gap: 12px;
-  border: 1px solid #345369;
-  padding: 12px;
-  background: #0f1d25;
-  border-radius: 12px;
+.cycleStep[data-phase="9"] > .node > .link {
+  height: auto;
 }
 .lessonGrid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  display: flex;
+  flex-wrap: wrap;
   gap: 10px;
+  margin: 0 12px 12px;
+  border-top: 1px solid #345369;
+  padding-top: 12px;
 }
-@container (max-width:610px) {
-  .lessonGrid {
-    grid-template-columns: minmax(0, 1fr);
-  }
+.cycle .lessonGrid .node[data-status] {
+  flex: 1 1 min(100%, 246px);
+  background: #0d1a22;
 }
-.cycleStep {
-  justify-self: center;
-  width: min(100%, 480px);
+.trainingPath {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 8px;
+  row-gap: 34px;
+}
+.trainingPath[data-feedback="true"] {
+  --connector: clamp(34px, 5cqw, 68px);
+  grid-template-columns: minmax(0, 1fr) clamp(192px, 23%, 302px);
+  column-gap: var(--connector);
+}
+.cycleStep {
+  position: relative;
+  grid-column: 1;
+  display: grid;
   min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
 }
 .cycleStep > svg {
+  position: absolute;
+  top: -26px;
   justify-self: center;
   color: var(--tone);
+}
+.trainingPath[data-feedback="true"] .detection {
+  grid-column: 2;
+  grid-row: 1 / -1;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+.detection .link {
+  display: grid;
+  align-content: center;
+}
+.feedbackLink {
+  position: absolute;
+  left: calc(100% + 5px);
+  top: 50%;
+  width: calc(var(--connector) - 10px);
+  height: 2px;
+  background: var(--path);
+  color: var(--tone);
+}
+.feedbackLink::before,
+.feedbackLink::after {
+  content: "";
+  position: absolute;
+  top: -3px;
+  width: 8px;
+  height: 8px;
+  border-top: 2px solid;
+  border-left: 2px solid;
+  transform: rotate(-45deg);
+}
+.feedbackLink::after {
+  right: 0;
+  transform: rotate(135deg);
+}
+@container component (min-width: 236px) {
+  .detection .node[data-status] .inspect {
+    top: 50%;
+    transform: translateY(-50%);
+  }
+}
+@container component (max-width: 110px) {
+  .detection .title > svg:last-child {
+    margin-right: 0;
+  }
+}
+@container (max-width: 739px) {
+  .trainingPath[data-feedback="true"] {
+    grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+  }
+  .trainingPath[data-feedback="true"] .cycleStep[data-phase="9"] {
+    grid-column: 1 / -1;
+    grid-row: 1;
+  }
+  .trainingPath[data-feedback="true"]:has(.cycleStep[data-phase="9"])
+    .detection {
+    grid-row: 2 / -1;
+  }
+  .trainingPath .cycleStep[data-phase="9"] + .detection {
+    grid-column: 1 / -1;
+  }
+  .trainingPath[data-feedback="true"] .cycleStep[data-phase="9"] .feedbackLink {
+    width: 24px;
+    left: auto;
+    right: calc((100% - var(--connector)) / 4.5 - 12px);
+    top: calc(100% + 16px);
+    transform: rotate(90deg);
+  }
 }
 .cycle .node[data-status] {
   background: #12212b;
@@ -251,7 +347,6 @@
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   row-gap: 24px;
-  max-width: 1320px;
   margin: 26px auto 0;
 }
 .levels {
@@ -403,9 +498,15 @@
   padding-block: 10px;
 }
 .memory {
+  display: grid;
+  grid-template-columns: repeat(
+    auto-fit,
+    minmax(min(100%, max(112px, calc((100% - 30px) / 4))), 1fr)
+  );
+  column-gap: 10px;
   scroll-margin-top: 24px;
   container-type: inline-size;
-  align-self: start;
+  align-content: start;
   border-color: #463e5e;
   background: #161920;
 }
@@ -413,6 +514,7 @@
   border-color: var(--tone);
 }
 .memory h2 {
+  grid-column: 1 / -1;
   margin-bottom: 0;
   border-color: #393648;
   background: linear-gradient(100deg, var(--shade), #191b25);
@@ -462,47 +564,27 @@
 .memoryPhase .detail {
   color: #bfc3d6;
 }
-.bridge {
-  display: var(--bridge-display, none);
-  position: absolute;
-  right: 100%;
-  top: 65px;
-  width: var(--bridge);
-  color: #b9a7f0;
-  border-top: 2px dashed;
-  pointer-events: none;
-}
-.bridge::after {
-  content: "";
-  position: absolute;
-  width: 9px;
-  height: 9px;
-  top: -5.5px;
-  right: 3px;
-  border-top: 2px solid;
-  border-right: 2px solid;
-  transform: rotate(45deg);
-}
-.bridge[data-feedback="true"]::after {
-  left: 3px;
-  transform: rotate(-135deg);
-}
-/* The left column participates throughout the loop. The two arrows
-   are anchored to the goal and skill headings in the right column. */
-@container (min-width: 700px) {
-  .flow[data-linked="true"] {
-    --bridge-display: block;
-    --bridge: 34px;
-    column-gap: var(--bridge);
-    grid-template-columns: clamp(278px, 31%, 370px) minmax(0, 1fr);
+/* Keep the outer tracks centred under the fork and above the merge. */
+@container (min-width: 1080px) {
+  .level:has([data-phase="1"]):has([data-phase="2"]):has(.memory) {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) minmax(0, 1fr);
   }
-  .flow[data-linked="true"] .levels {
-    grid-column: 2;
-    grid-row: 1;
+  .level:has([data-phase="1"]):has(.memory) > [data-phase="2"] {
+    order: 1;
   }
-  .flow[data-linked="true"] .memory {
-    grid-column: 1;
-    grid-row: 1;
+  .level:has(> .memory) > .connector,
+  .level:has(> .memory) + .level > .connector {
+    width: calc(75% + var(--gap) / 2);
+  }
+  .level:has(> .memory) > .connector::after,
+  .level:has(> .memory) + .level > .connector::after {
+    inset-block: 0;
+  }
+}
+@container (min-width: 701px) and (max-width: 1079px) {
+  .level:has([data-phase="1"]):has([data-phase="2"]) > .memory {
+    grid-column: 1 / -1;
+    margin-top: var(--gap);
   }
 }
 @container (max-width: 549px) {
@@ -532,27 +614,22 @@
     top: 2px;
   }
 }
-@container (min-width: 550px) {
-  .memoryPhase .node {
-    flex-basis: calc((100% - 10px) / 2);
-  }
-}
-@container (min-width: 840px) {
-  .memoryPhase .node {
-    flex-basis: calc((100% - 20px) / 3);
-  }
-}
-@container (min-width: 1080px) {
+@container (min-width: 260px) {
   .memoryPhase {
-    grid-template-columns: 210px minmax(0, 1fr);
-    gap: 20px;
+    min-width: 0;
+    overflow-wrap: anywhere;
+    align-content: start;
   }
   .memoryPhase h3 {
     display: grid;
-    gap: 5px;
+    gap: 4px;
+    font-size: 14px;
+    min-height: 60px;
+    align-content: start;
   }
-  .memoryPhase header {
-    padding: 5px 0 0 4px;
+  .memoryPhase + .memoryPhase {
+    margin-top: 0;
+    border: 0;
   }
 }
 @container (min-width: 701px) and (max-width: 1100px) {
@@ -725,9 +802,6 @@
   }
 }
 @container (max-width: 700px) {
-  .bridge {
-    top: 53px;
-  }
   .level[data-parallel="true"] {
     grid-template-columns: minmax(0, 1fr);
   }

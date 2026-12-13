@@ -30,6 +30,35 @@ export function priorChampion(plan: CombatFullRun) {
     (c) => stage.duel || stage.continuous || c.session !== stage.session,
   );
   if (!library.length) return;
+  if (stage.duel && plan.curriculum === "catalog")
+    return plan.stages[plan.stageIndex - 1]?.champion ?? library.at(-1);
+  if (!stage.duel && plan.curriculum === "catalog") {
+    const weak = Object.values(plan.retention ?? {})
+      .filter(
+        (r) =>
+          r.practice &&
+          (stage.continuous || r.reference.session !== stage.session),
+      )
+      .sort((a, b) => a.round - b.round)[0];
+    if (weak && (plan.reviewCounter ?? 0) % 4 !== 0) return weak.reference;
+    // Also revisit drops observed by older controllers, before rehearsal was available.
+    const unresolved = plan.stages.find(
+      (s) =>
+        s.review?.prior &&
+        s.review.prior.session !== stage.session &&
+        (s.review.regressionDelta ?? 0) < -0.1 &&
+        !plan.retention?.[s.review.prior.session],
+    );
+    if (unresolved) return unresolved.review!.prior;
+    // Prefer the least recently tested eligible skill, including never-tested stages.
+    return library
+      .slice()
+      .sort(
+        (a, b) =>
+          (plan.retention?.[a.session]?.round ?? 0) -
+          (plan.retention?.[b.session]?.round ?? 0),
+      )[0];
+  }
   // Alternate the most recent skill and a full rotation of the library.
   const index = plan.reviewCounter ?? 0;
   return library[
@@ -37,6 +66,25 @@ export function priorChampion(plan: CombatFullRun) {
       ? library.length - 1
       : Math.floor(index / 2) % library.length
   ];
+}
+
+// Alternate the previous rated duelist with a rotating earlier mob champion.
+// Keep the pre-duel champion as a direct benchmark in every series.
+export function leagueOpponents(plan: CombatFullRun): CombatChampion[] {
+  const recent =
+    plan.stages[plan.stageIndex - 1]?.champion ?? plan.champions?.at(-1);
+  if (!recent) return [];
+  const older = (plan.champions ?? []).filter((c) => c.runId !== recent.runId);
+  const played = plan.league?.results ?? [];
+  const previous = played.at(-1);
+  const blocks = new Set(played.map((r) => r.challenger)).size;
+  if (blocks % 2 === 1 && previous) {
+    const { runId, slot, session } = plan.league!.players[previous.challenger];
+    if (runId !== recent.runId) return [recent, { runId, slot, session }];
+  }
+  return older.length
+    ? [recent, older[Math.floor(blocks / 2) % older.length]]
+    : [recent];
 }
 
 export function duelTarget(
@@ -91,7 +139,7 @@ export async function panelScore(
   );
   const rows = new Map<
     number,
-    { wins: number; trials: number; scenarioSeed: number }
+    { wins: number; trials: number; scenarioSeed: number; draws?: number }
   >();
   for (const line of text.split("\n").filter(Boolean)) {
     const row = JSON.parse(line);
@@ -103,12 +151,35 @@ export async function panelScore(
       row.wins < 0 ||
       row.wins > row.trials ||
       row.trials !== run.spec.agents ||
-      row.scenarioSeed !== run.spec.seed + row.episode * 37 ||
+      row.scenarioSeed !==
+        run.spec.seed +
+          (run.spec.combatOpponent ? Math.ceil(row.episode / 2) : row.episode) *
+            37 ||
       row.panel !== run.spec.combatPanel ||
       row.scenario !== run.spec.combat
     )
       throw new Error("Invalid frozen panel trial");
-    rows.set(row.episode, row);
+    if (run.spec.combatOpponent) {
+      const match = row.league;
+      if (
+        !match ||
+        match.seat !== (row.episode - 1) % 2 ||
+        ![match.wins, match.draws, match.losses].every(
+          (n) => Number.isSafeInteger(n) && n >= 0,
+        ) ||
+        match.wins + match.losses !== row.wins ||
+        match.draws !== row.draws ||
+        row.wins + match.draws !== row.trials / 2 ||
+        rows.has(row.episode)
+      )
+        throw new Error("Invalid league result");
+      rows.set(row.episode, {
+        wins: match.wins,
+        draws: match.draws,
+        trials: row.trials / 2,
+        scenarioSeed: row.scenarioSeed,
+      });
+    } else rows.set(row.episode, row);
   }
   if (rows.size !== run.spec.episodes)
     throw new Error("Incomplete frozen panel");
@@ -116,6 +187,9 @@ export async function panelScore(
   return {
     runId: run.id,
     panel: run.spec.combatPanel!,
+    ...(run.spec.combatOpponent
+      ? { draws: scores.reduce((sum, r) => sum + r.draws!, 0) }
+      : {}),
     slot: run.spec.combatCandidate,
     wins: scores.reduce((v, r) => v + r.wins, 0),
     trials: scores.reduce((v, r) => v + r.trials, 0),
@@ -138,13 +212,85 @@ export function beginReview(
   };
   stage.evaluationRunId = undefined;
   stage.evaluationWinRate = undefined;
+  if (stage.duel && plan.curriculum === "catalog") {
+    stage.review.opponents = leagueOpponents(plan);
+  }
+}
+
+export function recordMatch(
+  plan: CombatFullRun,
+  challenger: CombatChampion,
+  opponent: CombatChampion,
+  score: CombatPanelScore,
+) {
+  const league = (plan.league ??= { players: {}, results: [] });
+  if (league.results.some((r) => r.runId === score.runId)) return;
+  const key = (c: CombatChampion) => c.runId + "/" + (c.slot ?? "leader");
+  const player = (c: CombatChampion) =>
+    (league.players[key(c)] ??= {
+      ...c,
+      rating: 1500,
+      wins: 0,
+      draws: 0,
+      losses: 0,
+    });
+  const a = player(challenger),
+    b = player(opponent);
+  const { wins, trials, draws = 0 } = score,
+    losses = trials - wins - draws;
+  const expected = 1 / (1 + 10 ** ((b.rating - a.rating) / 400));
+  const change = Math.round(32 * ((wins + draws / 2) / trials - expected));
+  a.rating += change;
+  b.rating -= change;
+  a.wins += wins;
+  a.losses += losses;
+  a.draws += draws;
+  b.wins += losses;
+  b.losses += wins;
+  b.draws += draws;
+  league.results.push({
+    runId: score.runId,
+    session: challenger.session,
+    challenger: key(challenger),
+    opponent: key(opponent),
+    wins,
+    losses,
+    draws,
+    change,
+  });
 }
 
 export function reviewTask(plan: CombatFullRun) {
   const stage = plan.stages[plan.stageIndex];
   const review = stage.review!;
-  const task = nextPanel(review, stage.session, stage.minWinRate);
+  const task = nextPanel(
+    review,
+    stage.session,
+    stage.minWinRate,
+    plan.curriculum === "catalog",
+  );
   if (!task) {
+    if (review.prior && review.regressionDelta !== undefined) {
+      plan.retention ??= {};
+      plan.retention[review.prior.session] = {
+        round: review.round,
+        reference: review.prior,
+        delta: review.regressionDelta,
+        repeat: review.repeatDelta,
+        practice: (review.repeatDelta ?? 0) < -0.1 - Number.EPSILON,
+      };
+    }
+    for (const [i, opponent] of (review.opponents ?? []).entries()) {
+      const score = review.scores.find(
+        (s) => s.panel === (i === 0 ? "league" : "historical"),
+      )!;
+      recordMatch(
+        plan,
+        { session: stage.session, runId: review.source },
+        opponent,
+        score,
+      );
+    }
     if (stage.minWinRate !== undefined)
       stage.evaluationWinRate = reviewRate(review);
     plan.reviewCounter = review.round;
@@ -160,6 +306,10 @@ export function reviewTask(plan: CombatFullRun) {
   }
   // Give all screen candidates the same starts. Both reference and challenger
   // see the identical regression panel. Never reuse a failed confirmation round.
-  const seed = (stage.seed + review.round * 7919) % 2_000_000_000;
+  const seed =
+    (stage.seed +
+      review.round * 7919 +
+      (task.panel.startsWith("repeat") ? 4 * 37 : 0)) %
+    2_000_000_000;
   return { ...task, seed };
 }

@@ -27,6 +27,7 @@ export const trainingPhases = [
   "Curriculum integration",
   "End-to-end reinforcement learning",
   "Sticking point detection",
+  "Speedrunning",
 ] as const;
 
 // Dashboard roadmap from the project notes. Some stages are implemented; others describe planned work.
@@ -142,8 +143,8 @@ export const trainingStages = [
     name: "Visual feature encoder",
     icon: "ender_eye",
     description:
-      "Encode the agent’s first-person images into features for perception and planning.",
-    inputs: "Rendered RGB frames from the agent’s own Minecraft client.",
+      "Encode the agentâ€™s first-person images into features for perception and planning.",
+    inputs: "Rendered RGB frames from the agentâ€™s own Minecraft client.",
     outputs: "Compact visual features reusable by other networks.",
     evaluation:
       "Feature quality, inference latency and robustness to lighting and viewpoint changes.",
@@ -173,7 +174,7 @@ export const trainingStages = [
       "Learn spatial relationships needed to understand reachable terrain and nearby obstacles.",
     inputs: "Instrumented local block shapes and player position.",
     outputs:
-      "A 32-dimensional representation of known and occupied cells in a 7 × 7 × 7 grid.",
+      "A 32-dimensional representation of known and occupied cells in a 7 Ã— 7 Ã— 7 grid.",
     evaluation: "Occupancy reconstruction error over known cells.",
   },
   {
@@ -247,7 +248,7 @@ export const trainingStages = [
     name: "Locomotion",
     icon: "leather_boots",
     description:
-      "Train L0–L10 coordinate travel, waypoint routes, obstacles, steps, gaps, water, safe movement and exploration with NEAT.",
+      "Train one NEAT population through 48 lessons in navigation, terrain, precision, swimming and recovery.",
     inputs:
       "Player pose, nearby terrain, target coordinates and exploration requests.",
     outputs:
@@ -262,13 +263,13 @@ export const trainingStages = [
     name: "Targeting and mining",
     icon: "iron_pickaxe",
     description:
-      "Evolve targeting and mining controls with NEAT in isolated Minecraft cells, with structured skill outcomes.",
+      "Train one NEAT population across 48 lessons in targeting, mining and resource extraction.",
     inputs:
-      "Requested aim or mine action, target block and position, inventory tools and player pose.",
+      "Requested material, local visibility, pose, hotbar tools, durability, hazards and extraction progress.",
     outputs:
-      "Learned look, tool and dig decisions plus a structured SkillResult with status, reason and state delta.",
+      "Movement, aim, hotbar selection, digging and cancellation.",
     evaluation:
-      "Target acquisition, correct-block mining, tool choice, success and failure reasons, and completion time.",
+      "Acquisition time, correct tool use, confirmed blocks, drops collected, damage and held-out success by material and environment.",
   },
   {
     id: "phase3d",
@@ -277,7 +278,7 @@ export const trainingStages = [
     name: "Combat",
     icon: "iron_sword",
     description:
-      "Train C0–C35 combat skills against passive, neutral, melee, ranged, explosive and mixed mobs with varied weapons and armor.",
+      "Train C0â€“C35 combat skills against passive, neutral, melee, ranged, explosive and mixed mobs with varied weapons and armor.",
     inputs:
       "Observed opponents, health, equipment, terrain and a combat objective.",
     outputs: "Attack, defence and flee skills through normal player actions.",
@@ -458,7 +459,7 @@ export const trainingStages = [
       "Scenario success, cross-component compatibility and regressions across earlier skills.",
   },
   ...curriculum.map((s,i)=>({id:s.id,code:s.code,name:s.name,phase:9,icon:(["book","compass","oak_log","crafting_table","barrel","apple","shield","ender_pearl","ender_eye","grass_block","netherrack","ender_eye","end_stone","dragon_egg"] as const)[i],
-    description:s.lessons.map(l=>l.name).join(" · "),inputs:"Frozen specialist policies and a controlled scenario",outputs:"Verified milestones and execution traces",evaluation:"Task completion, survival and regression checks"})),
+    description:s.lessons.map(l=>l.name).join(" Â· "),inputs:"Frozen specialist policies and a controlled scenario",outputs:"Verified milestones and execution traces",evaluation:"Task completion, survival and regression checks"})),
   {
     id: "phase10",
     phase: 10,
@@ -481,13 +482,28 @@ export const trainingStages = [
     name: "Sticking point detection",
     icon: "furnace",
     description:
-      "Identify weak components and trigger targeted retraining after repeated failures.",
+      "Identify repeated failures and time losses during curriculum integration, end-to-end learning and speedrunning.",
     inputs:
-      "Full-run failures, skill outcomes, progression traces and regression results.",
+      "Curriculum failures, full-game progression traces, skill outcomes and speedrun splits.",
     outputs:
-      "Failure classifications, targeted curricula and retraining recommendations before returning to full runs.",
+      "Failure classifications and targeted retraining recommendations for all three stages.",
     evaluation:
       "Failure attribution, improvement after retraining and absence of regressions in other components.",
+  },
+  {
+    id: "phase12",
+    phase: 12,
+    code: "12",
+    name: "Speedrunning",
+    icon: "golden_boots",
+    description:
+      "Once agents consistently beat the game, minimise the time from the first playable tick to the win event.",
+    inputs:
+      "A reliable full-game agent, fresh survival worlds and verified progression timestamps.",
+    outputs:
+      "A policy trained on finish time alone, with Nether, End, dragon and finish splits.",
+    evaluation:
+      "Compare best and median finish times. Keep at least nine wins in the last ten attempts to continue speed training.",
   },
 ] as const satisfies readonly TrainingStage[];
 

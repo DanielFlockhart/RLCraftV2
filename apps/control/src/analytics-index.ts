@@ -30,6 +30,7 @@ const files = [
   "config.json",
   "metrics.jsonl",
   "episodes.jsonl",
+  "survival.json",
   "evolution.jsonl",
   "motor-trials.jsonl",
   "combat-trials.jsonl",
@@ -91,8 +92,12 @@ export function indexHistory(
       at = Date.parse(run.createdAt);
     const common = clean({
       run: run.id,
-      stage: s.skill?.network ?? (s.locomotion ? "locomotion" : s.stage),
+      model: s.simulation?.source,
+      stage: s.simulation
+        ? "simulation"
+        : (s.skill?.network ?? (s.locomotion ? "locomotion" : s.stage)),
       session:
+        (s.simulation ? "Survival" : s.curriculum?.lesson) ??
         s.combat ??
         s.interaction ??
         s.motor ??
@@ -104,6 +109,7 @@ export function indexHistory(
       difficulty: run.world?.settings?.difficulty,
       seed: s.seed,
       plan:
+        s.simulation?.batch ??
         s.combatFullRunId ??
         s.motorFullRunId ??
         s.interactionFullRunId ??
@@ -162,9 +168,40 @@ export function indexHistory(
     });
     if (!evolution.length) neat.forEach(generation);
     if (!trials.length) trials.push(...fallback);
+    if (s.simulation && s.stage === "survival") {
+      const v = read(join(dir, "survival.json"));
+      if (v.child === run.id) {
+        const result = clean({
+          ...measures(v),
+          at,
+          split: "evaluation",
+          durationMs: v.ms,
+          successRate: Number(v.success),
+          milestones: Object.keys(v.milestones ?? {}).length,
+          reason: v.failure ?? "Credits",
+          episode: v.trial,
+          trials: 1,
+          wins: Number(v.success),
+        });
+        trials.push(result);
+        byEpisode.set(1, result);
+      }
+    }
     lines(join(dir, "episodes.jsonl"), (v) => {
       const split = byEpisode.get(v.episode)?.split;
-      episodes.push(clean({ ...measures(v), reason: v.endedBy, split }));
+      episodes.push(
+        clean({
+          ...measures(v),
+          reason: v.endedBy,
+          split,
+          ...(s.simulation
+            ? {
+                episode: v.episode + s.simulation.offset,
+                seed: s.seed,
+              }
+            : {}),
+        }),
+      );
       for (const a of v.agents ?? []) {
         if (!a.username) continue;
         const key = a.username + "|" + split;
@@ -388,12 +425,29 @@ export function indexHistory(
         }
       if (existsSync(root))
         for (const id of readdirSync(root).filter((n) => uuid.test(n)))
-          if (!runs.has(id))
+          if (!runs.has(id)) {
+            const config = read(join(root, id, "config.json"));
             runs.set(id, {
-              ...read(join(root, id, "config.json")),
+              ...config,
               id,
               status: "archive",
             });
+          }
+      // A failed or cancelled attempt can leave partial telemetry behind.
+      // Only index the worker whose result was committed for this attempt.
+      if (table("simulation_trials")) {
+        const accepted = storage!.prepare(
+          "SELECT json_extract(body,'$.child') child FROM simulation_trials WHERE batch=? AND agent=? AND trial=?",
+        );
+        for (const [id, run] of runs) {
+          const tag = run.spec?.simulation;
+          if (
+            tag &&
+            accepted.get(tag.batch, tag.source, tag.offset + 1)?.child !== id
+          )
+            runs.delete(id);
+        }
+      }
       status.total = runs.size;
       progress(status);
       db.exec(

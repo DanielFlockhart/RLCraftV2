@@ -1,0 +1,88 @@
+.grid.grid {
+  gap: 10px;
+  align-items: start;
+  margin: 0;
+}
+.card h4 button::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 9px;
+}
+.card .review,
+.card :global(.neat-stage-fitness) {
+  position: relative;
+}
+.card :global(.neat-stage-fitness) svg {
+  overflow: visible;
+}
+.card.card {
+  position: relative;
+  background: #111e18;
+  min-width: 0;
+  gap: 9px;
+}
+.card[data-selected="true"] {
+  border-color: var(--green);
+}
+.card[data-active="true"] {
+  box-shadow: inset 3px 0 var(--green);
+}
+.card.card h4 button,
+.card.card h4 button[aria-pressed] {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: baseline;
+  text-align: left;
+  gap: 8px;
+  border: 0;
+  padding: 0;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+.card.card h4 button:hover {
+  /* A filter would confine the stretched click area to the heading on hover. */
+  filter: none;
+  color: var(--green);
+}
+.card.card small {
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.5;
+  letter-spacing: 0;
+  color: var(--muted);
+  margin: 0;
+}
+.status {
+  font-size: 11px;
+  text-transform: capitalize;
+  font-weight: 500;
+  color: var(--muted);
+}
+.card[data-active="true"] .status,
+.status[data-qualified="true"] {
+  color: var(--green);
+}
+.card strong {
+  color: var(--text);
+}
+.rates {
+  border-top: 1px solid var(--border);
+  padding-top: 7px;
+}
+.review div {
+  margin-top: 6px;
+}
+.review summary {
+  font-size: 12px;
+}
+@media (max-width: 520px) {
+  .card.card h4 button[aria-pressed] {
+    grid-template-columns: auto 1fr;
+  }
+  .status {
+    grid-column: 2;
+  }
+}

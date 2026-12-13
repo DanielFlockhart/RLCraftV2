@@ -1,3 +1,7 @@
+import { travelTracker } from "../../../core/src/travel-feedback.js";
+import {miningTrial} from "./mining-trial.js";
+import { SurvivalPolicy } from "../survival-policy.js";
+import type { SimulationSource } from "../../../core/src/simulation.js";
 import { MinecraftEnvironment } from "./mineflayer.js";
 import type { Bot, Furnace } from "mineflayer";
 import { Vec3 } from "vec3";
@@ -11,6 +15,27 @@ import { arenaCellOrigin, arenaSpawn } from "../../../core/src/arenas.js";
 
 // Loaded only for specialist sessions. Keep the pinned combat backend intact.
 export class SkillMinecraftEnvironment extends MinecraftEnvironment {
+  createSurvivalPolicy(agent: SimulationSource, root: string) {
+    return new SurvivalPolicy(agent, root, () => {
+      const bot = this["bot"];
+      if (!bot) throw Error("Survival agent is disconnected");
+      return bot;
+    });
+  }
+  survival() {
+    const b = this["bot"]!;
+    return {
+      air: b.oxygenLevel ?? 20,
+      burning: (Number(b.entity.metadata?.[0] ?? 0) & 1) !== 0,
+    };
+  }
+  interrupt() {
+    const b = this["bot"]!;
+    b.clearControlStates();
+    if (b.targetDigBlock) b.stopDigging();
+    b.deactivateItem();
+    if (b.currentWindow) b.closeWindow(b.currentWindow);
+  }
   async createSkillTrial(fixture: SkillFixture, index: number) {
     const bot = this["bot"];
     if (!bot) throw new Error("Skill trial requires a connected player");
@@ -28,6 +53,7 @@ export async function createSkillTrial(
   index: number,
   apply: (a: Action) => Promise<void>,
 ): Promise<SkillTrial> {
+  if(f.mining)return miningTrial(b,f,index,apply);
   const { network: id, step: k } = f.session;
   const { item, output, quantity } = f;
   const origin = arenaCellOrigin(f.arena, index);
@@ -36,11 +62,39 @@ export async function createSkillTrial(
   const targets = f.targets.map(pos),
     first = targets[0];
   const spawn = arenaSpawn(f.arena, index);
+  if(f.travel){
+    const track=travelTracker(f.travel,spawn,targets.map(t=>t.offset(.5,0,.5)));
+    const lesson=f.travel.lesson;
+    await b.look(f.yaw,0,true);
+    return {inspect(){
+      const entity=b.entity as typeof b.entity & {isInWater?:boolean;isCollidedHorizontally?:boolean};
+      const water=entity.isInWater || b.blockAt(entity.position.floored())?.name==="water";
+      const state=track({position:entity.position,velocity:entity.velocity,ground:entity.onGround,water,collision:!!entity.isCollidedHorizontally,
+        health:b.health,oxygen:b.oxygenLevel??20});
+      return {...state,task:lesson>=32&&lesson<38?"3B.2":lesson>=24&&lesson<31?"3B.3":"3B.1",
+        aligned:false,visible:true,held:false,ready:true,mounted:false,submerged:water,hungry:false,loaded:false,fuelled:false,
+        health:b.health,oxygen:b.oxygenLevel??20,food:b.food,step:0};
+    },async apply(a){await apply({controls:a.controls,look:a.look});},async close(){await apply({});}};
+  }
+  if(f.route){
+    let waypoint=0;
+    await b.look(f.yaw,0,true);
+    return {inspect(){
+      const target=targets[Math.min(waypoint,targets.length-1)].offset(.5,0,.5);
+      const reached=f.route==="motor"?b.entity.position.distanceTo(target)<=1.5:
+        b.entity.onGround&&Math.hypot(b.entity.position.x-target.x,b.entity.position.z-target.z)<=1.25&&Math.abs(target.y-b.entity.position.y)<=.75;
+      if(reached&&waypoint<targets.length)waypoint++;
+      return {target,aligned:false,visible:true,inRange:reached,held:false,ready:true,progress:waypoint/targets.length,
+        done:waypoint===targets.length&&b.health>0,mounted:false,submerged:b.blockAt(b.entity.position.floored())?.name==="water",hungry:false,loaded:false,fuelled:false,health:b.health,oxygen:b.oxygenLevel??20,food:b.food,step:0};
+    },async apply(a){await apply({controls:a.controls,look:a.look});},async close(){await apply({});}};
+  }
   const count = (name: string) =>
     b.inventory
       .items()
       .filter((i) => i.name === name)
       .reduce((n, i) => n + i.count, 0);
+  const initialOutput = f.continuation ? count(output) : 0;
+  const gained = () => Math.max(0, count(output) - initialOutput);
   const itemId = (name: string) => b.registry.itemsByName[name].id;
   const before = new Set(Object.values(b.entities).map((e) => e.id));
   let furnace: Furnace | undefined,
@@ -89,7 +143,16 @@ export async function createSkillTrial(
   let lastDrop: Vec3 | undefined;
   const lookAt = (p: Vec3) => p.offset(0.5, 0.5, 0.5);
   const waterAt = (p: Vec3) => b.blockAt(p)?.name === "water";
-  const tool = k === 3 ? "stone_pickaxe" : "wooden_pickaxe";
+  const tool = f.tool ?? (k === 3 ? "stone_pickaxe" : "wooden_pickaxe");
+  if (f.arena.curriculumDimension) {
+    const dimension = String(b.game.dimension)
+      .replace(/^minecraft:/, "")
+      .replace(/^the_/, "");
+    if (dimension !== f.arena.curriculumDimension)
+      throw Error(
+        "Curriculum dimension mismatch. Update the managed arena plugin.",
+      );
+  }
   const mining = id === "3C.2" || id === "3C.3";
   const placing = id === "3F.1" || id === "3F.2";
   const mounted = () =>
@@ -110,6 +173,19 @@ export async function createSkillTrial(
       mining ? !mined.has(p.toString()) : b.blockAt(p)?.name !== item,
     );
   function inspect(): SkillFeedback {
+    if (
+      f.retarget &&
+      id === "3C.3" &&
+      !mined.has(targets[1].toString()) &&
+      b.blockAt(targets[1])?.name !== item
+    ) {
+      const replacement = targets[1].offset(1, 0, 0);
+      if (
+        b.blockAt(replacement)?.name === item &&
+        b.canSeeBlock(b.blockAt(replacement)!)
+      )
+        targets[1] = replacement;
+    }
     const player = b.entity.position;
     const e = entity();
     const p = (mining || placing ? next() : undefined) ?? first;
@@ -159,12 +235,11 @@ export async function createSkillTrial(
         done = mined.size === 1;
         break;
       case "3C.3":
-        progress =
-          (mined.size + Math.min(quantity, count(output))) / (2 * quantity);
-        done = mined.size === quantity && count(output) >= quantity;
+        progress = (mined.size + Math.min(quantity, gained())) / (2 * quantity);
+        done = mined.size === quantity && gained() >= quantity;
         break;
       case "3E.1":
-        done = count(output) >= quantity;
+        done = gained() >= quantity;
         break;
       case "3F.1":
       case "3F.2":
@@ -182,9 +257,9 @@ export async function createSkillTrial(
         progress =
           (Number(!!furnace?.inputItem()) +
             Number(!!furnace?.fuel) +
-            (2 * count(output)) / quantity) /
+            (2 * gained()) / quantity) /
           4;
-        done = count(output) >= quantity;
+        done = gained() >= quantity;
         break;
       case "3H.1":
         done =
@@ -236,6 +311,7 @@ export async function createSkillTrial(
     }
     return {
       target,
+      task:id,
       aligned,
       progress: done ? 1 : progress,
       held: b.heldItem?.name === (mining ? tool : item),

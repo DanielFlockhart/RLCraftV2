@@ -282,6 +282,14 @@ public final class ViewerGuard extends JavaPlugin implements Listener {
                     || count < 1 || count > material.getMaxStackSize() || (slot >= 36 && slot <= 39 && count != 1))
                     throw new IllegalArgumentException("Invalid inventory item/slot/stack");
                 slots[slot] = new ItemStack(material, count);
+                if (row.get("remainingUses") instanceof Number uses) {
+                    int remaining = uses.intValue();
+                    if (remaining < 1 || remaining > material.getMaxDurability() ||
+                        !(slots[slot].getItemMeta() instanceof org.bukkit.inventory.meta.Damageable meta))
+                        throw new IllegalArgumentException("Invalid tool durability");
+                    meta.setDamage(material.getMaxDurability() - remaining);
+                    slots[slot].setItemMeta(meta);
+                }
                 assigned[slot] = true;
             }
             double health = setup.getDouble("health");

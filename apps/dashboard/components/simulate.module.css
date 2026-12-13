@@ -1,0 +1,104 @@
+.layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(315px, 1fr);
+  gap: 18px;
+  align-items: start;
+}
+.layout > *,
+.stack,
+.field {
+  min-width: 0;
+}
+.stack,
+.field {
+  display: grid;
+  gap: 16px;
+}
+.field {
+  gap: 6px;
+}
+.field :is(input, select) {
+  width: 100%;
+}
+.check {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 9px;
+  cursor: pointer;
+}
+.check input[type="checkbox"] {
+  min-height: 0;
+  accent-color: var(--accent);
+}
+.agents {
+  max-height: 330px;
+  overflow: auto;
+  display: grid;
+  gap: 6px;
+}
+.agents .check {
+  padding: 10px 12px;
+  background: #0a1812;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+}
+.agents .check:has(:checked) {
+  border-color: var(--accent);
+}
+.agents small {
+  margin-left: auto;
+}
+.table {
+  overflow: auto;
+  max-height: 580px;
+  min-width: 0;
+}
+.table table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.table :is(td, th) {
+  padding: 11px 12px;
+  border-bottom: 1px solid var(--line);
+  text-align: right;
+}
+.table :is(td, th):first-child {
+  text-align: left;
+}
+.table th {
+  position: sticky;
+  top: 0;
+  background: #152a20;
+  color: var(--soft);
+}
+.table td div {
+  margin-top: 5px;
+}
+.table td button {
+  font-size: 12px;
+}
+@media (max-width: 1000px) {
+  .layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 540px) {
+  .tabs.tabs {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 0;
+  }
+  .tabs.tabs button {
+    font-size: 12px;
+    padding: 8px 2px;
+    justify-content: center;
+  }
+  .tabs.tabs button svg {
+    display: none;
+  }
+}

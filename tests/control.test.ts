@@ -34,6 +34,21 @@ after(async () => {
 });
 const post = (url: string, payload: Record<string, unknown> = {}) =>
   app.inject({ method: "POST", url, headers, payload });
+test("Phase 12 cannot start before consistent full-game wins", async () => {
+  const history = await app.inject({ method: "GET", url: "/speedruns", headers });
+  assert.equal(history.statusCode, 200);
+  assert.equal(history.json().ready, false);
+  assert.equal(history.json().wins, 0);
+  const start = await post("/runs", {
+    stage: "survival",
+    speedrun: true,
+    agents: 1,
+    episodes: 1,
+  });
+  assert.equal(start.statusCode, 400);
+  assert.match(start.body, /Consistent full-game finishes/);
+});
+
 async function waitFor(id: string, status: string, timeout = 15000) {
   const start = Date.now();
   while (Date.now() - start < timeout) {
@@ -1023,17 +1038,20 @@ test("ordered combat retries a failed evaluation, respects a saved 70% gate, and
   async function saveEvaluation(id:string, source:string, round:number,
     panel:import("@mlcraft/core").CombatPanel, wins:number, status:"completed"|"failed"="completed") {
     const episodes = panel.startsWith("confirm") ? 8 : 4;
-    const seed = 42 + round*7919;
+    const seed = 42 + round*7919 + (panel.startsWith("repeat") ? 148 : 0);
+    const league = panel === "league";
     store.saveRun({...completed,id,status,episode:episodes,spec:{
       ...spec,component:"evaluation",combatSource:source,episodes,seed,
-      combatFullRunStage:round===3?1:0,combatCandidate:panel==="regression"?undefined:0,combatPanel:panel,
+      combatFullRunStage:round===3?1:0,combatCandidate:source===duelId?undefined:0,combatPanel:panel,
+      ...(league ? {combatDuel:true,combatOpponent:{session:"C1" as const,runId:continuedId,slot:0}} : {}),
     }});
     const artifactDir = join(process.env.ARTIFACT_DIR!, id);
     await mkdir(artifactDir, { recursive: true });
     await writeFile(join(artifactDir, "combat-trials.jsonl"),
       Array.from({ length: episodes }, (_, index) => JSON.stringify({
         episode: index + 1, trials: 4, wins: Math.max(0,Math.min(4,wins-4*index)),
-        scenario:"C1",panel,scenarioSeed:seed+(index+1)*37,
+        scenario:"C1",panel,scenarioSeed:seed+(league ? Math.ceil((index+1)/2) : index+1)*37,
+        ...(league ? {wins:1,draws:1,league:{wins:1,draws:1,losses:0,seat:index%2}} : {}),
       })).join("\n"));
   }
   async function waitForPlan(matches: (plan: NonNullable<ReturnType<typeof store.combatFullRun>>) => boolean) {
@@ -1070,7 +1088,12 @@ test("ordered combat retries a failed evaluation, respects a saved 70% gate, and
   await saveEvaluation(nextEvaluationId,continuedId,2,"confirmB",23);
   await saveEvaluation("00000000-0000-4000-8000-000000000191",continuedId,3,"reference",12);
   await saveEvaluation("00000000-0000-4000-8000-000000000192",duelId,3,"regression",9);
+  await saveEvaluation("00000000-0000-4000-8000-000000000193",continuedId,3,"repeatReference",13);
+  await saveEvaluation("00000000-0000-4000-8000-000000000194",duelId,3,"repeatRegression",9);
+  await saveEvaluation("00000000-0000-4000-8000-000000000195",duelId,3,"league",4);
   const mixed = await waitForPlan((plan) => plan.stageIndex === 2);
+  assert.equal(mixed.retention?.C1?.practice,true);
+  assert.equal(mixed.league?.results[0].change,8);
   assert.equal(mixed.status, "running");
   assert.equal(mixed.stages[0].review?.scores.at(-1)?.runId, nextEvaluationId);
   assert.equal(mixed.stages[0].champion?.runId,continuedId);

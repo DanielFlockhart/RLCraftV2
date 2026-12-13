@@ -1,4 +1,4 @@
-import {curriculumComponents} from "../../../packages/core/src/curriculum";
+import {arbitrationComponents,curriculumComponents} from "../../../packages/core/src/curriculum";
 import {networkPhase,skillSessionName} from "../../../packages/core/src/phase3";
 import type { GoalModelJob, Metric, Run, RunStatus } from "@mlcraft/core";
 
@@ -10,7 +10,8 @@ import {memoryStages,type MemoryStage} from "../../../packages/core/src/planning
 export function isMemory(id?:string): id is MemoryStage{return !!id && Object.hasOwn(memoryStages,id)}
 export const components = {
   ...memoryStages,
-  ...curriculumComponents,
+  ...curriculumComponents, ...arbitrationComponents,
+  phase12: ["Speedrunning", "Minimise full-game completion time after consistent survival wins."],
   phase1b: [
     "State representations",
     "Encode carried items, storage and player context.",
@@ -61,7 +62,7 @@ export const components = {
     "Reach movement targets in isolated arenas.",
   ],
   phase3b: ["Locomotion", "Navigate routes, obstacles, gaps and water."],
-  phase3c: ["Targeting and mining", "Aim at blocks, select tools and mine."],
+  phase3c: ["Targeting and mining", "Learn targeting, harvesting and extraction across 48 lessons."],
   phase3d: ["Combat", "Train general PvP and fine-tune four specialists."],
 };
 export const goalNetworks = {
@@ -125,7 +126,9 @@ export function active(status: Progress["status"]) {
 }
 
 export function runStage({ spec }: Run) {
-  if (spec.curriculum) return "phase9";
+  if (spec.simulation) return undefined;
+  if (spec.speedrun) return "phase12";
+  if(spec.curriculum)return spec.curriculum.lesson.startsWith("4")?("phase"+spec.curriculum.lesson.slice(0,2).toLowerCase()) as ComponentId:"phase9";
   if (spec.preview) return "phase0";
   if (spec.skill) return networkPhase(spec.skill.network);
   switch (spec.stage) {
@@ -146,6 +149,7 @@ export function sessionName({ spec }: Run) {
 }
 
 export function runName(run: Run) {
+  if (run.spec.simulation) return "Simulate · " + (run.spec.simulation.agent?.name ?? "Survival");
   const id = runStage(run);
   const name =
     id === "phase0"

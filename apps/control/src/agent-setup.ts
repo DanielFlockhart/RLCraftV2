@@ -14,6 +14,7 @@ export const agentSetupSchema = z
       .array(
         z
           .object({
+            remainingUses:z.number().int().positive().max(2031).optional(),
             slot: z.number().int().min(0).max(40),
             item: z.string().regex(/^minecraft:[a-z0-9_]+$/),
             count: z.number().int().min(1).max(64),

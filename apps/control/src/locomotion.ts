@@ -168,6 +168,7 @@ export function registerLocomotion(
     return (
       scheduler.hasMinecraftWorkers() ||
       store.queued().some((r) => r.spec.mode === "minecraft") ||
+      store.skillPlans().some((p) => ["running","paused"].includes(p.status)) ||
       store.motorFullRuns().some((p) => p.status === "running") ||
       store.motorTerrainRuns().some((p) => p.status === "running") ||
       store.interactionFullRuns().some((p) => p.status === "running") ||

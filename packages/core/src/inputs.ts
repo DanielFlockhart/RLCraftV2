@@ -54,6 +54,7 @@ export interface AgentInputInspection extends AgentInputFrame {
   networkInputs?: { tick: number; names: string[]; values: number[] };
 }
 export interface PolicyObservation {
+  survival?: import("./simulation.js").SurvivalIntent;
   skill?: import("./phase3.js").SkillFeedback;
   tick: number;
   inputs: AgentInputFrame;

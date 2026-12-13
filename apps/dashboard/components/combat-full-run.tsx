@@ -15,35 +15,14 @@ function CombatEvidence({stage}: {stage: CombatFullRunStage}) {
   const pct = (rate: number) => (rate * 100).toFixed(1) + "%";
   return <>
     {progress && <small>After {progress.generations} generations · {pct(progress.contact)} dealt damage · {pct(progress.decisive)} decisive · {progress.stopped ? "stopped at plateau" : "improving"}</small>}
-    {stage.champion && <small title={stage.champion.runId}>Saved {stage.champion.runId.slice(0,8)} · {stage.champion.slot === undefined ? "legacy leader" : "slot " + stage.champion.slot}</small>}
     {review && <details>
       <summary>Review {review.round} · {review.passed === undefined ? review.complete ? "complete" : "in progress" : review.passed ? "confirmed" : "below gate"}</summary>
-      {review.scores.map(s => <small key={s.runId} title={s.runId}>{s.panel} · {s.slot === undefined ? "leader" : "slot "+s.slot} · {s.wins}/{s.trials} · {s.layouts} layouts</small>)}
+      {review.scores.map(s => <small key={s.runId} title={s.runId}>{s.panel} · {s.slot === undefined ? "leader" : "slot "+s.slot} · {s.wins}/{s.trials} wins · {s.draws !== undefined && `${s.draws} draws · `}{s.layouts} layouts</small>)}
       {review.interval && <small>95% Wilson interval {review.interval.map(pct).join("–")} · panel gap {((review.spread ?? 0)*100).toFixed(1)} pp. Trials share layouts.</small>}
       {review.regressionDelta !== undefined && <small>{review.prior?.session} vs saved leader · {(review.regressionDelta*100).toFixed(1)} pp</small>}
+      {review.repeatDelta !== undefined && <small>Repeat · {(review.repeatDelta*100).toFixed(1)} pp</small>}
     </details>}
   </>;
-}
-
-function CombatStageRunHistory({ runIds }: { runIds: string[] }) {
-  const latest = runIds.at(-1);
-  if (!latest) return null;
-
-  return (
-    <div className="combat-stage-runs">
-      <small title={latest}>Latest run {latest.slice(0, 8)}</small>
-      {runIds.length > 1 && (
-        <details>
-          <summary>Earlier runs ({(runIds.length - 1).toLocaleString()})</summary>
-          <div className="combat-stage-run-list" role="region" aria-label="Earlier run IDs" tabIndex={0}>
-            {runIds.slice(0, -1).reverse().map((id) => (
-              <small key={id} title={id}>{id.slice(0, 8)}</small>
-            ))}
-          </div>
-        </details>
-      )}
-    </div>
-  );
 }
 
 export function CombatFullRunPanel({
@@ -85,6 +64,7 @@ export function CombatFullRunPanel({
   );
   const [busy, setBusy] = useState(false);
   const [bulkGenerations, setBulkGenerations] = useState(20);
+  const [editingStages, setEditingStages] = useState(false);
   const [extraEpisodes, setExtraEpisodes] = useState(64);
   const [duelGenerations, setDuelGenerations] = useState(DEFAULT_DUEL_GENERATIONS);
   const [includeDuels, setIncludeDuels] = useState(false);
@@ -200,7 +180,9 @@ export function CombatFullRunPanel({
           })))}>
           Apply to all stages
         </button>
-        <small>Sets the draft for the next Full Run. You can adjust individual stages afterward.</small>
+        <button type="button" aria-expanded={editingStages} onClick={() => setEditingStages(!editingStages)}>
+          {editingStages ? "Done editing" : "Edit individual stages"}
+        </button>
       </div>}
       {plans.length > 0 && (
         <label className="combat-full-run-selector">
@@ -233,11 +215,35 @@ export function CombatFullRunPanel({
             ? ` · switching to ${selected.stages[selected.pendingStageIndex].session}`
             : ""}
           {live
-            ? ` · run ${live.id.slice(0, 8)} ${live.status} · trial ${live.episode}`
+            ? ` · trial ${live.episode}${live.status === selected.status ? "" : ` (${live.status})`}`
             : ""}
           {selected.error ? ` · ${selected.error}` : ""}
         </p>
       )}
+      {selected?.recovery && <p role="status">{selected.recovery.message} · episode {selected.recovery.episode} · {selected.recovery.runId.slice(0,8)}</p>}
+      {selected?.retention && <details open>
+        <summary>Skill retention · compared with saved champions</summary>
+        <dl className="combat-architecture-stats">
+          {Object.values(selected.retention).map(r => <div key={r.reference.session} title={r.reference.runId}>
+            <dt>{r.reference.session} · review {r.round}</dt>
+            <dd style={{color:r.practice ? "#ffb575" : undefined}}>{(100*r.delta).toFixed(1)} pp
+              {r.repeat !== undefined && ` → ${(100*r.repeat).toFixed(1)} pp`}{r.practice && " · practice queued"}</dd>
+          </div>)}
+        </dl>
+        <small>Two drops above 10 percentage points trigger extra practice during non-duel training.</small>
+      </details>}
+      {selected?.league && <details>
+        <summary>Opponent league · {selected.league.results.length} series</summary>
+        <p>Ratings start at 1500. Each series swaps seats and scores draws as half a win.</p>
+        <dl className="combat-architecture-stats">
+          {Object.entries(selected.league.players).sort(([,a],[,b])=>b.rating-a.rating).map(([key,p])=>
+            <div key={key} title={key}><dt>{p.session} · {p.runId.slice(0,8)}</dt>
+            <dd>{p.rating} Elo · {p.wins}W {p.draws}D {p.losses}L</dd></div>)}
+        </dl>
+        {selected.league.results.slice(-8).reverse().map(r=><p key={r.runId}>
+          {r.session} · {r.challenger.slice(0,8)} vs {r.opponent.slice(0,8)} · {r.wins}W {r.draws}D {r.losses}L · {r.change>0?"+":""}{r.change} Elo
+        </p>)}
+      </details>}
       {selected && ["running", "paused", "completed", "failed"].includes(selected.status) &&
         <div className="input-actions">
           <button type="button" disabled={busy || selected.pendingStageIndex !== undefined || selected.stageIndex === 0}
@@ -295,70 +301,69 @@ export function CombatFullRunPanel({
         </div>
       )}
       <div className="stage-grid">
-        {displaySessions.map((session, index) => (
-          <div className="stage-card combat-full-run-card" key={`${session.id}-${index}`}>
-            <div className="stage-top">
-              <span className="stage-number">{selected?.stages[index]?.continuous ? "∞" : session.id}</span>
-              <span>
-                {selected?.stages[index]?.lastWinRate === undefined
-                  ? ""
-                  : `${Math.round(selected.stages[index].lastWinRate! * 100)}% training wins`}
-              </span>
-            </div>
-            {selected?.stages[index] && <CombatEvidence stage={selected.stages[index]} />}
-            {selected?.stages[index]?.evaluationWinRate !== undefined && (
-              <small>Frozen evaluation {(selected.stages[index].evaluationWinRate! * 100).toFixed(1)}% wins</small>
-            )}
-            <h4>{selected?.stages[index]?.duel ? `Agent duel · ${session.name} loadout` : selected?.stages[index]?.continuous ? "Mixed combat · ongoing" : session.name}</h4>
-            <small>{selected?.stages[index]?.continuous ? "Changing opponents, equipment and arenas until stopped" : selected
-              ? `${selected.stages[index].duel ? 'Up to ' : ''}${selected.stages[index].episodes / combatTrialPlan(1, selected.stages[index].agents, selected.stages[index].population).episodesPerEvolution} generations`
-              : `${conditions[Number(session.id.slice(1))].generations} generations · ${conditions[Number(session.id.slice(1))].generations * episodesPerEvolution} trial episodes`}</small>
-            {!selected?.stages[index]?.continuous && <details className="combat-stage-settings">
-              <summary>Training conditions</summary>
-              <div className="combat-condition-fields">
-              <label>
-                <span>Generations</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={Math.floor(100000 / episodesPerEvolution)}
-                  value={selected ? selected.stages[index].episodes / combatTrialPlan(1, selected.stages[index].agents, selected.stages[index].population).episodesPerEvolution : conditions[Number(session.id.slice(1))].generations}
-                  disabled={!!selected}
-                  onChange={(event) =>
-                    update(Number(session.id.slice(1)), "generations", Number(event.target.value))
-                  }
-                />
-              </label>
-              <label>
-                <span>Steps per trial</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={100000}
-                  value={selected?.stages[index]?.ticksPerEpisode ?? conditions[Number(session.id.slice(1))].ticksPerEpisode}
-                  disabled={!!selected}
-                  onChange={(event) =>
-                    update(Number(session.id.slice(1)), "ticksPerEpisode", Number(event.target.value))
-                  }
-                />
-              </label>
+        {displaySessions.map((session, index) => {
+          const stage = selected?.stages[index];
+          const sessionIndex = Number(session.id.slice(1));
+          const draft = conditions[sessionIndex];
+          const generations = stage
+            ? stage.episodes / combatTrialPlan(1, stage.agents, stage.population).episodesPerEvolution
+            : draft.generations;
+          return (
+            <div className="stage-card combat-full-run-card" key={`${session.id}-${index}`}>
+              <h4>
+                <span className="stage-number">{stage?.continuous ? "∞" : session.id}</span>{" "}
+                {stage?.duel ? `Agent duel · ${session.name} loadout` : stage?.continuous ? "Mixed combat · ongoing" : session.name}
+              </h4>
+              <div className="combat-stage-stats">
+                {stage?.continuous ? (
+                  <small>Changing opponents, equipment and arenas until stopped</small>
+                ) : (
+                  <small>
+                    {stage?.duel && "Up to "}{generations} generations
+                    {!stage && ` · ${generations * episodesPerEvolution} trial episodes`}
+                  </small>
+                )}
+                {stage?.lastWinRate !== undefined && <small>{Math.round(stage.lastWinRate * 100)}% training wins</small>}
+                {stage?.evaluationWinRate !== undefined && <small>{(stage.evaluationWinRate * 100).toFixed(1)}% frozen evaluation wins</small>}
               </div>
-            </details>}
-            {!!selected?.stages[index]?.runIds.length && (
-              <CombatStageRunHistory key={selected.id} runIds={selected.stages[index].runIds} />
-            )}
-            {!!selected?.stages[index]?.runIds.length && (
-              <NeatStageFitnessChart
-                label="Average fitness"
-                showBestFit
-                points={(fitness?.id === selected.id ? fitness.stages[index]?.points ?? [] : [])
-                  .map((point) => ({ stageGeneration: point.stageGeneration, fitness: point.meanFitness }))}
-                loading={fitness?.id !== selected.id}
-                complete={index < selected.stageIndex}
-              />
-            )}
-          </div>
-        ))}
+              {stage && <CombatEvidence stage={stage} />}
+              {!selected && editingStages && (
+                <div className="combat-condition-fields">
+                  <label>
+                    <span>Generations</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={Math.floor(100000 / episodesPerEvolution)}
+                      value={draft.generations}
+                      onChange={(event) => update(sessionIndex, "generations", Number(event.target.value))}
+                    />
+                  </label>
+                  <label>
+                    <span>Steps per trial</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={100000}
+                      value={draft.ticksPerEpisode}
+                      onChange={(event) => update(sessionIndex, "ticksPerEpisode", Number(event.target.value))}
+                    />
+                  </label>
+                </div>
+              )}
+              {selected && !!stage?.runIds.length && (
+                <NeatStageFitnessChart
+                  label="Average fitness"
+                  showBestFit
+                  points={(fitness?.id === selected.id ? fitness.stages[index]?.points ?? [] : [])
+                    .map((point) => ({ stageGeneration: point.stageGeneration, fitness: point.meanFitness }))}
+                  loading={fitness?.id !== selected.id}
+                  complete={index < selected.stageIndex}
+                />
+              )}
+            </div>
+          );
+        })}
       </div>
       {!selected && <button
         type="button"

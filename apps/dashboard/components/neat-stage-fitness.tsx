@@ -44,7 +44,7 @@ export function NeatStageFitnessChart({ points, loading, complete, label, showBe
       {latest !== undefined && <span>{latest.toFixed(2)}</span>}
     </div>
     {points.length ? <ResponsiveContainer width="100%" height={height}>
-      <LineChart data={fittedPoints ?? points} margin={{ top: 8, right: 8, bottom: 0, left: -20 }}>
+      <LineChart data={fittedPoints ?? points} margin={{ top: 8, right: 8, bottom: 0, left: 0 }}>
         <CartesianGrid stroke="#25332f" vertical={false} strokeDasharray="3 5" />
         <XAxis dataKey="stageGeneration" stroke="#788b82" fontSize={10} tickLine={false}
           {...(fittedPoints ? { type: "number", domain: ["dataMin", "dataMax"], allowDecimals: false } : {})} />
@@ -62,4 +62,30 @@ export function NeatStageFitnessChart({ points, loading, complete, label, showBe
     </ResponsiveContainer> : <small>{loading ? "Loading fitness history…" : complete
       ? "Fitness history unavailable for this stage" : "Waiting for a completed generation"}</small>}
   </div>;
+}
+
+// Older motor and locomotion logs can contain only the winning genome's
+// score. Preserve those generation positions without treating them as zeros.
+export function PopulationFitnessChart({
+  generations,
+  complete,
+}: {
+  generations: ReadonlyArray<{ generation: number; generationMeanFitness?: number }>;
+  complete: boolean;
+}) {
+  const points = generations.flatMap(({ generationMeanFitness: fitness }, index) =>
+    typeof fitness === "number" && Number.isFinite(fitness)
+      ? [{ stageGeneration: index + 1, fitness }]
+      : [],
+  );
+  return (
+    <NeatStageFitnessChart
+      label="Average fitness"
+      height={300}
+      showBestFit
+      points={points}
+      loading={false}
+      complete={complete || generations.length > 0}
+    />
+  );
 }
