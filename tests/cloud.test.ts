@@ -24,8 +24,8 @@ const source = (id = "11111111-1111-4111-8111-111111111111"): Run => ({
   progress: 0.3,
   recovery: { status: "pending", wasPaused: true },
   spec: {
-    stage: "motor",
-    motor: "M0",
+    stage: "pvp",
+    combat: "C0",
     mode: "minecraft",
     component: "pipeline",
     agents: 2,
@@ -93,11 +93,12 @@ test("HTTPS gateway origin permits commands while blocking foreign and malformed
 
 test("recovery restores stage-specific population lineage and preserves pause state", () => {
   const run = source();
-  const motor = recoverySpec(run, checkpoint);
-  assert.equal(motor.motorResume, run.id);
-  assert.equal(motor.motorTransfer, false);
-  assert.equal(motor.startPaused, true);
-  assert.equal(motor.episodes, 10);
+  for(const stage of ["motor","interaction"] as const)
+    assert.throws(()=>recoverySpec({...run,spec:{...run.spec,stage}},checkpoint),/no automatic/);
+  const skill = recoverySpec({...run,spec:{...run.spec,stage:"skill",skill:{network:"3A.1",generalist:true,motorVersion:2,step:90,population:8}}}, checkpoint);
+  assert.equal(skill.skill?.resume,run.id);
+  assert.equal(skill.startPaused,true);
+  assert.equal(skill.skill?.step,90);
   const combat = recoverySpec(
     {
       ...run,
@@ -107,11 +108,6 @@ test("recovery restores stage-specific population lineage and preserves pause st
   );
   assert.equal(combat.combatResume, run.id);
   assert.equal(combat.combatSource, undefined);
-  const interaction = recoverySpec(
-    { ...run, spec: { ...run.spec, stage: "interaction", interaction: "M0" } },
-    checkpoint,
-  );
-  assert.equal(interaction.interactionResume, run.id);
   assert.throws(
     () => recoverySpec(run, { ...checkpoint, episode: 10 }),
     /unfinished/,
@@ -136,10 +132,10 @@ test("restart recovery is durable, idempotent, links curricula and records missi
   const store = new Store(join(path, "state.sqlite"));
   try {
     const run = source();
-    run.spec.motorFullRunId = "plan";
-    run.spec.motorFullRunStage = 0;
+    run.spec.combatFullRunId = "plan";
+    run.spec.combatFullRunStage = 0;
     store.saveRun(run);
-    store.saveMotorFullRun({
+    store.saveCombatFullRun({
       id: "plan",
       status: "running",
       stageIndex: 0,
@@ -147,14 +143,13 @@ test("restart recovery is durable, idempotent, links curricula and records missi
       updatedAt: run.updatedAt,
       stages: [
         {
-          session: "M0",
+          session: "C0",
           agents: 2,
           episodes: 10,
           ticksPerEpisode: 10,
           tickMs: 100,
           seed: 42,
-          backend: "mineflayer",
-          minSuccessRate: 0,
+          minWinRate: 0,
           maxAttempts: 1,
           runIds: [run.id],
         },
@@ -190,7 +185,7 @@ test("restart recovery is durable, idempotent, links curricula and records missi
       store.getRun(run.id)?.recovery?.replacementRunId,
       "replacement",
     );
-    assert.deepEqual(store.motorFullRun("plan")?.stages[0].runIds, [
+    assert.deepEqual(store.combatFullRun("plan")?.stages[0].runIds, [
       run.id,
       "replacement",
     ]);
@@ -232,8 +227,6 @@ test("queued Minecraft workers wait for readiness and shutdown preserves recover
     undefined,
     undefined,
     undefined,
-    undefined,
-    undefined,
     () => ready,
   );
   try {
@@ -257,8 +250,8 @@ test("recovery rolls back a queued admission if its curriculum changes during va
   await mkdir(path);
   const store = new Store(join(path, "state.sqlite"));
   const run = source();
-  run.spec.motorFullRunId = "plan";
-  run.spec.motorFullRunStage = 0;
+  run.spec.combatFullRunId = "plan";
+  run.spec.combatFullRunStage = 0;
   const plan = {
     id: "plan",
     status: "running" as const,
@@ -267,14 +260,14 @@ test("recovery rolls back a queued admission if its curriculum changes during va
     updatedAt: run.updatedAt,
     stages: [
       {
-        session: "M0" as const,
+        session: "C0" as const,
         agents: 2,
         episodes: 10,
         ticksPerEpisode: 10,
         tickMs: 100,
         seed: 42,
         backend: "mineflayer" as const,
-        minSuccessRate: 0,
+        minWinRate: 0,
         maxAttempts: 1,
         runIds: [run.id],
       },
@@ -282,7 +275,7 @@ test("recovery rolls back a queued admission if its curriculum changes during va
   };
   try {
     store.saveRun(run);
-    store.saveMotorFullRun(plan);
+    store.saveCombatFullRun(plan);
     await mkdir(join(path, run.id));
     await writeFile(
       join(path, run.id, "checkpoint.json"),
@@ -293,7 +286,7 @@ test("recovery rolls back a queued admission if its curriculum changes during va
       artifactDir: path,
       stopped: () => false,
       enqueue: async (spec) => {
-        store.saveMotorFullRun({ ...plan, status: "cancelled" });
+        store.saveCombatFullRun({ ...plan, status: "cancelled" });
         const next = {
           ...run,
           id: "rolled-back",

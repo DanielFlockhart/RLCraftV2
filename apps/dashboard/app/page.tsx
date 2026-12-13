@@ -25,8 +25,8 @@ import { ArenaEditor } from "../components/arenas";
 import { PlaybackSetup, PlaybackControls } from "../components/playback";
 import { TrainingRulesEditor } from "../components/training-rules";
 import { ArchitectureExplorer } from "../components/architecture-explorer";
-import { GeneralTraining } from "../components/general-training";
-import { SkillTraining } from "../components/skill-training";
+
+import { PlayerTraining } from "../components/skill-training";
 import { Progress } from "../components/progress";
 import { Datasets } from "../components/datasets";
 import { GoalModels } from "../components/goal-models";
@@ -43,8 +43,6 @@ import { defaultInputs } from "@mlcraft/core";
 import { MinecraftIcon } from "../components/minecraft-icon";
 import { AgentDetails } from "../components/agent-details";
 import { AgentMinimap } from "../components/agent-minimap";
-import { LocomotionTraining } from "../components/locomotion-training";
-import { MotorTraining } from "../components/motor-training";
 import { SpeedrunWorkspace } from "../components/speedrun-workspace";
 import {isArbitration} from "../../../packages/core/src/curriculum";
 import {CurriculumWorkspace} from "../components/curriculum-workspace";
@@ -52,8 +50,7 @@ import {PlanningWorkspace} from "../components/planning-workspace";
 import {isGoal,isPerception,isMemory} from "../lib/training-progress";
 import {PerceptionTraining} from "../components/perception-training";
 import { SegmentationTraining } from "../components/segmentation-training";
-import { CombatTraining } from "../components/combat-training";
-import { InteractionTraining } from "../components/interaction-training";
+
 import { trainingPhases } from "../lib/training-stages";
 import type { Snapshot, RunSpec, Run, StageId } from "@mlcraft/core";
 const Simulate = dynamic(() => import("../components/simulate"), {loading: () => <p>Loading simulations…</p>});
@@ -357,18 +354,6 @@ export default function Dashboard() {
     setSpec((s) => ({ ...s, stage: stage ?? s.stage }));
     setModal(true);
   }
-  const specialists = trainingStage && selectedTrainingStage?.phase === 3 && (
-    <SkillTraining
-      key={trainingStage}
-      stage={trainingStage}
-      runs={runs}
-      available={data?.stages.some((s) => s.id === "skill") ?? false}
-      online={online}
-      act={act}
-      maxAgents={data?.capacity.maxAgents ?? 64}
-      metrics={data?.metrics ?? []}
-    />
-  );
   return (
     <div className="shell">
       <Suspense fallback={null}>
@@ -562,19 +547,10 @@ export default function Dashboard() {
               {trainingStage === "phase2b" && (
                 <SegmentationTraining online={online} />
               )}
-              {trainingStage === "phase3d" && (
-                <CombatTraining
-                  specialists={specialists}
-                  runs={runs}
-                  online={online}
-                  act={act}
-                  maxAgents={data?.capacity.maxAgents ?? 64}
-                />
-              )}
-              {trainingStage && selectedTrainingStage?.phase===3 && trainingStage!=="phase3d" && (
-                <GeneralTraining key={trainingStage} stage={trainingStage} name={selectedTrainingStage.name}
+              {trainingStage && selectedTrainingStage?.phase===3 && (
+                <PlayerTraining key={trainingStage} stage={trainingStage} name={selectedTrainingStage.name}
                    runs={runs} metrics={data?.metrics??[]} online={online} act={act} maxAgents={data?.capacity.maxAgents??64}
-                   legacy={trainingStage==="phase3a"?MotorTraining:trainingStage==="phase3b"?LocomotionTraining:trainingStage==="phase3c"?InteractionTraining:undefined}/>
+                   agents={data?.agents??[]}/>
               )}
               {trainingStage === "phase0" && (
                 <section className="phase-zero-preview">

@@ -4,7 +4,7 @@ Open [Curriculum integration](http://127.0.0.1:3000/?view=training&stage=phase9)
 
 ## Run a lesson
 
-1. Train the Phase 3 specialists listed on the lesson. Each selected checkpoint needs an evolved champion. Stop training before saving the composition.
+1. Train the Phase 3 generalists needed for the lesson. Select one checkpoint per phase. Each selected checkpoint needs an evolved champion. Stop training before saving the composition.
 2. Open Configuration, select the checkpoints and save the agent. Start with 9A.1 and a 3C.1 champion. A composition freezes checkpoint identities and hashes. If a source changes, save a new composition.
 3. Optionally attach compatible progression, perception and memory models. They require the project's Python learning environment. The decision timeline records recommendations, forecasts and candidate plans. Most lessons specify skill order. See [Phase 4 arbitration](arbitration.md) for dynamic 9F and 9G scenarios.
 4. Prepare the dedicated **MLCraft Curriculum Superflat** world when the managed Minecraft server is idle. This switches worlds and restarts the server. For Nether or End arenas, first rebuild the updated viewer plugin with `npm.cmd run server:prepare` while the server is stopped. The corresponding dimensions must be enabled.

@@ -1,3 +1,8 @@
+import {
+  finalists,
+  dropped,
+  trainingBlock,
+} from "../../../packages/core/src/neat-review.js";
 import type {
   CombatChampion,
   CombatFullRun,
@@ -24,6 +29,17 @@ export function remember(plan: CombatFullRun, candidate: CombatChampion) {
     library.push(candidate);
 }
 
+export function nextPractice(plan: CombatFullRun) {
+  const stage = plan.stages[plan.stageIndex];
+  return Object.values(plan.retention ?? {})
+    .filter(
+      (r) =>
+        r.practice &&
+        (stage.continuous || r.reference.session !== stage.session),
+    )
+    .sort((a, b) => a.round - b.round)[0];
+}
+
 export function priorChampion(plan: CombatFullRun) {
   const stage = plan.stages[plan.stageIndex];
   const library = (plan.champions ?? []).filter(
@@ -33,13 +49,7 @@ export function priorChampion(plan: CombatFullRun) {
   if (stage.duel && plan.curriculum === "catalog")
     return plan.stages[plan.stageIndex - 1]?.champion ?? library.at(-1);
   if (!stage.duel && plan.curriculum === "catalog") {
-    const weak = Object.values(plan.retention ?? {})
-      .filter(
-        (r) =>
-          r.practice &&
-          (stage.continuous || r.reference.session !== stage.session),
-      )
-      .sort((a, b) => a.round - b.round)[0];
+    const weak = nextPractice(plan);
     if (weak && (plan.reviewCounter ?? 0) % 4 !== 0) return weak.reference;
     // Also revisit drops observed by older controllers, before rehearsal was available.
     const unresolved = plan.stages.find(
@@ -94,7 +104,14 @@ export function duelTarget(
   length: number,
 ) {
   const completed = Math.floor((base - start) / length);
-  return Math.min(limit, start + (completed < 3 ? 3 : completed + 2) * length);
+  return Math.min(
+    limit,
+    start +
+      (completed < 3
+        ? trainingBlock(0)
+        : completed + trainingBlock(completed)) *
+        length,
+  );
 }
 
 export async function assessDuels(root: string, plan: CombatFullRun, run: Run) {
@@ -200,14 +217,14 @@ export async function panelScore(
 export function beginReview(
   plan: CombatFullRun,
   source: string,
-  finalists?: number[],
+  slots?: number[],
 ) {
   const stage = plan.stages[plan.stageIndex];
   stage.review = {
     source,
     round: (plan.reviewCounter ?? 0) + 1,
     prior: priorChampion(plan),
-    candidates: finalists?.length ? finalists : [0],
+    candidates: finalists(slots),
     scores: [],
   };
   stage.evaluationRunId = undefined;
@@ -277,7 +294,7 @@ export function reviewTask(plan: CombatFullRun) {
         reference: review.prior,
         delta: review.regressionDelta,
         repeat: review.repeatDelta,
-        practice: (review.repeatDelta ?? 0) < -0.1 - Number.EPSILON,
+        practice: dropped(review.repeatDelta ?? 0),
       };
     }
     for (const [i, opponent] of (review.opponents ?? []).entries()) {

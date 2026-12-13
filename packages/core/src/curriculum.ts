@@ -1,4 +1,4 @@
-import type { NetworkId } from "./phase3.js";
+import { phaseGeneralist, type NetworkId } from "./phase3.ts";
 
 import type {
   Hazard,
@@ -58,6 +58,11 @@ export const operations = {
   escape: ["3I.1", 0, "Reach safety"],
   gate: ["3H.1", 1, "Open the gate"],
 } as const satisfies Record<string, readonly [NetworkId, number, string]>;
+// Scenario steps still address individual tasks, but each phase has one frozen controller.
+export const curriculumTasks: NetworkId[] = [
+  ...new Set(Object.values(operations).map(row=>row[0])), "3D.1", "3D.3"
+];
+export const curriculumGeneralists = [...new Set(curriculumTasks.map(phaseGeneralist))];
 export type Op = keyof typeof operations;
 export type Phase9Id =
   `phase9${"a" | "b" | "c" | "d" | "e" | "f" | "g" | "h" | "i" | "j" | "k" | "l" | "m" | "n"}`;

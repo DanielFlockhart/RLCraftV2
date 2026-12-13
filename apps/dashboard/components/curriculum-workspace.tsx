@@ -20,6 +20,7 @@ import {
   isArbitration,
   type Phase4Id,
   operations,
+  curriculumGeneralists as networks,
   modes,
   difficulties,
   gates,
@@ -32,7 +33,7 @@ import {
 } from "../../../packages/core/src/curriculum";
 import {
   networkPhase,
-  phase3Networks,
+  phaseGeneralist,
   type NetworkId,
 } from "../../../packages/core/src/phase3";
 import { MinecraftIcon } from "./minecraft-icon";
@@ -60,16 +61,12 @@ const tabs = [
 ] as const;
 const base = "/api/control/curriculum";
 const href = (id: string) => "/?view=training&stage=" + id;
+const phaseList=(tasks:NetworkId[])=>[...new Set(tasks.map(n=>n.slice(0,2)))];
 const short = (id?: string) => id?.slice(0, 8) ?? "—";
 const pct = (v?: number) => (v === undefined ? "—" : v.toFixed(1) + "%");
-const networks: NetworkId[] = [
-  ...new Set(Object.values(operations).map((row) => row[0])),
-  "3D.1",
-  "3D.3",
-];
 type Inventory = {
   models: { network: string; label: string; id: string }[];
-  choices: { id: string; step: number; network: NetworkId; status: string }[];
+  choices: { id: string; step?: number; session?: string; network: NetworkId; status: string }[];
   world: { ready: boolean; reason: string };
 };
 type Trace = DecisionTrace & {
@@ -491,7 +488,7 @@ export function CurriculumWorkspace({
                   {l.objective !== l.name && <p>{l.objective}</p>}
                   <small>
                     {l.dimension} ·{" "}
-                    {l.networks.join(" → ") || "Pending controller"}
+                    {phaseList(l.networks).join(" → ") || "Pending controller"}
                   </small>
                   <ol>
                     {l.events?.map((e) => (
@@ -630,7 +627,7 @@ export function CurriculumWorkspace({
                 {!missing.length
                   ? planReasons(lesson)
                   : (lesson.blocked ??
-                    "Missing champions · " + missing.join(", "))}
+                    "Missing champions · " + phaseList(missing).join(", "))}
               </p>
             )}
             {!world?.ready && (
@@ -677,7 +674,7 @@ export function CurriculumWorkspace({
           <section className={s.card}>
             <h3>Agent composition</h3>
             <p>
-              Frozen specialist champions · Mineflayer observations ·{" "}
+              Frozen generalist champions · Mineflayer observations ·{" "}
               {config?.arbitration?.model
                 ? "Learned arbitration"
                 : "Rule-based arbitration"}
@@ -693,7 +690,7 @@ export function CurriculumWorkspace({
                 disabled={!config}
                 onClick={() => {
                   if (config) {
-                    setSources(config.sources);
+                    setSources(Object.fromEntries(Object.entries(config.sources).filter(([key])=>!key.startsWith("3") || networks.includes(key as NetworkId))));
                     setRules(config.arbitration?.rules ?? defaults);
                     setModel(config.arbitration?.model ?? "");
                   }
@@ -805,7 +802,7 @@ export function CurriculumWorkspace({
             {networks.map((n) => (
               <div className={s.row} key={n}>
                 <Link href={href(networkPhase(n))}>
-                  {n} · {phase3Networks[n][0]} ↗
+                  {n.slice(0,2)} generalist ↗
                 </Link>
                 <select
                   aria-label={n}
@@ -826,12 +823,12 @@ export function CurriculumWorkspace({
                     .filter((c) => c.network === n)
                     .map((c) => (
                       <option key={c.id} value={c.id}>
-                        {short(c.id)} · Step {c.step + 1} · {c.status}
+                        {short(c.id)} · {c.session ?? "Lesson "+((c.step ?? 0)+1)} · {c.status}
                       </option>
                     ))}
                 </select>
                 <small>
-                  {lesson.networks.includes(n) ? "Required" : "Optional"}
+                  {lesson.networks.some(task=>phaseGeneralist(task)===n) ? "Required" : "Optional"}
                 </small>
               </div>
             ))}
@@ -946,7 +943,7 @@ export function CurriculumWorkspace({
         <section className={s.card}>
           <h3>Matched scenarios</h3>
           <p>
-            Compare rules against a 4B candidate using identical specialists,
+            Compare rules against a 4B candidate using identical generalists,
             thresholds and seeds. Promotion requires a qualifying improvement at
             difficulty 4 over at least 40 trials.
           </p>
@@ -1301,7 +1298,7 @@ export function CurriculumWorkspace({
                     )}
                     <pre>{JSON.stringify(d, null, 2)}</pre>
                     <Link href={href(networkPhase(d.network))}>
-                      Open {d.network} training ↗
+                      Open {d.network.slice(0,2)} training ↗
                     </Link>
                   </details>
                 ))}

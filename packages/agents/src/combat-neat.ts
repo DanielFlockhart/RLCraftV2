@@ -1,3 +1,4 @@
+import {NeatPolicy,NeatTrainer} from "./neat-runtime.js";
 import type {
   Action,
   CombatBehavior,
@@ -5,23 +6,17 @@ import type {
   Policy,
   PolicyObservation,
   RunSpec,
-  Trainer,
   Transition,
 } from "@mlcraft/core";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { MOTOR_TRIALS_PER_EVOLUTION } from "../../core/src/motor.js";
-import { combatMobTypes, combatMobTemperament, combatTrialPlan, combatDuelGenomeSlot, combatDuelPopulationOrder, combatRebatchEpisode } from "../../core/src/combat.js";
+import { combatMobTypes, combatMobTemperament, combatDuelGenomeSlot, combatDuelPopulationOrder, combatRebatchEpisode } from "../../core/src/combat.js";
 import {
   clamp,
-  COMPATIBILITY_THRESHOLD,
   NeatPopulation,
   SPECIES_STAGNATION_GENERATIONS,
-  TRANSFER_COMPATIBILITY_THRESHOLD,
-  validGenome,
   upgradeNeatSchema,
-  type Genome,
-  type SpeciesLineage,
 } from "./neat-learning.js";
 import { combatBudget, combatSpeciesTarget } from "./neat-diversity.js";
 import { combatBehaviorNiche } from "./combat-diversity.js";
@@ -449,6 +444,7 @@ export class CombatNeat extends NeatPopulation<CombatBehavior> {
     private artifactRoot = process.env.ARTIFACT_DIR,
     initialization?: "random-agent",
   ) {
+    if (spec.skill) throw Error("Combat uses the general PvP population");
     super(
       spec,
       inputNames.length,
@@ -483,107 +479,23 @@ export class CombatNeat extends NeatPopulation<CombatBehavior> {
       const saved = checkpoint.resumeState;
       if (!saved) {
         if (spec.combatRebatch) throw new Error("Changing combat batch size requires a resumable checkpoint");
-        this.restoreLegacyPopulation(checkpoint);
+        this.restoreLegacyPopulation(checkpoint, spec.combat, inputNames, outputNames);
         return;
       }
       if (
-        checkpoint.kind !== "neat-rl" ||
-        saved?.version !== 1 ||
         (!spec.combatTransfer && (checkpoint.session !== spec.combat || !!checkpoint.duel !== !!spec.combatDuel)) ||
         checkpoint.seed !== spec.seed ||
-        (!spec.combatTransfer && !spec.combatRebatch && checkpoint.agents !== spec.agents) ||
-        checkpoint.population?.length !== this.trial(1).population ||
-        JSON.stringify(checkpoint.inputs) !== JSON.stringify(inputNames) ||
-        JSON.stringify(checkpoint.outputs) !== JSON.stringify(outputNames) ||
-        !Number.isSafeInteger(checkpoint.episode) ||
-        checkpoint.episode < 0 ||
-        !Number.isSafeInteger(checkpoint.generation) ||
-        checkpoint.generation < 0 ||
-        !Number.isSafeInteger(checkpoint.species) ||
-        checkpoint.species < 1 ||
-        !Number.isFinite(checkpoint.generationBestFitness) ||
-        !Number.isSafeInteger(saved.randomState) ||
-        saved.randomState < 0 ||
-        !Number.isSafeInteger(saved.nextInnovation) ||
-        saved.nextInnovation < 1 ||
-        !Number.isSafeInteger(saved.nextNode) ||
-        saved.nextNode < 1 ||
-        !Number.isSafeInteger(saved.nextSpeciesId) ||
-        saved.nextSpeciesId < 1 ||
-        !Number.isSafeInteger(saved.lastGlobalImproved) ||
-        (saved.evolutionVersion !== undefined &&
-          saved.evolutionVersion !== 1 &&
-          saved.evolutionVersion !== 2 && saved.evolutionVersion !== 3) ||
-        (saved.evolutionVersion >= 2 &&
-          (!Number.isFinite(saved.compatibilityThreshold) ||
-            saved.compatibilityThreshold < 0.03 ||
-            saved.compatibilityThreshold > 1.2)) ||
-        typeof saved.hasChampion !== "boolean" ||
-        !Array.isArray(saved.innovations) ||
-        !Array.isArray(saved.splitNodes) ||
-        !Array.isArray(saved.evaluated) ||
-        !Array.isArray(checkpoint.speciesLineages) ||
-        !Array.isArray(checkpoint.speciesHistory) ||
-        checkpoint.population.some(
-          (genome: Genome) => !validGenome(genome),
-        )
-      )
-        throw new Error(
-          "Combat checkpoint cannot restore the complete NEAT state",
-        );
-      this.state = saved.randomState;
-      // Preserve the entire in-flight generation. Only reproduction changes at its boundary.
-      if (saved.evolutionVersion === 3) {
-        const d = saved.diversity;
-        if (!d || !Array.isArray(d.archive) || !Array.isArray(d.history) ||
-            !Array.isArray(d.origins) || !Number.isSafeInteger(d.stale) ||
-            d.archive.some((a: { genome: Genome }) => !validGenome(a.genome)))
-          throw new Error("Invalid combat diversity checkpoint");
-        if (spec.combatTransfer) {
-          this.diversity.history = d.history;
-          this.diversity.origins = d.origins;
-          this.diversity.cohorts = d.cohorts;
-        } else this.diversity = d;
-      }
-      this.compatibilityThreshold =
-        saved.evolutionVersion >= 2 &&
-        Number.isFinite(saved.compatibilityThreshold)
-          ? saved.compatibilityThreshold
-          : COMPATIBILITY_THRESHOLD;
-      this.innovations = new Map(saved.innovations);
-      this.splitNodes = new Map(saved.splitNodes);
+        (!spec.combatTransfer && !spec.combatRebatch && checkpoint.agents !== spec.agents)
+      ) throw new Error("Combat checkpoint cannot restore the complete NEAT state");
+      this.restorePopulation(checkpoint, inputNames, outputNames, !!spec.combatTransfer);
       if (spec.combatRecall) {
         const {runId, slot} = spec.combatRecall;
         const prior = upgradeCheckpoint(JSON.parse(readFileSync(resolve(root, runId, "checkpoint.json"), "utf8")));
-        const teacher = slot === undefined ? prior.champion : prior.population[slot];
-        if (!validGenome(teacher) || JSON.stringify(prior.inputs) !== JSON.stringify(inputNames) ||
-            JSON.stringify(prior.outputs) !== JSON.stringify(outputNames) ||
-            !teacher.connections.every((e: Genome["connections"][number]) =>
-              this.innovations.get(e.from + ":" + e.to) === e.innovation))
-          throw new Error("Incompatible combat recall lineage");
-        this.recall = this.copy(teacher);
+        this.restoreTeacher(prior, slot, inputNames, outputNames);
       }
-      this.nextInnovation = saved.nextInnovation;
-      this.nextNode = saved.nextNode;
-      this.genomes = structuredClone(checkpoint.population).map((genome: Genome) => ({
-        ...genome,
-        wins: Number.isSafeInteger(genome.wins) ? genome.wins : 0,
-      }));
-      this.evaluated = new Map(
-        saved.evaluated.map(([index, scenarios]: [number, number[]]) => [
-          index,
-          new Set(scenarios),
-        ]),
-      );
-      this.heldoutRewards = new Map(saved.heldoutRewards ?? []);
-      this.trainingBehaviors = new Map(saved.trainingBehaviors ?? []);
-      this.behaviorNiches = Number(checkpoint.behaviorNiches) || 0;
-      this.behaviorPreserved = Number(checkpoint.behaviorPreserved) || 0;
-      this.overflowImmigrants = Number(checkpoint.overflowImmigrants) || 0;
-      this.heldoutPopulationMeanReward = Number(saved.heldoutPopulationMeanReward) || 0;
-      this.episode = spec.combatRebatch ? combatRebatchEpisode(
+      if (spec.combatRebatch) this.episode = combatRebatchEpisode(
         checkpoint.episode, checkpoint.generation, checkpoint.agents, spec.agents, this.trial(1).population, spec.combatDuel || spec.continuous,
-      ) : checkpoint.episode;
+      );
       if (spec.combatDuel && !spec.combatTransfer && !spec.combatRebatch) {
         const { batches } = this.trial(1);
         const nextScenario = Math.ceil(this.episode / batches) * batches + 1;
@@ -591,48 +503,6 @@ export class CombatNeat extends NeatPopulation<CombatBehavior> {
         if (!Number.isSafeInteger(start) || start < 1 || start > nextScenario || (start - 1) % batches !== 0)
           throw new Error("Combat checkpoint has an invalid duel matchmaking boundary");
         this.duelPopulationPairingFrom = start;
-      }
-      this.generation = checkpoint.generation;
-      this.species = checkpoint.species;
-      this.generationBestFitness = checkpoint.generationBestFitness;
-      this.generationMeanFitness = Number(checkpoint.generationMeanFitness) || 0;
-      this.generationBestWins = Number(checkpoint.generationBestWins) || 0;
-      this.nextSpeciesId = saved.nextSpeciesId;
-      this.lastGlobalImproved = saved.lastGlobalImproved;
-      this.lineages = structuredClone(checkpoint.speciesLineages).map((lineage: SpeciesLineage) => ({
-        ...lineage,
-        bestWins: Number.isSafeInteger(lineage.bestWins) ? lineage.bestWins : -1,
-        representative: { ...lineage.representative, wins: Number(lineage.representative.wins) || 0 },
-      }));
-      this.history = structuredClone(checkpoint.speciesHistory);
-      this.champion =
-        saved.hasChampion && checkpoint.champion
-          ? { ...structuredClone(checkpoint.champion), wins: Number(checkpoint.champion.wins) || 0 }
-          : undefined;
-      if (spec.combatTransfer) {
-        this.episode =
-          this.generation * this.trial(1).episodesPerEvolution;
-        this.evaluated.clear();
-        this.heldoutRewards.clear();
-        this.trainingBehaviors.clear();
-        this.behaviorNiches = 0;
-        this.behaviorPreserved = 0;
-        this.overflowImmigrants = 0;
-        this.heldoutPopulationMeanReward = 0;
-        this.genomes.forEach((genome) => {
-          genome.fitness = 0;
-          genome.wins = 0;
-        });
-        this.champion = undefined;
-        this.generationBestFitness = 0;
-        this.generationMeanFitness = 0;
-        this.generationBestWins = 0;
-        this.lastGlobalImproved = this.generation;
-        this.lineages.forEach((lineage) => {
-          lineage.bestFitness = 0;
-          lineage.bestWins = -1;
-          lineage.lastImproved = this.generation;
-        });
       }
       return;
     }
@@ -647,68 +517,7 @@ export class CombatNeat extends NeatPopulation<CombatBehavior> {
           ),
         ),
       );
-      const legacyInputs =
-        JSON.stringify(checkpoint.inputs) ===
-        JSON.stringify(inputNames.slice(0, -1));
-      if (
-        checkpoint.kind !== "neat-rl" ||
-        !validGenome(checkpoint.champion) ||
-        (!legacyInputs &&
-          JSON.stringify(checkpoint.inputs) !== JSON.stringify(inputNames)) ||
-        JSON.stringify(checkpoint.outputs) !== JSON.stringify(outputNames)
-      )
-        throw new Error("Combat source checkpoint is incompatible");
-      const original: Genome = spec.combatCandidate === undefined ? checkpoint.champion : checkpoint.population?.[spec.combatCandidate];
-      if (!validGenome(original)) throw new Error("Missing frozen candidate");
-      const remap = (id: number) =>
-        legacyInputs && id >= inputNames.length - 1 ? id + 1 : id;
-      const source: Genome = legacyInputs
-        ? {
-            fitness: original.fitness,
-            wins: Number(original.wins) || 0,
-            nodes: [
-              ...original.nodes.map((node) => ({
-                ...node,
-                id: remap(node.id),
-              })),
-              { id: inputNames.length - 1, depth: 0 },
-            ],
-            connections: original.connections.map((connection) => ({
-              ...connection,
-              from: remap(connection.from),
-              to: remap(connection.to),
-            })),
-          }
-        : original;
-      for (const connection of source.connections) {
-        this.innovations.set(
-          `${connection.from}:${connection.to}`,
-          connection.innovation,
-        );
-        this.nextInnovation = Math.max(
-          this.nextInnovation,
-          connection.innovation + 1,
-        );
-      }
-      this.nextNode = Math.max(
-        this.nextNode,
-        ...source.nodes.map((node) => node.id + 1),
-      );
-      if (spec.component !== "evaluation")
-        this.compatibilityThreshold = TRANSFER_COMPATIBILITY_THRESHOLD;
-      const { population } = this.trial(1);
-      this.genomes = Array.from({ length: population }, (_, index) => {
-        if (
-          spec.component !== "evaluation" &&
-          index >= Math.ceil(population * 0.75)
-        )
-          return this.initial();
-        const genome = this.copy(source);
-        if (index && spec.component !== "evaluation") this.mutate(genome);
-        return genome;
-      });
-      if (spec.component === "evaluation")
-        this.champion = { ...this.copy(source), fitness: source.fitness, wins: Number(source.wins) || 0 };
+      this.loadCandidate(checkpoint, spec.combatCandidate, inputNames, outputNames);
       if (spec.combatOpponent) {
         const other = new CombatNeat({...spec, combatOpponent:undefined,
           combatSource:spec.combatOpponent.runId, combatCandidate:spec.combatOpponent.slot}, root);
@@ -716,121 +525,6 @@ export class CombatNeat extends NeatPopulation<CombatBehavior> {
         for (let i=1; i<spec.agents; i+=2) this.genomes[i] = this.copy(other.champion);
       }
     }
-  }
-  private restoreLegacyPopulation(checkpoint: any) {
-    this.evolutionVersion = 3;
-    this.compatibilityThreshold = COMPATIBILITY_THRESHOLD;
-    const legacyInputs =
-      JSON.stringify(checkpoint.inputs) ===
-      JSON.stringify(inputNames.slice(0, -1));
-    if (
-      checkpoint.kind !== "neat-rl" ||
-      checkpoint.session !== this.spec.combat ||
-      checkpoint.seed !== this.spec.seed ||
-      (!legacyInputs &&
-        JSON.stringify(checkpoint.inputs) !== JSON.stringify(inputNames)) ||
-      JSON.stringify(checkpoint.outputs) !== JSON.stringify(outputNames) ||
-      !Number.isSafeInteger(checkpoint.generation) ||
-      checkpoint.generation < 0 ||
-      !Array.isArray(checkpoint.population) ||
-      checkpoint.population.length !== this.trial(1).population ||
-      checkpoint.population.some(
-        (genome: Genome) =>
-          !Array.isArray(genome.nodes) || !Array.isArray(genome.connections),
-      ) ||
-      !Array.isArray(checkpoint.speciesLineages) ||
-      !Array.isArray(checkpoint.speciesHistory)
-    )
-      throw new Error("Legacy checkpoint has no compatible full population");
-    const remap = (id: number) =>
-      legacyInputs && id >= inputNames.length - 1 ? id + 1 : id;
-    const convert = (genome: Genome): Genome => ({
-      fitness: 0,
-      wins: 0,
-      nodes: [
-        ...genome.nodes.map((node) => ({ ...node, id: remap(node.id) })),
-        ...(legacyInputs ? [{ id: inputNames.length - 1, depth: 0 }] : []),
-      ],
-      connections: genome.connections.map((connection) => ({
-        ...connection,
-        from: remap(connection.from),
-        to: remap(connection.to),
-      })),
-    });
-    this.genomes = checkpoint.population.map(convert);
-    this.champion =
-      checkpoint.generation > 0 && checkpoint.champion
-        ? {
-            ...convert(checkpoint.champion),
-            fitness: checkpoint.champion.fitness,
-            wins: Number(checkpoint.champion.wins) || 0,
-          }
-        : undefined;
-    this.lineages = checkpoint.speciesLineages.map(
-      (lineage: SpeciesLineage) => ({
-        ...lineage,
-        bestWins: -1,
-        representative: convert(lineage.representative),
-      }),
-    );
-    this.history = structuredClone(checkpoint.speciesHistory);
-    this.generation = checkpoint.generation;
-    this.episode =
-      this.generation *
-      this.trial(1).episodesPerEvolution;
-    this.species = Math.max(1, this.lineages.length);
-    this.generationBestFitness = Number(checkpoint.generationBestFitness) || 0;
-    this.generationMeanFitness = Number(checkpoint.generationMeanFitness) || 0;
-    this.nextSpeciesId = Math.max(
-      1,
-      ...this.lineages.map((lineage) => lineage.id + 1),
-      ...this.history.flatMap((entry) =>
-        entry.species.map((species) => species.id + 1),
-      ),
-    );
-    this.lastGlobalImproved = this.champion ? this.generation : 0;
-    this.state =
-      (this.spec.seed ^ Math.imul(this.generation + 1, 0x9e3779b9)) >>> 0;
-    const graphs = [
-      ...this.genomes,
-      ...this.lineages.map((lineage) => lineage.representative),
-      ...(this.champion ? [this.champion] : []),
-    ];
-    for (const genome of graphs) {
-      for (const node of genome.nodes)
-        this.nextNode = Math.max(this.nextNode, node.id + 1);
-      for (const connection of genome.connections) {
-        this.nextInnovation = Math.max(
-          this.nextInnovation,
-          connection.innovation + 1,
-        );
-        this.innovations.set(
-          `${connection.from}:${connection.to}`,
-          connection.innovation,
-        );
-      }
-    }
-    // Legacy checkpoints omitted the split registry. Recover splits still
-    // represented in a genome; extinct splits receive new innovations later.
-    for (const genome of graphs)
-      for (const connection of genome.connections.filter(
-        (edge) => !edge.enabled,
-      )) {
-        const split = genome.nodes.find(
-          (node) =>
-            node.id >= inputNames.length + 1 + outputNames.length &&
-            genome.connections.some(
-              (edge) => edge.from === connection.from && edge.to === node.id,
-            ) &&
-            genome.connections.some(
-              (edge) => edge.from === node.id && edge.to === connection.to,
-            ),
-        );
-        if (split) this.splitNodes.set(connection.innovation, split.id);
-      }
-  }
-  protected trial(episode: number) {
-    return combatTrialPlan(episode, this.spec.agents, this.spec.combatPopulation);
   }
   protected override assignGenome(index: number, candidate: number) {
     this.motion.set(index, new CombatMotion());
@@ -1001,25 +695,7 @@ export class CombatNeat extends NeatPopulation<CombatBehavior> {
   }
 }
 
-export class CombatPolicy implements Policy {
-  constructor(
-    private population: CombatNeat,
-    private index: number,
-  ) {}
-  async reset(_seed: number) {
-    this.population.assign(this.index);
-  }
-  async act(observation: PolicyObservation) {
-    return this.population.act(this.index, observation);
-  }
-  inspectInputs() {
-    return this.population.inspectInputs(this.index);
-  }
-  inspectModel() {
-    return this.population.inspect("policy", this.index);
-  }
-  async close() {}
-}
+export class CombatPolicy extends NeatPolicy<CombatBehavior> {}
 /** Load a frozen champion for a downstream skill caller. Call reset before act. */
 export function loadCombatSkill(
   sourceRunId: string,
@@ -1095,20 +771,8 @@ export class ScriptedCombatPolicy implements Policy {
   }
 }
 
-export class CombatTrainer implements Trainer {
-  constructor(private population: CombatNeat) {}
-  async observe(agentId: string, transition: Transition) {
-    const index = Number(agentId.slice(agentId.lastIndexOf(":") + 1));
-    this.population.observe(index, transition.reward, transition.won === true, transition.combatBehavior);
-  }
-  async endEpisode(_episode: number) {
-    this.population.endEpisode();
-    return this.population.report();
-  }
-  async checkpoint() {
-    return this.population.checkpoint();
-  }
-  inspectModel() {
-    return this.population.inspect("trainer");
+export class CombatTrainer extends NeatTrainer<CombatBehavior,ReturnType<CombatNeat["checkpoint"]>> {
+  protected behavior(_index:number, transition:Transition) {
+    return transition.combatBehavior;
   }
 }

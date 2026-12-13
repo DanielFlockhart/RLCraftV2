@@ -25,7 +25,7 @@ class RandomSurvival:
         self.goal = progression.network(self.encoder, dict(width=256, layers=2, dropout=.1)).eval()
         self.selector = arbitration.selector().eval()
         self.skills = skills
-        # A goal-conditioned link from the integrated state to the specialist bank.
+        # A goal-conditioned link from the integrated state to the available skill tasks.
         self.router = nn.Sequential(nn.Linear(32 + 128 + 32 + 8 + 16, 128), nn.Tanh(),
                                     nn.Linear(128, len(skills))).eval()
         self.frames = deque(maxlen=3)

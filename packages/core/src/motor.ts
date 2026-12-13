@@ -23,6 +23,11 @@ export function motorTrialPlan(episode: number, agents: number, population = Mat
   };
 }
 
+// Population assignment and the worker must agree on every batch boundary.
+export function playerTrialPlan(spec:import("./index.js").RunSpec,episode:number) {
+  return motorTrialPlan(episode,spec.agents,spec.stage==="pvp"?spec.combatPopulation:spec.skill?.population);
+}
+
 function random(seed: number) {
   let state = seed >>> 0;
   return () =>

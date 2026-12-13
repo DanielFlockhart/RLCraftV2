@@ -52,16 +52,7 @@ export async function stageCombatCommit(
   const trial = metrics.find((m) => m.kind === "combat-trial")!;
   const evolution = metrics.find((m) => m.kind === "evolution");
   const { runId, episode } = trial;
-  if (
-    !trial.combat ||
-    checkpoint.runId !== runId ||
-    checkpoint.episode !== episode ||
-    checkpoint.kind !== "neat-rl" ||
-    !Array.isArray(checkpoint.population) ||
-    !checkpoint.population.length ||
-    !checkpoint.resumeState ||
-    JSON.parse(episodeRow).episode !== episode
-  )
+  if (!trial.combat || JSON.parse(episodeRow).episode !== episode)
     throw Error("Inconsistent combat episode");
   const lines: Partial<Record<FileName, string>> = {
     "combat-trials.jsonl":
@@ -88,16 +79,10 @@ export function stageSkillCommit(
   if (
     !metric.interaction ||
     metric.kind !== "interaction-trial" ||
-    checkpoint.runId !== runId ||
-    checkpoint.episode !== episode ||
-    checkpoint.kind !== "neat-rl" ||
-    !checkpoint.resumeState ||
-    !Array.isArray(checkpoint.population) ||
-    !checkpoint.population.length ||
     JSON.parse(trial).episode !== episode ||
     !results.trim()
   )
-    throw Error("Inconsistent specialist episode");
+    throw Error("Inconsistent skill episode");
   return stageNeatCommit(dir, checkpoint, runId, episode, {
     "interaction-trials.jsonl": trial,
     "skill-results.jsonl": results,
@@ -116,6 +101,19 @@ async function stageNeatCommit(
   episode: number,
   lines: Partial<Record<FileName, string>>,
 ) {
+  if (
+    checkpoint.runId !== runId ||
+    checkpoint.episode !== episode ||
+    checkpoint.kind !== "neat-rl" ||
+    !checkpoint.resumeState ||
+    !Array.isArray(checkpoint.population) ||
+    !checkpoint.population.length
+  )
+    throw Error(
+      lines["combat-trials.jsonl"]
+        ? "Inconsistent combat episode"
+        : "Inconsistent skill episode",
+    );
   const logs: Commit["logs"] = {};
   for (const file of files)
     if (lines[file])
@@ -224,7 +222,11 @@ export async function reconcileCombat(
   run: Run,
   store: Pick<Store, "metrics" | "metric" | "saveRun">,
 ) {
-  if (!["pvp","skill"].includes(run.spec.stage) || run.spec.component !== "pipeline") return;
+  if (
+    !["pvp", "skill"].includes(run.spec.stage) ||
+    run.spec.component !== "pipeline"
+  )
+    return;
   const dir = resolve(root, run.id),
     intent = resolve(dir, "combat-commit.json");
   if (!(await length(intent))) return;
@@ -233,7 +235,10 @@ export async function reconcileCombat(
     commit.runId !== run.id ||
     commit.episode > run.spec.episodes ||
     !commit.logs["metrics.jsonl"] ||
-    (run.spec.stage === "skill" ? !commit.logs["interaction-trials.jsonl"] || !commit.logs["skill-results.jsonl"] : !commit.logs["combat-trials.jsonl"]) ||
+    (run.spec.stage === "skill"
+      ? !commit.logs["interaction-trials.jsonl"] ||
+        !commit.logs["skill-results.jsonl"]
+      : !commit.logs["combat-trials.jsonl"]) ||
     !commit.logs["episodes.jsonl"]
   )
     throw Error("Combat recovery identity mismatch");

@@ -1,3 +1,4 @@
+import { curriculumSession } from "../packages/core/src/phase3.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -74,7 +75,7 @@ test("Phase 9 routes, lesson capabilities and reproducible arenas", () => {
         assert.equal(curriculumDimension, l.dimension.toLowerCase());
       const spec = runSchema.parse({
         stage: "skill",
-        skill: fixture.steps[0].fixture.session,
+        skill: curriculumSession(fixture.steps[0].fixture.session),
         backend: "mineflayer",
         mode: "minecraft",
         component: "evaluation",
@@ -233,7 +234,7 @@ test("control validates a real frozen champion and collects worker evidence with
     tickMs: 100,
     ticksPerEpisode: 50,
     mode: "minecraft",
-    skill: { network: "3C.1", step: 0, population: 8 },
+    skill: { network: "3C.1",generalist:true, step: 0, population: 8 },
   };
   const model = new MotorNeat(spec, dir),
     id = randomUUID();
@@ -290,6 +291,12 @@ test("control validates a real frozen champion and collects worker evidence with
       payload: { name: "Agent", sources: { "3C.1": id } },
     });
     assert.equal(c.statusCode, 200, c.body);
+    assert.equal(c.json().sources["3C.3"],id);
+    const inventory=await app.inject({url:"/curriculum/components"});
+    assert.deepEqual(inventory.json().choices.map((c:{network:string})=>c.network),["3C.1"]);
+    const incompatible=await app.inject({method:"POST",url:"/curriculum/compositions/validate",payload:{name:"Bad",sources:{"3C.3":id}}});
+    assert.ok(incompatible.statusCode>=400);
+    assert.equal(c.json().hashes["3C.3"],c.json().hashes["3C.1"]);
     const r = await app.inject({
       method: "POST",
       url: "/curriculum/runs",

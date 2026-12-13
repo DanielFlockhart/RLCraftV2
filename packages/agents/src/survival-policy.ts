@@ -1,3 +1,4 @@
+import { currentVersions } from "../../core/src/skill-course.js";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -19,9 +20,8 @@ import { MotorNeat, MotorPolicy } from "./motor-neat.js";
 import { InteractionPolicy } from "./interaction-neat.js";
 import { CombatNeat, CombatPolicy, loadCombatSkill } from "./combat-neat.js";
 import {
-  networkIds,
-  phase3Networks,
-  combatTracks,
+  generalistIds,
+  phaseGeneralist,
   type NetworkId,
 } from "../../core/src/phase3.js";
 import {
@@ -31,13 +31,21 @@ import {
   type Choice,
 } from "../../core/src/arbitration.js";
 
-// Each specialist gets a different reproducible genome. No population evolves.
-export function randomSpecialists(model: RandomArchitecture) {
-  return networkIds.map((network, index) => {
-    const combat = combatTracks[network]?.at(-1);
+// Each phase gets a different reproducible genome. No population evolves.
+export function randomGeneralists(model: RandomArchitecture) {
+  return generalistIds.map((network, index) => {
+    const combat = network === "3D.1" ? "C10" : undefined;
     const spec: RunSpec = {
       stage: combat ? "pvp" : "skill",
-      skill: { network, step: 3, population: 8 },
+      skill: combat
+        ? undefined
+        : {
+            network,
+            generalist: true,
+            ...currentVersions(network),
+            step: 3,
+            population: 8,
+          },
       combat,
       mode: "minecraft",
       component: "evaluation",
@@ -113,7 +121,7 @@ export class SurvivalPolicy implements Policy {
     private player: () => Bot,
   ) {
     this.frozen = source.random
-      ? randomSpecialists(source.random)
+      ? randomGeneralists(source.random)
       : (source.controllers ?? []).map((c) => ({ c, policy: load(c, root) }));
     if (!this.frozen.length) throw Error("Missing survival controller");
   }
@@ -163,19 +171,19 @@ export class SurvivalPolicy implements Policy {
         hyperparameters: {
           seed: r.seed,
           architecture: r.version,
-          specialists: networkIds.length,
+          generalists: generalistIds.length,
         },
         nodes: [
           ...nodes,
-          ...networkIds.map((id) => ({
+          ...generalistIds.map((id) => ({
             id,
-            label: phase3Networks[id][0],
-            kind: "specialist",
+            label: id.slice(0, 2) + " generalist",
+            kind: "generalist",
           })),
         ],
         edges: [
           ...links.map(([a, b]) => ({ from: String(a), to: String(b) })),
-          ...networkIds.flatMap((id) => [
+          ...generalistIds.flatMap((id) => [
             { from: "5", to: id },
             { from: id, to: "6" },
           ]),
@@ -339,7 +347,11 @@ export class SurvivalPolicy implements Policy {
         this.frozen.find(({ c }) => pattern.test(c.skill?.network ?? c.stage));
       const { policy, c } =
         (selected &&
-          this.frozen.find((s) => s.c.skill?.network === selected)) ||
+          this.frozen.find(
+            ({ c }) =>
+              (c.stage === "pvp" ? "3D.1" : c.skill?.network) ===
+              phaseGeneralist(selected!),
+          )) ||
         (fight && choose(/^3D|pvp/)) ||
         (b.food < 14 && food && choose(/^3I|^3H/)) ||
         (o.tick % 10 === 0 && choose(/^3E/)) ||
@@ -363,6 +375,7 @@ export class SurvivalPolicy implements Policy {
           health: b.health,
           food: b.food,
           oxygen: b.oxygenLevel ?? 20,
+          task: selected,
           step: c.skill?.step ?? 0,
           visible: !!block,
           aligned: !!block && block.position.distanceTo(target) < 1,

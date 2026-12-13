@@ -1,4 +1,5 @@
 "use client";
+import {currentCourse,newCourse} from "../../../packages/core/src/skill-course";
 
 import {isArbitration,arbitrationStages,isCurriculum,curriculum} from "../../../packages/core/src/curriculum";
 import { isGoal, isPerception,isMemory } from "../lib/training-progress";
@@ -23,8 +24,8 @@ import {
 } from "../lib/training-progress";
 import { EncoderDiagram } from "./decision-review";
 import { PerceptionRecords } from "./perception-training";
-import { lessons } from "../../../packages/core/src/generalist";
-import { networkIds, networkPhase, phase3Networks } from "../../../packages/core/src/phase3";
+
+import { generalistIds, networkPhase } from "../../../packages/core/src/phase3";
 import { CombatArchitectures } from "./combat-architecture";
 import { CombatLineage } from "./combat-lineage";
 import { useCombatLineage } from "./use-combat-lineage";
@@ -102,14 +103,13 @@ type ExplorerProps = {
 
 export function ArchitectureExplorer({ runs, metrics, online }: ExplorerProps) {
   const { history, progressFor } = useTrainingProgress(online, runs, metrics);
-  const lineage = useCombatLineage(runs, online);
+  const [stageId, setStageId] = useState<TrainingStageId>();
+  const lineage = useCombatLineage(runs, online && stageId === "phase3d");
   const retry = history.plans.phase3d?.find(p => p.status === "running" && (p.retryRequested || p.retryAt));
   const combatHistory = {...lineage, retrying: retry?.stages[retry.stageIndex]?.session};
-  const [stageId, setStageId] = useState<TrainingStageId>();
   return (
     <>
       <ArchitectureMap
-        combatHistory={combatHistory}
         progressFor={progressFor}
         onInspect={setStageId}
         previewLive={
@@ -403,7 +403,7 @@ function ComponentDetails({
             </div>
             {stageId === "phase3d" && (
               <>
-                <h4>General PvP and specialist training</h4>
+                <h4>Training checkpoint</h4>
                 <CombatLineage history={combatHistory} inspect={id => {setArchiveError(""); setRunId(id);}} />
                 {archiveError && <p role="status">{archiveError}</p>}
               </>
@@ -411,55 +411,16 @@ function ComponentDetails({
             {stage.phase === 3 && stageId !== "phase3d" && (
               <>
                 <h4>Generalist training</h4>
-                <p>One NEAT population progresses through the stage. Two scenarios drive evolution and a third measures held-out performance.</p>
-                {networkIds.filter(id=>networkPhase(id)===stageId).slice(0,1).map(id=>(
+                <p>Each stage evolves its own independent NEAT population. Two scenarios drive evolution and a third measures held-out performance.</p>
+                {generalistIds.filter(id=>networkPhase(id)===stageId).map(id=>(
                   <details key={id} className={styles.steps}>
-                    <summary>{lessons(id).length} generalist lessons</summary>
-                    <ol>{lessons(id).map((lesson,index)=>{
-                      const last=motorRuns.find(r=>r.spec.component==="pipeline"&&r.spec.skill?.generalist&&r.spec.skill.step===index&&!r.spec.skill.mixed);
+                    <summary>{newCourse(id).steps.length} generalist lessons</summary>
+                    <ol>{newCourse(id).steps.map((lesson,index)=>{
+                      const last=motorRuns.find(r=>r.spec.component==="pipeline"&&r.spec.skill?.generalist&&r.spec.skill.step===index&&currentCourse(r.spec.skill)&&!r.spec.skill.mixed);
                       return <li key={lesson}>{lesson} {last&&<button onClick={()=>setRunId(last.id)}>{last.status}</button>}</li>;
                     })}</ol>
                   </details>
                 ))}
-                <h4>Specialist curricula</h4>
-                <p>Each branch starts from a trained generalist and saves its own checkpoints.</p>
-                {networkIds
-                  .filter((id) => networkPhase(id) === stageId)
-                  .map((id) => {
-                    const [name, ...steps] = phase3Networks[id];
-                    return (
-                      <details className={styles.steps} key={id}>
-                        <summary>
-                          {id} &middot; {name} &middot; {steps.length} steps
-                        </summary>
-                        <ol>
-                          {steps.map((label, index) => {
-                            const last = motorRuns.find(
-                              (r) =>
-                                !r.spec.skill?.generalist && r.spec.skill?.network === id &&
-                                r.spec.skill.step === index,
-                            );
-                            return (
-                              <li key={label}>
-                                <span>Step {index + 1}</span>
-                                <span>{label}</span>
-                                <span>
-                                  {last ? (
-                                    <button onClick={() => setRunId(last.id)}>
-                                      {last.status} &middot;{" "}
-                                      {last.id.slice(0, 8)}
-                                    </button>
-                                  ) : (
-                                    "No run"
-                                  )}
-                                </span>
-                              </li>
-                            );
-                          })}
-                        </ol>
-                      </details>
-                    );
-                  })}
               </>
             )}
             {(isCurriculum(stageId)||isArbitration(stageId))&&[...arbitrationStages,...curriculum].filter(s=>stageId==="phase9"||stageId===s.id).map(s=><section key={s.id}><h4>{s.code} · {s.name}</h4>{s.lessons.map(l=><p key={l.id}>{l.id} · {l.objective} · {l.blocked??l.networks.join(" → ")}</p>)}</section>)}

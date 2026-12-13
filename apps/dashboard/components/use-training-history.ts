@@ -1,5 +1,5 @@
 import {networkPhase} from "../../../packages/core/src/phase3";
-import {lessons as stageLessons} from "../../../packages/core/src/generalist";
+import {skillCourse} from "../../../packages/core/src/skill-course";
 import type {SkillPlan} from "../../../packages/core/src/skill-plan";
 import {speedrunGate, type SpeedrunReport} from "../../../packages/core/src/speedrun";
 import {isArbitration,arbitrationLessons,isCurriculum,lessons,type CurriculumRun} from "../../../packages/core/src/curriculum";
@@ -179,17 +179,17 @@ export function useTrainingProgress(
     }
     const source = isGoal(id) ? history.goals : history.plans[id];
     if (!isGoal(id)) {
-      const matching = runs.filter((run) => runStage(run) === id && (!run.spec.skill || run.spec.skill.generalist) && run.spec.component==="pipeline" &&
-        (id !== "phase3d" || (!run.spec.skill && run.spec.component === "pipeline")));
-      const run = matching.find((run) => active(run.status)) ?? matching[0];
-      const general = history.generalists?.find(p=>p.settings.generalist && networkPhase(p.settings.network)===id);
-      if(general && (general.status==="running" || general.status==="paused" ||
-          run?.spec.skill?.planId===general.id || !run)) {
-        const course=stageLessons(general.settings.network);
+      const matching=runs.filter(run=>runStage(run)===id && !run.spec.simulation && !run.spec.curriculum);
+      const run=matching.find(r=>active(r.status))??matching.find(r=>r.spec.component==="pipeline");
+      const general=history.generalists?.find(p=>p.settings.generalist && networkPhase(p.settings.network)===id &&
+        (p.status==="running" || p.status==="paused" || run?.spec.skill?.planId===p.id || !run));
+      if(general && (!run || !active(run.status) || run.spec.skill?.planId===general.id)) {
+        const course=skillCourse(general.settings);
+        const total=course.steps.length-general.settings.step;
         return {
           status:general.status==="unqualified"?"ready":general.status,
-          detail:[general.mixed?"Mixed practice":course[general.step],general.status==="unqualified"?"Unqualified":general.phase].join(" / "),
-          metric:{label:"Lessons qualified",rate:general.champions.length/(course.length-general.settings.step)}
+          detail:[general.mixed?"Mixed practice":course.steps[general.step],general.status==="unqualified"?"Unqualified":general.phase].filter(Boolean).join(" / "),
+          metric:{label:"Lessons qualified",rate:general.champions.length/total,value:general.champions.length+" / "+total}
         };
       }
       const plans = history.plans[id];

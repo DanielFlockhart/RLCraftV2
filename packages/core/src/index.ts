@@ -67,7 +67,7 @@ export type MotorSession =
   "M0" | "M1" | "M2" | "M3" | "M4" | "M5" | "M6" | "M7" | "M8";
 export type CombatSession = import("./combat.js").CombatSession;
 export type InteractionSession = import("./interaction.js").InteractionSession;
-export type CombatPanel = "screen" | "confirmA" | "confirmB" | "reference" | "regression"
+export type CombatPanel = import("./neat-review.js").ReviewPanel
   | "repeatReference" | "repeatRegression" | "league" | "historical";
 export interface CombatChampion {
   runId: string;
@@ -229,7 +229,7 @@ export interface RunSpec {
   speedrun?: boolean;
   curriculum?: import("./curriculum.js").Assignment;
   skill?: import("./phase3.js").SkillSession;
-  /** Phase 3B shares the transferable motor population and controls. */
+  /** Historical standalone locomotion identifier. Current stage populations are independent. */
   locomotion?: import("./locomotion.js").LocomotionSession;
   locomotionFullRunId?: string;
   locomotionFullRunStage?: number;
@@ -343,6 +343,8 @@ export interface ArenaPoint {
   z: number;
 }
 export interface ArenaBlueprint {
+  playerPractice?: boolean;
+  drops?: {position:ArenaPoint;item:string;count:number}[];
   width: number;
   depth: number;
   height: number;
@@ -550,6 +552,7 @@ export interface AgentState {
   food?: number;
   inventory?: Record<string, number>;
   position?: ArenaPoint;
+  motorControls?:string[];
   motorSpawn?: ArenaPoint;
   motorTarget?: ArenaPoint;
   targetReached?: boolean;
@@ -634,6 +637,8 @@ export interface Metric {
     partialClears?: number;
   };
   interaction?: {
+    player?:Pick<import("./player-fixtures.js").PlayerTask,"lesson"|"seed"|"partition"|"branch">;
+    motorSkills?: Record<string,number>;
     travel?: Record<string,number>;
     mining?: Record<string,number|string>;
     trials: number;
@@ -706,7 +711,7 @@ export interface StageDefinition {
   readiness: string;
 }
 export const stages: StageDefinition[] = [
-  {id:"skill",name:"Phase 3 specialists",description:"Goal-conditioned player skills in individual arenas.",policy:"neat-rl",readiness:"Phase 3 training sessions"},
+  {id:"skill",name:"Phase 3 generalists",description:"Goal-conditioned player skills in individual arenas.",policy:"neat-rl",readiness:"Phase 3 training sessions"},
   {
     id: "movement",
     name: "Movement",
@@ -987,18 +992,6 @@ export type WorkerMessage =
   | { type: "arena-status"; requestId: string; operation?: CombatArenaOperation }
   | { type: "arena-spawn"; requestId: string; username: string }
   | { type: "agent-setup"; requestId: string; username: string; setup?: AgentSetup }
-  | {
-      type: "natural-spawn";
-      requestId: string;
-      username: string;
-      radius: number;
-    }
-  | {
-      type: "natural-target";
-      requestId: string;
-      username: string;
-      target: ArenaPoint;
-    }
   | { type: "rules-apply"; requestId: string }
   | { type: "agents"; agents: AgentState[] }
   | { type: "metric"; metric: Metric; agents: AgentState[] }

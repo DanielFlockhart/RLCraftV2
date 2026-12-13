@@ -1,4 +1,5 @@
 "use client";
+import { TrainingCard,PlanControls, TrainingPanel,PlanHistory,PlanProgress } from "./training-controls";
 import { useState } from "react";
 import type { CombatFullRun, CombatFullRunStage, Run } from "@mlcraft/core";
 import { combatSessions, combatMeleeSessions, combatMeleeContinuationSessions, combatCatalogAfter, combatTrialPlan, COMBAT_CATALOG_MIN_WIN_RATE, DEFAULT_DUEL_GENERATIONS } from "../../../packages/core/src/combat";
@@ -28,7 +29,7 @@ function CombatEvidence({stage}: {stage: CombatFullRunStage}) {
 export function CombatFullRunPanel({
   runs,
   online,
-  act,
+  busy,perform,
   agents,
   population,
   validBatch,
@@ -42,7 +43,7 @@ export function CombatFullRunPanel({
 }: {
   runs: Run[];
   online: boolean;
-  act: (path: string, body?: unknown) => Promise<unknown>;
+  busy:boolean;perform:(path:string,body?:unknown)=>Promise<void>;
   agents: number;
   population: number;
   validBatch: boolean;
@@ -62,7 +63,6 @@ export function CombatFullRunPanel({
       ticksPerEpisode: 120,
     })),
   );
-  const [busy, setBusy] = useState(false);
   const [bulkGenerations, setBulkGenerations] = useState(20);
   const [editingStages, setEditingStages] = useState(false);
   const [extraEpisodes, setExtraEpisodes] = useState(64);
@@ -109,17 +109,8 @@ export function CombatFullRunPanel({
       current.map((row, i) => (i === index ? { ...row, [field]: value } : row)),
     );
   }
-  async function perform(path: string, body: unknown) {
-    setBusy(true);
-    try {
-      await act(path, body);
-    } finally {
-      setBusy(false);
-    }
-  }
   return (
-    <div className="panel combat-full-run">
-      <h3>Combat Full Run</h3>
+    <TrainingPanel title="Combat Full Run" className="combat-full-run">
       {!selected && <div className="input-actions">
         <label>Curriculum
           <select value={draftCurriculum} onChange={(event) => setDraftCurriculum(event.target.value as typeof draftCurriculum)}>
@@ -184,24 +175,11 @@ export function CombatFullRunPanel({
           {editingStages ? "Done editing" : "Edit individual stages"}
         </button>
       </div>}
-      {plans.length > 0 && (
-        <label className="combat-full-run-selector">
-          View
-          <select value={selected?.id ?? ""} onChange={(event) => selectPlan(event.target.value)}>
-            <option value="">New Combat Full Run</option>
-            {plans.map((plan) => (
-              <option key={plan.id} value={plan.id}>
-                {plan.id.slice(0, 8)} · {plan.status} · {plan.stages[Math.min(plan.stageIndex, plan.stages.length - 1)]?.session}
-              </option>
-            ))}
-          </select>
-        </label>
-      )}
+      {plans.length > 0 && <PlanHistory plans={plans} value={selected?.id} select={selectPlan} fresh="New Combat Full Run"
+        describe={plan=>plan.stages[Math.min(plan.stageIndex,plan.stages.length-1)]?.session}/>}
       {otherMinecraftActive && !active && (
         <p role="status">
-          {blockingRun?.spec.motorTerrain
-            ? "Natural terrain training is running. Use Stop natural training on the Motor Skills (3A) page before starting a Combat Full Run."
-            : `A Minecraft ${blockingRun?.spec.stage ?? "training"} run is active. Finish or stop it before starting a Combat Full Run.`}
+          {`A Minecraft ${blockingRun?.spec.stage ?? "training"} run is active. Finish or stop it before starting a Combat Full Run.`}
         </p>
       )}
       {selected && (
@@ -220,6 +198,7 @@ export function CombatFullRunPanel({
           {selected.error ? ` · ${selected.error}` : ""}
         </p>
       )}
+      {selected && <PlanProgress label="Completed stages" value={selected.stageIndex} total={selected.stages.length}/>}
       {selected?.recovery && <p role="status">{selected.recovery.message} · episode {selected.recovery.episode} · {selected.recovery.runId.slice(0,8)}</p>}
       {selected?.retention && <details open>
         <summary>Skill retention · compared with saved champions</summary>
@@ -254,38 +233,8 @@ export function CombatFullRunPanel({
         </div>}
       {selected &&
         ["running", "paused", "failed"].includes(selected.status) && (
-          <div className="input-actions">
-            {selected.status === "running" ? (
-              <button
-                disabled={busy}
-                onClick={() =>
-                  perform(`phase3d/full-runs/${selected.id}/pause`, {})
-                }
-              >
-                Pause Full Run
-              </button>
-            ) : (
-              <button
-                disabled={busy || !selectedCanResume}
-                onClick={() =>
-                  perform(`phase3d/full-runs/${selected.id}/resume`, {})
-                }
-              >
-                Resume Full Run
-              </button>
-            )}
-            {!selectedCanResume && <small>Population checkpoint cleared; this Full Run cannot resume.</small>}
-            {selected.status !== "failed" && (
-              <button
-                disabled={busy}
-                onClick={() =>
-                  perform(`phase3d/full-runs/${selected.id}/cancel`, {})
-                }
-              >
-                Cancel Full Run
-              </button>
-            )}
-          </div>
+          <PlanControls status={selected.status} disabled={busy||!online} canResume={selectedCanResume}
+            act={action=>perform("phase3d/full-runs/"+selected.id+"/"+action,{})}/>
         )}
       {selected?.status === "paused" && live && ["completed", "cancelled", "failed", "interrupted"].includes(live.status) && (
         <div className="input-actions">
@@ -309,11 +258,11 @@ export function CombatFullRunPanel({
             ? stage.episodes / combatTrialPlan(1, stage.agents, stage.population).episodesPerEvolution
             : draft.generations;
           return (
-            <div className="stage-card combat-full-run-card" key={`${session.id}-${index}`}>
-              <h4>
-                <span className="stage-number">{stage?.continuous ? "∞" : session.id}</span>{" "}
-                {stage?.duel ? `Agent duel · ${session.name} loadout` : stage?.continuous ? "Mixed combat · ongoing" : session.name}
-              </h4>
+            <TrainingCard key={session.id+"-"+index} code={stage?.continuous?"∞":session.id}
+              title={stage?.duel?"Agent duel · "+session.name+" loadout":stage?.continuous?"Mixed combat · ongoing":session.name}
+              status={!selected?"Planned":index<selected.stageIndex?"Complete":index===selected.stageIndex?selected.status:"Pending"}
+              active={!!selected && index===selected.stageIndex && ["running","paused"].includes(selected.status)}
+              qualified={!!selected && index<selected.stageIndex}>
               <div className="combat-stage-stats">
                 {stage?.continuous ? (
                   <small>Changing opponents, equipment and arenas until stopped</small>
@@ -361,7 +310,7 @@ export function CombatFullRunPanel({
                   complete={index < selected.stageIndex}
                 />
               )}
-            </div>
+            </TrainingCard>
           );
         })}
       </div>
@@ -382,7 +331,7 @@ export function CombatFullRunPanel({
               !Number.isInteger(row.generations) ||
               row.generations < 1 ||
               row.generations * episodesPerEvolution > 100000 ||
-              !Number.isInteger(row.ticksPerEpisode) ||
+              !Number.isInteger(row.ticksPerEpisode) || row.ticksPerEpisode > 100000 ||
               row.ticksPerEpisode < 1
               );
             },
@@ -408,6 +357,6 @@ export function CombatFullRunPanel({
           ? draftSource ? "Train remaining stages" : "Train all numbered stages"
           : c4Source ? "Continue melee Full Run from C4" : "Start melee Full Run"}
       </button>}
-    </div>
+    </TrainingPanel>
   );
 }

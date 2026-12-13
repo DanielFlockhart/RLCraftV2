@@ -14,7 +14,7 @@ import { createServer } from "node:net";
 import { config, root, token } from "../apps/control/src/config.js";
 import { Store } from "../apps/control/src/store.js";
 import { createApp } from "../apps/control/src/app.js";
-import { locomotionSessions } from "../packages/core/src/locomotion.js";
+
 import type { Run } from "@mlcraft/core";
 
 // Dedicated Paper process, fresh world, random loopback port and separate data.
@@ -31,6 +31,8 @@ config.serverDir = testDir;
 config.dataDir = join(testDir, "data");
 config.artifactDir = join(testDir, "artifacts");
 config.MC_PORT = port;
+config.ARCHIVE_PROVIDER = "local";
+config.MC_AUTOSTART = false;
 config.MC_MIN_MEMORY = "512M";
 config.MC_MAX_MEMORY = "1G";
 for (const [key, value] of Object.entries({
@@ -55,11 +57,15 @@ async function until(check: () => boolean, label: string, timeout = 180000) {
   }
 }
 async function finish(id: string): Promise<Run> {
-  await until(() => {
-    const run = store.getRun(id)!;
-    if (run.status === "failed") throw new Error(run.error);
-    return run.status === "completed";
-  }, `run ${id}`);
+  await until(
+    () => {
+      const run = store.getRun(id)!;
+      if (run.status === "failed") throw new Error(run.error);
+      return run.status === "completed";
+    },
+    `run ${id}`,
+    process.argv.includes("--motor") ? 600000 : 180000,
+  );
   await until(() => !scheduler.hasMinecraftWorkers(), "worker shutdown");
   return store.getRun(id)!;
 }
@@ -125,7 +131,69 @@ try {
         }),
       );
     }
-  } else if (process.argv.includes("--generalist")) {
+  } else if (process.argv.includes("--motor")) {
+    const common = {
+      network: "3A.1",
+      generalist: true,
+      agents: 8,
+      population: 8,
+      generations: 1,
+      ticksPerEpisode: 12,
+      tickMs: 50,
+      seed: 42,
+    };
+    let sourceRunId: string | undefined;
+    for (const step of [0, 13, 53, 73, 78, 90]) {
+      const run = await post("/phase3/skills", {
+        ...common,
+        step,
+        sourceRunId,
+      });
+      await finish(run.id);
+      const rows = (
+        await readFile(
+          join(config.artifactDir, run.id, "interaction-trials.jsonl"),
+          "utf8",
+        )
+      )
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      assert.equal(rows.length, 3);
+      assert.ok(
+        rows.every(
+          (r) =>
+            r.motorSkills.lesson === step &&
+            Number.isFinite(r.motorSkills.angularError),
+        ),
+      );
+      console.log("PASS motor exercise", step, rows[0].motorSkills);
+      sourceRunId = run.id;
+    }
+    const review = await post("/phase3/skills", {
+      ...common,
+      step: 95,
+      agents: 1,
+      generations: 88,
+      ticksPerEpisode: 3,
+      sourceRunId,
+      evaluate: true,
+    });
+    await finish(review.id);
+    const panel = (
+      await readFile(
+        join(config.artifactDir, review.id, "interaction-trials.jsonl"),
+        "utf8",
+      )
+    )
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    assert.equal(panel.length, 88);
+    assert.equal(new Set(panel.map((row) => row.motorSkills.lesson)).size, 88);
+    assert.ok(panel.every((r) => r.heldOut && r.trials === 1));
+    console.log("PASS all 88 frozen motor fixtures");
+  } else {
     let sourceRunId: string | undefined;
     for (let step = 0; step < 48; step++) {
       const run = await post("/phase3/skills", {
@@ -182,75 +250,6 @@ try {
     assert.equal(new Set(results.map((r) => r.travel.lesson)).size, 42);
     assert.ok(results.every((r) => r.heldOut));
     console.log("PASS frozen Phase 3B examination");
-  } else {
-    await post("/phase3b/world");
-    let previous: string | undefined;
-    for (const stage of locomotionSessions.filter((s) => s.id !== "L10")) {
-      const run = await post("/phase3b/sessions", {
-        session: stage.id,
-        agents: 8,
-        generations: 1,
-        ticksPerEpisode: 3,
-        tickMs: 100,
-        seed: 42,
-        ...(previous ? { sourceRunId: previous } : {}),
-      });
-      await finish(run.id);
-      const trials = (
-        await readFile(
-          join(config.artifactDir, run.id, "locomotion-trials.jsonl"),
-          "utf8",
-        )
-      )
-        .trim()
-        .split("\n")
-        .map((line) => JSON.parse(line));
-      assert.equal(trials.length, 3);
-      assert.equal(trials[0].outcomes.length, 8);
-      assert.ok(
-        trials.every(
-          (t) =>
-            Number.isFinite(t.meanPathLength) &&
-            Number.isFinite(t.collisionTicks),
-        ),
-      );
-      assert.equal(trials.at(-1).heldOut, true);
-      const checkpoint = JSON.parse(
-        await readFile(
-          join(config.artifactDir, run.id, "checkpoint.json"),
-          "utf8",
-        ),
-      );
-      assert.equal(checkpoint.session, stage.id);
-      if (stage.id !== "L9") previous = run.id;
-      else
-        assert.equal(
-          checkpoint.generation,
-          0,
-          "Frozen champion must not evolve during evaluation",
-        );
-      console.log(
-        `PASS ${stage.id}: Minecraft courses, movement, outcomes and checkpoint`,
-      );
-    }
-    const plan = await post("/phase3b/sessions", {
-      session: "L10",
-      agents: 8,
-      generations: 1,
-      ticksPerEpisode: 3,
-      sourceRunId: previous,
-    });
-    await until(() => {
-      const p = store.locomotionFullRun(plan.id)!;
-      if (p.status === "paused") throw new Error(p.error);
-      return p.stages[10].runIds.length >= 2;
-    }, "continuous rollover");
-    await post(`/phase3b/full-runs/${plan.id}/cancel`);
-    await until(
-      () => !scheduler.hasMinecraftWorkers(),
-      "continuous worker cancellation",
-    );
-    console.log("PASS L10: population rollover and cancellation");
   }
 } catch (error) {
   console.error(

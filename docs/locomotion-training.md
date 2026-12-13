@@ -1,43 +1,30 @@
 # Phase 3B locomotion
 
-Open **Training → Phase 3B · Locomotion**. The stage trains a movement network in a dedicated superflat world with separate 24 × 24 cells. It uses the existing NEAT movement engine so a completed Phase 3A population can transfer without replacing its genomes. Starting from a new population also works.
+The main trainer uses one NEAT generalist and 48 lessons. Choose a lesson on **Full Run** to train it alone or qualify from there onwards. Settings provide the default generation limit. An override applies to the selected lesson. The estimate counts training batches before frozen reviews and optional continuous practice.
 
-| Stage | Task                                                          | Default steps per trial |
-| ----- | ------------------------------------------------------------- | ----------------------- |
-| L0    | Reach changing coordinate targets                             | 180                     |
-| L1    | Correct random starting headings and travel varying distances | 240                     |
-| L2    | Complete an ordered route of three waypoints                  | 360                     |
-| L3    | Detour around walls with changing openings                    | 360                     |
-| L4    | Climb and descend full-block steps                            | 360                     |
-| L5    | Cross short gaps or use a supported detour                    | 360                     |
-| L6    | Cross shallow water and return to dry land                    | 360                     |
-| L7    | Combine obstacles, raised ground, drops and water             | 480                     |
-| L8    | Explore four distinct frontier regions in unfamiliar layouts  | 600                     |
-| L9    | Test the frozen champion against unseen mixed courses         | 600                     |
-| L10   | Continue evolving mixed travel and exploration tasks          | 600                     |
+| Module | Seven exercises | Examination |
+| --- | --- | --- |
+| A | Straight travel, random headings, short and long distances, diagonals, reversal, stopping accurately | A08 |
+| B | Two targets, longer routes, corners, detours, doorways, staggered barriers, dead ends | B08 |
+| C | Single and repeated climbs, descent, uneven ground, stairs, hills, ridges | C08 |
+| D | Wide and narrow bridges, turns, one- and two-block gaps, platform landings, consecutive jumps | D08 |
+| E | Wading, swimming, entry, island escape, raised bank exits, water obstacles, ice and soul sand | E08 |
+| F | Collision escape, pit escape, blocked approaches, safe detours, trees, caves, local exploration | F08 |
 
-The courses are bounded skill-training environments. Exploration visits ordered frontier regions selected by the training task; it does not implement the persistent world mapping planned for Phase 5. No pathfinder, scripted steering or teleport action supplies the policy's movement decisions. Managed teleports only establish starting positions between trials.
+Every genome sees two training layouts and one held-out layout per generation. All batches share the same course for each scenario. The generator assigns each physical layout and target sequence to one of three disjoint sets for fitness, held-out trials or frozen reviews. The 18 by 18 cells rotate and reflect seeded routes. The policy receives movement observations and a target. F07 accepts the four regions in any order and rewards new local cells once per trial. It provides no persistent world map.
 
-## Training controls
+## Reviews and transfer
 
-Prepare the locomotion world after other Minecraft training has stopped. World preparation preserves existing training-world generations. Runs use Mineflayer survival agents with empty inventories, no hunger depletion and no natural mobs. Fall and drowning damage remain enabled. Short drops have a recovery floor, and targets have clear supported landing positions.
+By default a lesson requires 80% success and an exam requires 85%. A08 through E08 each test seven exercises per frozen panel. F08 tests all 42 exercises per panel. Across its two confirmation panels the candidate also needs at least 75% success in each module. Each promotion checks the previous champion on identical starts. Exams also replay previously qualified module exams, with a default maximum decline of ten percentage points. Mixed practice cycles through the 42 exercises independently for training and held-out trials.
 
-Choose the agent count, seed and sampling interval. Select a starting Phase 3A or Phase 3B population, or create a new one. Population transfer requires the same agent count. Each substage has its own generation count and step limit. **Apply to all** sets all generation counts together. Individual stage buttons train that task; L9 requires a trained source, and L10 creates a continuous plan.
+New Phase 3B runs use `travelVersion: 2`. Previously saved generalist plans retain L0-L10 numbering. Selecting a legacy generalist checkpoint starts a population transfer when training a new lesson. Previous qualifications remain separate. The same generalist trains on terrain, swimming and precision fixtures. Legacy standalone motor populations and histories are distinct from generalist checkpoints.
 
-**Start Full Run** executes L0–L10 in order. By default a stage must reach 60% held-out success; training extends up to three attempts before pausing. These thresholds are configurable. L9 failure pauses for review rather than training on the test data. **Resume Full Run** retries the paused stage. **Previous substage** and **Next substage** transfer the latest saved population after stopping the current worker; at least one evolved generation is required. Pausing retains the connected agents; cancelling releases them. L10 rolls the full population forward until paused or cancelled.
+The single-lesson endpoint `POST /phase3/skills` accepts a zero-based step with `network: "3B.1"` and `generalist: true`. Use `travelVersion: 1` to reproduce a legacy generalist lesson. New Full Runs at `POST /phase3/skills/full-runs` accept an optional `lessonGenerations` array of 48 positive integers, each at most 10,000.
 
-Each genome has two training trials and one held-out trial per evolution. Populations smaller than eight agents evaluate in multiple batches. Course layouts are identical across batches, vary between trial scenarios and generations, and reproduce from the saved seed. Held-out reward and successes do not participate in fitness selection. L9 uses a separate layout seed family and never updates the network.
+**Performance** separates training and held-out outcomes by exercise. Efficiency compares straight-line waypoint distances with actual distance on completed routes. Recovery requires progress after at least four blocked samples. The first recovery can earn a bonus. Water exercises require observed water contact and a dry finish. Precision stops require two consecutive slow grounded observations. Individual outcomes are stored in `skill-results.jsonl` and trial totals in `interaction-trials.jsonl` under `travel`.
 
-## Outcomes and recovery
+## Generalist checks
 
-Coordinate arrival requires matching horizontal and vertical position while alive and grounded. Waypoint routes succeed only after every waypoint is reached. Rewards include distance progress, waypoint completion, exploration coverage and penalties for time, collisions, falls, damage and death. Re-entering an explored region does not give another exploration bonus.
+Run `npm run locomotion:verify -- --generalist` to exercise the 48 steps with short Minecraft trials followed by a frozen 42-course examination. Run `npm run locomotion:verify -- --benchmark` to compare two generations of legacy L0 and A01 on the same eight frozen A01 layouts. Both commands use a temporary Paper server. The short benchmark only measures initial coordinate travel. Measuring survival performance requires longer training and independent F08 evaluations across seeds.
 
-The page charts route success, held-out success, population reward, generation fitness, species count, completion time, path efficiency, collision steps, falls and visited regions. Path efficiency compares straight-line waypoint distances with actual travel; it is not a computed shortest path around obstacles. Per-agent results also record damage, waypoint counts and `DIED`, `BLOCKED` or `TIMEOUT` failures.
-
-Each completed trial atomically saves the population checkpoint. `locomotion-trials.jsonl` contains the aggregate metrics and per-agent outcomes; `motor-trials.jsonl` and `evolution.jsonl` retain the common movement-engine telemetry. `checkpoint.json` records the L-stage identity, complete population, innovations, species, random state and partially completed trial assignments. Runs and Full Runs persist in SQLite; a restarted interrupted plan pauses until explicitly resumed. **Continue checkpoint** starts additional generations from a terminal training run. L9 is evaluated again from its source instead of resumed as training.
-
-API routes are under `/phase3b`: `world`, `sessions`, `saved-models`, `resume`, `full-runs`, and `full-runs/:id/{pause,resume,cancel,next-stage,previous-stage}`. The runtime records these runs as `stage: "motor"` with a distinct `locomotion: "L…"` identity. Phase 3A's page excludes them; the roadmap and architecture page show them under Phase 3B.
-
-## Verification
-
-`npm test` includes course, transfer, frozen-evaluation and curriculum lifecycle tests. `npm run locomotion:verify` starts a separate Paper process on a random loopback port, copies only prepared runtime dependencies and EULA acceptance, and creates a fresh test world and artifact directory. It checks L0–L9 movement trials and checkpoint identity, followed by L10 rollover and cancellation. Test trials are deliberately short to validate the system; they do not demonstrate a trained skill's accuracy. The verifier never connects agents to the main training server.
+The standalone locomotion trainer is retired. Its historical records remain readable. New Phase 3B training uses its own population and does not load Phase 3A checkpoints.

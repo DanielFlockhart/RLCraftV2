@@ -837,9 +837,6 @@
   .trackPanel[data-phase="3"] .node {
     min-width: 0;
   }
-  .skillNames li {
-    flex-wrap: wrap;
-  }
 }
 @container (max-width: 650px) {
   .heading {
@@ -984,26 +981,4 @@
   .summary strong {
     margin-left: 0;
   }
-}
-
-.skillNames {
-  display: grid;
-  gap: 5px;
-  padding: 9px 0;
-  margin: 6px 0;
-  border-block: 1px solid #ffffff10;
-  list-style: none;
-  font-size: 12px;
-  color: #c4d7c8;
-}
-.skillNames li {
-  display: flex;
-  gap: 9px;
-  align-items: baseline;
-}
-.skillNames b {
-  color: var(--tone);
-  font:
-    12px Consolas,
-    monospace;
 }

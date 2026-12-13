@@ -58,7 +58,7 @@ export function registerSimulations(
   const compositions = () =>
     store.curriculumRecords<AgentComposition>("composition");
   const candidates = () =>
-    store.simulationCheckpoints().filter((r) => !simulationActive(r.status));
+    store.simulationCheckpoints().filter((r) => !simulationActive(r.status) && (!r.spec.skill || r.spec.skill.generalist));
   async function controller(
     id: string,
     expected?: string,
@@ -67,6 +67,7 @@ export function registerSimulations(
     if (
       !r ||
       r.spec.component !== "pipeline" ||
+      (!expected && r.spec.skill && !r.spec.skill.generalist) ||
       simulationActive(r.status) ||
       !["motor", "skill", "pvp", "interaction"].includes(r.spec.stage)
     )
@@ -100,7 +101,7 @@ export function registerSimulations(
       );
       if (!controllers.length)
         throw Error("This agent has no trained action networks");
-      return { id, name: c.name, controllers };
+      return { id, name: c.name, controllers: [...new Map(controllers.map(c=>[c.id,c])).values()] };
     }
     const frozen = await controller(id);
     return { id, name: label(store.getRun(id)!), controllers: [frozen] };

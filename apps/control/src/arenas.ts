@@ -83,6 +83,8 @@ export const arenaBlueprintSchema = z
           .strict(),
       )
       .max(8),
+    playerPractice:z.boolean().optional(),
+    drops:z.array(z.object({position:point,item:z.string().regex(/^minecraft:[a-z0-9_]+$/),count:z.number().int().min(1).max(64)}).strict().refine(d=>d.count<=(data.itemsByName[d.item.slice(10)]?.stackSize??0)&&d.item!=="minecraft:air")).max(8).optional(),
     entities: z
       .array(
         z
@@ -170,6 +172,7 @@ export const arenaBlueprintSchema = z
         });
       used.add(key);
     });
+    arena.drops?.forEach(({position},i)=>{if(!inside(position))ctx.addIssue({code:"custom",path:["drops",i],message:"Drop outside arena"})});
     arena.entities.forEach((entity, i) => {
       if (
         !inside(entity.position) ||

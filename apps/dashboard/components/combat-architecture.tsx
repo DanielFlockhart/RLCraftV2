@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useId, useEffect, useMemo, useRef, useState } from "react";
 import { sessionName } from "../lib/training-progress";
 import { CombatDiversity } from "./combat-diversity";
 import { combatNetworkLayout, type PositionedNode } from "../lib/combat-network-layout";
@@ -162,6 +162,7 @@ function NetworkGraph({ model }: { model: CombatArchitecture }) {
 export function CombatArchitectures({
   runs, online, currentRunId,
 }: { runs: Run[]; online: boolean; currentRunId?: string }) {
+  const titleId=useId();
   const trainingRuns = runs.filter((run) => run.spec.component === "pipeline" && run.episode > 0);
   const [runId, setRunId] = useState("");
   const [modelId, setModelId] = useState("");
@@ -191,10 +192,10 @@ export function CombatArchitectures({
   const inputs = model?.nodes.filter((node) => node.kind === "input") ?? [];
   const hidden = model?.nodes.filter((node) => node.kind === "hidden") ?? [];
   const outputs = model?.nodes.filter((node) => node.kind === "output") ?? [];
-  return <section className="panel combat-architecture" aria-labelledby="combat-architecture-title">
+  return <section className="panel combat-architecture" aria-labelledby={titleId}>
     <div className="arch-section-heading">
       <div>
-        <h3 id="combat-architecture-title">Leading NEAT architectures</h3>
+        <h3 id={titleId} className="combat-architecture-title">Leading NEAT architectures</h3>
         <p>Compare the champion, scored genomes, archive leaders and the most complex networks in the current population.</p>
       </div>
       {run && <label>Training run{" "}
@@ -240,7 +241,7 @@ export function CombatArchitectures({
     </>}
     {data?.evolution && <CombatDiversity key={id} evolution={data.evolution} onInspect={cell=>{
       setModelId("archive-" + cell);
-      document.getElementById("combat-architecture-title")?.scrollIntoView({block:"start"});
+      document.getElementById(titleId)?.scrollIntoView({block:"start"});
     }}/>}
   </section>;
 }

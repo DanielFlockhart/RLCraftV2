@@ -3,11 +3,10 @@ import type {
   AgentSetup,
   ArenaPoint,
   ArenaSpec,
-  CombatSession,
 } from "./index.js";
 
 // Stable ids are shared by the trainer, the architecture explorer and checkpoints.
-// Each row describes a separate population with progressively harder fixtures.
+// Rows identify tasks. The first ID per phase is the stable key for its generalist.
 export const phase3Networks = {
   "3A.1": [
     "Movement control",
@@ -180,15 +179,16 @@ export const phase3Networks = {
 } as const;
 export type NetworkId = keyof typeof phase3Networks;
 export const networkIds = Object.keys(phase3Networks) as NetworkId[];
+export const generalistIds = networkIds.filter(id=>id.endsWith(".1"));
+export const skillGeneralistIds: NetworkId[] = generalistIds.filter(id=>id!=="3D.1");
 export const networkPhase = (id: NetworkId) =>
   `phase3${id[1].toLowerCase()}` as `phase3${Lowercase<NetworkId extends `3${infer P}.${number}` ? P : never>}`;
-export const combatTracks: Partial<Record<NetworkId, CombatSession[]>> = {
-  "3D.1": ["C0", "C1", "C3", "C4"],
-  "3D.2": ["C26", "C27", "C28", "C26"],
-  "3D.3": ["C3", "C6", "C5", "C10"],
-  "3D.4": ["C8", "C9", "C10", "C11"],
-};
+export const phaseGeneralist = (id:NetworkId) => (id.slice(0,2)+".1") as NetworkId;
 export interface SkillSession {
+  skillVersion?:1|2;
+  motorVersion?: 1 | 2;
+  rehearsal?: number[];
+  revisionStart?:number;
   travelVersion?: 1 | 2;
   generalist?: boolean;
   mixed?: boolean;
@@ -200,18 +200,21 @@ export interface SkillSession {
   recall?: { runId: string; slot?: number };
   step: number;
   population: number;
-  /** Original general PvP population and generation, retained across step transfers. */
+  /** Read-only marker on archived checkpoints that use the expanded schema. */
   foundationRunId?: string;
-  foundationGeneration?: number;
-  stepStartGeneration?: number;
   resume?: string;
   transfer?: boolean;
   source?: string;
 }
+// Curriculum fixtures keep task IDs for observations, while the run identifies its frozen phase model.
+export const curriculumSession = (task:SkillSession, model?:SkillSession) => ({
+  ...task, network:phaseGeneralist(task.network),generalist:true as const,
+  motorVersion:model?.motorVersion, travelVersion:model?.travelVersion, skillVersion:model?.skillVersion,
+});
 export const skillSessionName = (s: SkillSession) =>
   (s.generalist ? s.network.slice(0, 2) + " general" : s.network) +
   "/" +
-  (s.travelVersion===2?"v2/":"") + (s.mixed ? "mixed" : s.step + 1);
+  (s.skillVersion===2||s.travelVersion===2||s.motorVersion===2?"v2/":"") + (s.mixed ? "mixed" : s.step + 1);
 
 export const skillOperations = [
   "dig",
@@ -248,6 +251,8 @@ export const networkOperations: Partial<Record<NetworkId, Operation[]>> = {
   "3L.1": ["launch", "mount", "dismount"],
 };
 export interface SkillFixture {
+  player?:import("./player-fixtures.js").PlayerTask;
+  motorTask?: import("./motor-lessons.js").MotorTask;
   travel?: import("./travel-lessons.js").TravelTask;
   route?: "motor" | "locomotion";
   mining?: import("./generalist.js").MiningTask;
@@ -265,6 +270,8 @@ export interface SkillFixture {
   operations: Operation[];
 }
 export interface SkillFeedback {
+  player?:{inputs:number[];objective:number;kind:string;failure?:string;evidence:string[]};
+  motorFeedback?: import("./motor-feedback.js").MotorFeedback;
   travel?: import("./travel-feedback.js").TravelFeedback;
   task?: NetworkId;
   miningInputs?: number[];

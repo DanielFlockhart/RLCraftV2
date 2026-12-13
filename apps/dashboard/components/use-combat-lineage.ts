@@ -47,7 +47,7 @@ export function useCombatLineage(runs: Run[], online: boolean): CombatHistory {
   return {
     records: [
       ...recent,
-      ...(index?.training ?? []).filter((r) => !seen.has(r.id)),
+      ...(index?.training ?? []).filter((r) => !("skill" in r && r.skill) && !seen.has(r.id)),
     ],
     saved: index ? new Set(index.checkpointRunIds) : undefined,
     supported: !!index?.training,

@@ -1,3 +1,4 @@
+import { moduleExercise } from "./skill-sampling.ts";
 import type { ArenaPoint, ArenaSpec } from "./index.js";
 
 export const travelModules = [
@@ -69,12 +70,7 @@ export function travelStep(
   seed: number,
   mixed = false,
 ) {
-  if (mixed || step === 47) {
-    // Interleave modules so short evaluations still exercise each family.
-    const i = (seed + ordinal) % 42;
-    return (i % 6) * 8 + Math.floor(i / 6);
-  }
-  return step % 8 === 7 ? step - 7 + ((seed + ordinal) % 7) : step;
+  return moduleExercise(step, ordinal, seed, 8, travelModules.length, mixed);
 }
 export interface TravelTask {
   lesson: number;
@@ -84,6 +80,28 @@ export interface TravelTask {
   explore: boolean;
   safe: boolean;
 }
+// Reserve physical courses across all seeds. A different starting yaw alone
+// must never make a training course eligible for a frozen evaluation.
+export function reservedCourse(
+  lesson: number,
+  seed: number,
+  partition: "train" | "held" | "frozen",
+) {
+  const bucket = { train: 0, held: 1, frozen: 2 }[partition];
+  for (let attempt = 0; attempt < 256; attempt++) {
+    const course = travelCourse(
+      lesson,
+      (seed + Math.imul(attempt, 0x9e3779b9)) >>> 0,
+    );
+    const key = JSON.stringify([course.arena.blueprint, course.targets]);
+    let hash = 2166136261;
+    for (let i = 0; i < key.length; i++)
+      hash = Math.imul(hash ^ key.charCodeAt(i), 16777619);
+    if ((hash >>> 0) % 3 === bucket) return course;
+  }
+  throw Error("No matching travel layout for " + travelCode(lesson));
+}
+
 export function travelCourse(lesson: number, seed: number) {
   let state = seed >>> 0;
   const rand = (n: number) => {
@@ -153,8 +171,8 @@ export function travelCourse(lesson: number, seed: number) {
       targets = [point(s + 2 + rand(3), 2, z + rand(3) - 1)];
       break;
     case 3:
-      spawn = point(0, 2, 1 + rand(3));
-      targets = [point(17, 2, 14 + rand(3))];
+      spawn = point(rand(2), 2, 1 + rand(4));
+      targets = [point(16 + rand(2), 2, 13 + rand(4))];
       break;
     case 4:
       targets = [point(mid + 2, 2, side)];

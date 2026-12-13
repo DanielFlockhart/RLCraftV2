@@ -18,7 +18,7 @@ Open **http://127.0.0.1:3000**. The control service listens at **127.0.0.1:4100*
 
 For a production dashboard build: `npm run build`, then `npm start`. Scripts work on Windows, Linux and macOS. Set `DASHBOARD_PORT` and `CONTROL_PORT` in `.env` if needed.
 
-See [Phase 4 skill arbitration](docs/arbitration.md) for specialist readiness, practice, selector training and interruption tests.
+See [Phase 4 skill arbitration](docs/arbitration.md) for generalist readiness, practice, selector training and interruption tests.
 
 Use [Simulate](docs/simulate.md) to play full Minecraft survival runs with saved agents or a randomly initialized agent. Its dedicated local server lets training continue during simulations.
 
@@ -156,16 +156,18 @@ See [model inspection](docs/model-inspection.md) for the runtime inspection API.
 
 The runner supplies a run seed and deterministic policy reset seeds. World randomness is not controlled until your environment setup implements seeding/reset. Policy and trainer hooks have deadlines so a stuck component fails its run. Keep CPU-heavy inference in the run worker or a dedicated external model service.
 
-## Individual Phase 3 skills
+## Phase 3 player skills
 
 Open [Architecture](http://localhost:3000/?view=architecture) and select a player skill group.
-The [specialist guide](docs/phase3-skills.md) covers all 24 populations, the four steps per
-network, checkpoint transfer and isolated evaluation. The existing motor, locomotion,
-interaction and combat curricula remain available on their training pages.
+The [player skills guide](docs/phase3-skills.md) covers one generalist per phase, checkpoint transfer and isolated evaluation. Each stage trains independently. The standalone motor, terrain, locomotion and interaction trainers have been retired.
+
+## Motor training
+
+Open **Training → Phase 3A** for [96 motor lessons](docs/phase3a-motor.md), including eight examinations, frozen evaluation and targeted revision.
 
 ## Locomotion training
 
-Open **Training → Phase 3B · Locomotion** to train coordinate travel, waypoint routes, obstacle handling, elevation, gaps, water and exploration through L0–L10. Train individual substages or a Full Run with held-out success gates, population transfer from Phase 3A, checkpoint recovery, frozen evaluation and continuous mixed training. See [locomotion training](docs/locomotion-training.md) and `npm run locomotion:verify` for isolated Minecraft verification.
+Open **Training → Phase 3B · Locomotion** for 48 lessons in navigation, terrain, precision, water and recovery. Train an individual lesson or run the curriculum with frozen reviews and optional mixed practice. Legacy L0-L10 generalist checkpoints can transfer into the expanded curriculum. See [locomotion training](docs/locomotion-training.md) for qualification rules and Minecraft verification.
 
 ## Combat training
 

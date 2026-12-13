@@ -7,7 +7,6 @@
 }
 .panel header,
 .panel footer,
-.tabs,
 .actions {
   display: flex;
   flex-wrap: wrap;
@@ -20,8 +19,7 @@
 .panel header span,
 .panel p,
 .panel label,
-.panel footer,
-.steps span {
+.panel footer {
   font-size: 13px;
   color: var(--muted);
 }
@@ -44,32 +42,14 @@
 }
 .panel input,
 .panel select {
+  max-width: 100%;
   min-width: 0;
   width: 100%;
 }
-.options,
-.steps {
+.options {
   display: grid;
   gap: 10px;
   grid-template-columns: repeat(auto-fit, minmax(min(165px, 100%), 1fr));
-}
-.tabs button,
-.steps button {
-  border-radius: 8px;
-  border: 1px solid var(--border);
-  background: #14231b;
-  padding: 10px 12px;
-  color: var(--text);
-  font-size: 13px;
-}
-.steps button {
-  display: grid;
-  gap: 8px;
-  text-align: left;
-}
-.panel button[aria-pressed="true"] {
-  border-color: var(--green);
-  background: #1a3828;
 }
 .panel button:hover {
   border-color: var(--green);

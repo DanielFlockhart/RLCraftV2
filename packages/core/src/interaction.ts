@@ -7,6 +7,7 @@ export type SkillType =
   | "CRAFT" | "OPEN" | "STORE" | "RETRIEVE" | "SMELT";
 export type SkillStatus = "SUCCESS" | "FAILURE" | "INTERRUPTED" | "TIMEOUT";
 export type SkillFailureReason =
+  | import("./motor-feedback.js").MotorFailure
   | "TARGET_LOST" | "TARGET_UNREACHABLE" | "MISSING_TOOL"
   | "MISSING_INGREDIENT" | "MISSING_WORKSTATION"
   | "BLOCKED" | "INCOMPLETE_ROUTE" | "DROWNING" | "DEATH" | "MISSED_LANDING" | "FALL"

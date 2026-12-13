@@ -1,5 +1,21 @@
+import { playerExercise } from "../../../packages/core/src/player-lessons.js";
+import { motorStep } from "../../../packages/core/src/motor-lessons.js";
 import { travelStep } from "../../../packages/core/src/travel-lessons.js";
-import { examination, lessons } from "../../../packages/core/src/generalist.js";
+import {
+  savedSession,
+  validLesson,
+  currentVersions,
+  skillCourse,
+  defaultTolerance,
+} from "../../../packages/core/src/skill-course.js";
+import {
+  reviewDecision,
+  reviewTrials,
+  finalists,
+  improving,
+  trainingBlock,
+  confirmation,
+} from "../../../packages/core/src/neat-review.js";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import type { Run } from "@mlcraft/core";
@@ -8,18 +24,23 @@ import type {
   SkillSettings,
   SkillScore,
 } from "../../../packages/core/src/skill-plan.js";
-import { panelScore } from "./combat-review.js";
 
 export function createSkillPlan(
   id: string,
   settings: SkillSettings,
   threshold: number,
 ): SkillPlan {
+  const courseSettings = {
+    ...settings,
+    generalist: settings.generalist ?? true,
+    ...currentVersions(settings.network),
+  };
+  if (!validLesson(courseSettings))
+    throw Error("Select a valid phase generalist lesson");
   return {
     id,
-    settings: settings.network.startsWith("3B")
-      ? { ...settings, travelVersion: 2 }
-      : settings,
+    settings: courseSettings,
+    adaptivePractice: true,
     threshold,
     status: "running",
     step: settings.step,
@@ -37,8 +58,7 @@ export function createSkillPlan(
 
 const budget = (p: SkillPlan) =>
   p.settings.lessonGenerations?.[p.step] ?? p.settings.generations;
-const legacy = (p: SkillPlan) =>
-  p.settings.network === "3B.1" && p.settings.travelVersion !== 2;
+const modernMotor = (p: SkillPlan) => p.settings.motorVersion === 2;
 export function skillTask(p: SkillPlan) {
   const prior =
     p.retentionStep === undefined
@@ -62,10 +82,23 @@ export function skillTask(p: SkillPlan) {
   const slot =
     panel === "screen" ? p.slots[p.scores.length] : (ref?.slot ?? p.selected);
   const step = comparison ? prior!.step : p.step;
-  const exam =
-    p.settings.travelVersion === 2 && p.settings.generalist && step % 8 === 7;
+  const course = skillCourse(p.settings);
+  const practice = (modernMotor(p) || p.adaptivePractice) && !panel && !p.mixed;
   return {
-    ...p.settings,
+    ...savedSession(p.settings),
+    generalist: true as const,
+    revising: practice && p.revision !== undefined,
+    rehearsal: practice
+      ? [
+          ...new Set([
+            ...(p.revision !== undefined ? [p.revision] : []),
+            ...p.champions
+              .filter((c) => !course.exam(c.step))
+              .sort((a, b) => a.rate - b.rate)
+              .map((c) => c.step),
+          ]),
+        ]
+      : undefined,
     mixed: p.mixed,
     step,
     sourceRunId: ref?.runId ?? p.source,
@@ -78,16 +111,10 @@ export function skillTask(p: SkillPlan) {
     recall:
       !panel && prior ? { runId: prior.runId, slot: prior.slot } : undefined,
     generations: panel
-      ? exam
-        ? step === 47
-          ? 42
-          : 7
-        : panel === "screen"
-          ? 4
-          : 8
+      ? (course.examTrials(step) ?? reviewTrials(panel))
       : p.mixed
         ? 3
-        : Math.min(p.trained ? 2 : 3, budget(p) - p.trained),
+        : Math.min(trainingBlock(p.trained), budget(p) - p.trained),
   };
 }
 
@@ -100,14 +127,11 @@ export function finishTraining(
   p.source = runId;
   p.trained += skillTask(p).generations;
   if (p.mixed) return;
-  const [base, a, b] = rates.slice(-3);
-  if (p.trained >= 3 && p.trained < budget(p) && (a + b) / 2 >= base + 0.02)
-    return;
-  p.slots = [...new Set(slots)].slice(0, 3);
+  if (p.trained >= 3 && p.trained < budget(p) && improving(rates)) return;
+  p.slots = finalists(slots).slice(0, 3);
   p.round++;
   p.phase = "screen";
 }
-const rate = (s: SkillScore) => s.wins / s.trials;
 export function finishPanel(p: SkillPlan, score: SkillScore) {
   const step = p.step;
   const task = skillTask(p);
@@ -119,103 +143,75 @@ export function finishPanel(p: SkillPlan, score: SkillScore) {
     score.wins < 0 ||
     score.wins > score.trials
   )
-    throw Error("Mismatched specialist panel");
-  const gate =
-    p.settings.generalist &&
-    (legacy(p) ? step === 10 : examination(p.settings.network, step))
-      ? (p.settings.examThreshold ?? 0.85)
-      : p.threshold;
+    throw Error("Mismatched skill panel");
+  const course = skillCourse(p.settings);
+  const gate = course.gate(step, p.threshold, p.settings.examThreshold);
   p.scores.push({ ...score, testedStep: task.step });
-  if (p.phase === "screen") {
-    if (p.scores.length < p.slots.length) return;
-    const best = p.scores.reduce((a, b) => (rate(b) > rate(a) ? b : a));
-    if (rate(best) >= gate) {
-      p.selected = best.slot;
-      p.phase = "confirmA";
-      return;
-    }
-  } else if (p.phase === "confirmA") {
-    p.phase = "confirmB";
-    return;
-  } else {
-    const [a, b] = p.scores.filter(
-      (s) => s.panel === "confirmA" || s.panel === "confirmB",
-    );
-    const pooled = (a.wins + b.wins) / (a.trials + b.trials);
-    const regression =
-      p.phase === "regression" ? rate(score) - rate(p.scores.at(-2)!) : 0;
-    const modulesPass =
-      step !== 47 ||
-      p.settings.travelVersion !== 2 ||
-      Array.from({ length: 6 }, (_, i) => {
+  const floor = course.moduleGate;
+  const decision = reviewDecision(p.slots, p.scores, {
+    gate,
+    prior: p.champions.length > 0,
+    tolerance: p.settings.regressionTolerance ?? defaultTolerance,
+    modulesPass: (a, b) =>
+      step !== course.final ||
+      floor === undefined ||
+      course.modules.every((_, i) => {
         const x = a.modules?.[i],
           y = b.modules?.[i];
-        return (
+        return !!(
           x &&
           y &&
           x.trials + y.trials > 0 &&
-          (x.wins + y.wins) / (x.trials + y.trials) >= 0.75
+          confirmation(x, y).rate >= floor
         );
-      }).every(Boolean);
-    if (
-      modulesPass &&
-      pooled >= gate &&
-      (!p.settings.generalist ||
-        regression + 1e-9 >= -(p.settings.regressionTolerance ?? 0.1))
-    ) {
-      if (p.phase === "confirmB" && p.champions.length) {
+      }),
+  });
+  if (decision.next) {
+    if (decision.selected !== undefined) p.selected = decision.selected;
+    p.phase = decision.next;
+    return;
+  }
+  if (decision.passed && decision.evidence) {
+    if (p.phase === "regression" && course.cumulative && course.exam(step)) {
+      // Replay completed module exams after the previous lesson check.
+      const earlier = p.champions.find(
+        (c) =>
+          course.exam(c.step) &&
+          !p.scores.some(
+            (s) => s.panel === "regression" && s.testedStep === c.step,
+          ),
+      );
+      if (earlier) {
+        p.retentionStep = earlier.step;
         p.phase = "reference";
         return;
       }
-      if (p.phase === "reference") {
-        p.phase = "regression";
-        return;
-      }
-      if (
-        p.phase === "regression" &&
-        p.settings.travelVersion === 2 &&
-        step % 8 === 7
-      ) {
-        // Replay completed module exams after the previous lesson check.
-        const earlier = p.champions.find(
-          (c) =>
-            c.step % 8 === 7 &&
-            !p.scores.some(
-              (s) => s.panel === "regression" && s.testedStep === c.step,
-            ),
-        );
-        if (earlier) {
-          p.retentionStep = earlier.step;
-          p.phase = "reference";
-          return;
-        }
-      }
-      p.champions.push({
-        runId: p.source!,
-        slot: p.selected!,
-        step: p.step,
-        rate: pooled,
-        ...(p.phase === "regression"
-          ? { regressionDelta: rate(score) - rate(p.scores.at(-2)!) }
-          : {}),
-      });
-      if (
-        p.step ===
-        (p.settings.generalist
-          ? legacy(p)
-            ? 10
-            : lessons(p.settings.network).length - 1
-          : 3)
-      ) {
-        if (p.settings.generalist && p.settings.continueMixed) {
-          p.mixed = true;
-          p.trained = 0;
-        } else p.status = "completed";
-      } else {
-        p.step++;
-        p.trained = 0;
-      }
     }
+    p.champions.push({
+      runId: p.source!,
+      slot: p.selected!,
+      step: p.step,
+      rate: decision.evidence.rate,
+      ...(p.phase === "regression" ? { regressionDelta: decision.delta } : {}),
+    });
+    if (p.step === course.final) {
+      if (p.settings.continueMixed) {
+        p.mixed = true;
+        p.trained = 0;
+      } else p.status = "completed";
+    } else {
+      p.step++;
+      p.trained = 0;
+    }
+  }
+  if (modernMotor(p) || p.adaptivePractice) {
+    const weak = Object.entries(score.exercises ?? {}).sort(
+      ([, a], [, b]) => a.wins / a.trials - b.wins / b.trials,
+    )[0];
+    p.revision =
+      p.step === step && p.status !== "completed" && !p.mixed && weak
+        ? Number(weak[0])
+        : undefined;
   }
   p.retentionStep = undefined;
   p.history.push({ source: p.source!, step, scores: p.scores });
@@ -234,18 +230,21 @@ export async function acceptSkillRun(root: string, p: SkillPlan, run: Run) {
     spec = run.spec,
     skill = spec.skill;
   if (
+    spec.stage !== "skill" ||
     skill?.planId !== p.id ||
     skill.segment !== p.segment ||
     skill.network !== task.network ||
+    (skill.skillVersion ?? 1) !== (task.skillVersion ?? 1) ||
+    (skill.motorVersion ?? 1) !== (task.motorVersion ?? 1) ||
     (skill.travelVersion ?? 1) !== (task.travelVersion ?? 1) ||
-    !!skill.generalist !== !!task.generalist ||
+    !skill.generalist ||
     !!skill.mixed !== !!task.mixed ||
     skill.step !== task.step ||
     spec.agents !== task.agents ||
     spec.seed !== (task.panelSeed ?? task.seed) ||
     spec.component !== (task.evaluate ? "evaluation" : "pipeline")
   )
-    throw Error("Wrong specialist segment");
+    throw Error("Wrong skill segment");
   const load = async (file: string) =>
     readFile(resolve(root, run.id, file), "utf8");
   if (!task.panel) {
@@ -256,7 +255,7 @@ export async function acceptSkillRun(root: string, p: SkillPlan, run: Run) {
       !cp.resumeState?.hasChampion ||
       cp.population?.length !== task.population
     )
-      throw Error("Incomplete specialist training checkpoint");
+      throw Error("Incomplete skill training checkpoint");
     const diversity = cp.resumeState.diversity;
     const rates = diversity.history
       .slice(-3)
@@ -270,46 +269,64 @@ export async function acceptSkillRun(root: string, p: SkillPlan, run: Run) {
       spec.episodes !== task.generations ||
       skill.source !== task.sourceRunId ||
       skill.candidate !== task.slot ||
-      skill.panel !== task.panel ||
-      (spec.stage === "pvp" &&
-        (spec.combatPanel !== task.panel || spec.combatCandidate !== task.slot))
+      skill.panel !== task.panel
     )
-      throw Error("Wrong specialist evaluation");
-    const modules = Array.from({ length: 6 }, () => ({ wins: 0, trials: 0 }));
+      throw Error("Wrong skill evaluation");
+    const exercises: NonNullable<SkillScore["exercises"]> = {};
+    const course = skillCourse(p.settings);
+    const modules = course.modules.map(() => ({ wins: 0, trials: 0 }));
     let wins = 0,
       trials = 0;
-    if (spec.stage === "pvp") ({ wins, trials } = await panelScore(root, run));
-    else {
-      const rows = (await load("interaction-trials.jsonl")).trim().split("\n");
-      for (const [i, line] of rows.entries()) {
-        const row = JSON.parse(line);
+    const rows = (await load("interaction-trials.jsonl")).trim().split("\n");
+    for (const [i, line] of rows.entries()) {
+      const row = JSON.parse(line);
+      if (
+        row.episode !== i + 1 ||
+        !row.heldOut ||
+        row.seed !== spec.seed ||
+        row.trials !== task.agents ||
+        !Number.isSafeInteger(row.successes) ||
+        row.successes < 0 ||
+        row.successes > row.trials
+      )
+        throw Error("Invalid skill trial");
+      const travel = task.travelVersion === 2;
+      const lesson = modernMotor(p)
+        ? motorStep(task.step, i, spec.seed)
+        : task.skillVersion === 2
+          ? playerExercise(task, i, spec.seed)
+          : travel
+            ? travelStep(task.step, i, spec.seed)
+            : undefined;
+      if (lesson !== undefined) {
+        if (modernMotor(p) && row.motorSkills?.lesson !== lesson)
+          throw Error("Incorrect motor review exercise");
         if (
-          row.episode !== i + 1 ||
-          !row.heldOut ||
-          row.seed !== spec.seed ||
-          row.trials !== task.agents ||
-          !Number.isSafeInteger(row.successes) ||
-          row.successes < 0 ||
-          row.successes > row.trials
+          task.skillVersion === 2 &&
+          (row.player?.lesson !== lesson || row.player.partition !== "frozen")
         )
-          throw Error("Invalid specialist trial");
-        if (task.travelVersion === 2 && task.step === 47) {
-          const bucket = modules[Math.floor(row.travel?.lesson / 8)];
-          if (!bucket || row.travel.lesson !== travelStep(47, i, spec.seed))
-            throw Error("Incorrect final examination exercise");
-          bucket.trials += row.trials;
+          throw Error("Incorrect player review exercise");
+        if (
+          travel &&
+          (task.step === course.final || p.adaptivePractice) &&
+          row.travel?.lesson !== lesson
+        )
+          throw Error("Incorrect travel review exercise");
+        const ex = (exercises[lesson] ??= { wins: 0, trials: 0 });
+        for (const bucket of [ex, modules[Math.floor(lesson / course.size)]]) {
           bucket.wins += row.successes;
+          bucket.trials += row.trials;
         }
-        wins += row.successes;
-        trials += row.trials;
       }
+      wins += row.successes;
+      trials += row.trials;
     }
     finishPanel(p, {
       runId: run.id,
       slot: task.slot!,
       panel: task.panel,
       wins,
-      ...(task.travelVersion === 2 && task.step === 47 ? { modules } : {}),
+      ...(course.cumulative ? { exercises, modules } : {}),
       trials,
     });
   }

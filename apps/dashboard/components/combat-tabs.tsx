@@ -2,26 +2,34 @@
 
 import { Activity, useEffect, useRef, useState, type ReactNode } from "react";
 
+import type { Run } from "@mlcraft/core";
+import { CombatArchitectures } from "./combat-architecture";
+
 const tabs = [
   ["full-run", "Full Run"],
   ["performance", "Performance"],
   ["architectures", "Architectures"],
   ["checkpoints", "Checkpoints"],
   ["evaluation", "Evaluation"],
-  ["specialists", "Specialists"],
   ["settings", "Settings"],
 ] as const;
 
-type CombatTab = (typeof tabs)[number][0];
+type TrainingTab = (typeof tabs)[number][0];
 
 export function TrainingTabs({
   label = "Combat",
+  runs,
+  online,
+  currentRunId,
   panels,
 }: {
   label?: string;
-  panels: Record<CombatTab, ReactNode>;
+  runs: Run[];
+  online: boolean;
+  currentRunId?: string;
+  panels: Record<Exclude<TrainingTab, "architectures">, ReactNode>;
 }) {
-  const [active, setActive] = useState<CombatTab>("full-run");
+  const [active, setActive] = useState<TrainingTab>("full-run");
   const section = useRef<HTMLElement>(null);
 
   useEffect(() => {
@@ -34,7 +42,7 @@ export function TrainingTabs({
     return () => window.removeEventListener("hashchange", readHash);
   }, []);
 
-  function select(id: CombatTab) {
+  function select(id: TrainingTab) {
     const container = section.current;
     if (container && container.getBoundingClientRect().top < 0) {
       container.scrollIntoView({ block: "start" });
@@ -100,10 +108,16 @@ export function TrainingTabs({
           tabIndex={0}
         >
           <Activity mode={active === id ? "visible" : "hidden"}>
-            <div
-              className={id === "specialists" ? undefined : "motor-training"}
-            >
-              {panels[id]}
+            <div className="motor-training">
+              {id === "architectures" ? (
+                <CombatArchitectures
+                  runs={runs}
+                  online={online}
+                  currentRunId={currentRunId}
+                />
+              ) : (
+                panels[id]
+              )}
             </div>
           </Activity>
         </div>
@@ -111,5 +125,3 @@ export function TrainingTabs({
     </section>
   );
 }
-
-export const CombatTabs = TrainingTabs;

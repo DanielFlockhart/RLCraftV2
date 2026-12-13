@@ -6,7 +6,7 @@ import { arenaCellOrigin, arenaSpawn } from "../packages/core/src/arenas.js";
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { networkIds, combatTracks } from "../packages/core/src/phase3.js";
+import { skillGeneralistIds } from "../packages/core/src/phase3.js";
 import {
   lessons,
   anchor,
@@ -39,14 +39,14 @@ const settings = {
   step: 0,
 };
 test("all stage generalists have stable I/O, reproducible batches and valid arenas", () => {
-  const ids = networkIds.filter((n) => anchor(n) === n && !combatTracks[n]);
+  const ids = skillGeneralistIds;
   assert.equal(ids.length, 11);
   assert.equal(lessons("3C.1").length, 48);
   const seen = new Set<string>();
   for (const network of ids) {
     let schema: string | undefined;
     for (let step = 0; step < lessons(network).length; step++) {
-      const skill = { network, generalist: true, step, population: 64 };
+      const skill = { network, generalist: true, step, population: 64,...(network==="3A.1"?{motorVersion:2 as const}:{}) };
       const spec = {
         stage: "skill" as const,
         mode: "minecraft" as const,
@@ -118,19 +118,9 @@ test("mixed training covers every lesson independently of held-out scenarios", (
     sets.map((s) => s.size),
     [48, 48],
   );
-  const branch = skillFixture(
-    {
-      ...settings,
-      generalist: false,
-      network: "3C.3",
-      foundationRunId: "parent",
-    },
-    42,
-    1,
-    2,
-  );
-  assert.equal(branch.mining!.lesson, 32);
-  assert.equal(branch.quantity, 2);
+  const extraction=skillFixture({...settings,step:32},42,1,2);
+  assert.equal(extraction.mining!.lesson, 32);
+  assert.equal(extraction.quantity, 2);
 });
 
 test("local search hides unseen coordinates and extraction needs verified breaks and pickup", async () => {

@@ -1,3 +1,7 @@
+import {
+  phaseGeneralist,
+  type NetworkId,
+} from "../../../packages/core/src/phase3.js";
 import { createHash, randomUUID } from "node:crypto";
 import { readFile, stat, readdir } from "node:fs/promises";
 import { join } from "node:path";
@@ -13,7 +17,8 @@ import {
   gates,
   allLessons as lessons,
   modes,
-  operations,
+  curriculumTasks,
+  curriculumGeneralists,
   type Assignment,
   type CurriculumRun,
   type AgentComposition,
@@ -82,10 +87,24 @@ export function registerCurriculum(
 ) {
   const runs = () => store.curriculumRecords<CurriculumRun>("run");
   const selectorJobs = training(app, store, root, runs);
-  const compatible = (n: string, stage: string) =>
-    ["3D.1", "3D.3"].includes(n)
-      ? stage === "pvp"
-      : stage === "skill" && Object.values(operations).some((o) => o[0] === n);
+  function generalist(run: Run) {
+    const { spec } = run;
+    if (
+      spec.component !== "pipeline" ||
+      active(run.status) ||
+      spec.simulation ||
+      spec.curriculum ||
+      spec.preview
+    )
+      return;
+    if (spec.stage === "pvp" && spec.combat && !spec.skill) return "3D.1";
+    if (
+      spec.stage === "skill" &&
+      spec.skill?.generalist &&
+      curriculumGeneralists.includes(spec.skill.network)
+    )
+      return spec.skill.network;
+  }
   app.get("/arbitration/readiness", async () => {
     const state = await world(false);
     return {
@@ -168,12 +187,17 @@ export function registerCurriculum(
       const r = store.getRun(id);
       if (
         !r ||
-        active(r.status) ||
-        r.spec.component !== "pipeline" ||
-        r.spec.skill?.generalist || r.spec.skill?.network !== network ||
-        !compatible(network, r.spec.stage)
+        !curriculumTasks.includes(network as NetworkId) ||
+        generalist(r) !== phaseGeneralist(network as NetworkId)
       )
-        throw Error("Incompatible specialist " + network);
+        throw Error("Choose the phase generalist for " + network);
+      // A stored composition contains one alias per task. Verify each file just once.
+      const key = phaseGeneralist(network as NetworkId);
+      if (c.sources[key] !== id) throw Error("Choose one checkpoint per phase");
+      if (hashes[key]) {
+        hashes[network] = hashes[key];
+        continue;
+      }
       const bytes = await readFile(checkpoint(id));
       if (!JSON.parse(bytes.toString()).resumeState?.hasChampion)
         throw Error("No evolved champion for " + network);
@@ -190,6 +214,13 @@ export function registerCurriculum(
           root,
         );
       hashes[network] = createHash("sha256").update(bytes).digest("hex");
+    }
+    for (const task of curriculumTasks) {
+      const key = phaseGeneralist(task);
+      if (c.sources[key]) {
+        c.sources[task] = c.sources[key];
+        hashes[task] = hashes[key];
+      }
     }
     if (c.arbitration?.model) {
       const model = selectorJobs
@@ -375,28 +406,25 @@ export function registerCurriculum(
   for (const prefix of ["/curriculum", "/arbitration"]) {
     app.get(prefix + "/components", async () => {
       const choices = [];
-      for (const r of store.dashboardRuns(1000))
+      for (const r of store.simulationCheckpoints()) {
+        const network = generalist(r);
+        if (!network) continue;
         if (
-          r.spec.skill && !r.spec.skill.generalist &&
-          r.spec.component === "pipeline" &&
-          !active(r.status) &&
-          compatible(r.spec.skill.network, r.spec.stage)
-        ) {
-          if (
-            (await stat(checkpoint(r.id)).catch(() => null)) &&
-            (await readFile(checkpoint(r.id), "utf8")
-              .then(
-                (bytes) => JSON.parse(bytes).resumeState?.hasChampion === true,
-              )
-              .catch(() => false))
-          )
-            choices.push({
-              id: r.id,
-              network: r.spec.skill.network,
-              step: r.spec.skill.step,
-              status: r.status,
-            });
-        }
+          (await stat(checkpoint(r.id)).catch(() => null)) &&
+          (await readFile(checkpoint(r.id), "utf8")
+            .then(
+              (bytes) => JSON.parse(bytes).resumeState?.hasChampion === true,
+            )
+            .catch(() => false))
+        )
+          choices.push({
+            id: r.id,
+            network,
+            step: r.spec.skill?.step,
+            session: r.spec.combat,
+            status: r.status,
+          });
+      }
       const models = [];
       for (const [network, folder] of Object.entries(families)) {
         for (const id of await readdir(join(root, folder)).catch(() => [])) {

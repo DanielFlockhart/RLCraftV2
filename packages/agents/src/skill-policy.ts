@@ -1,4 +1,52 @@
 import type { Action, PolicyObservation } from "@mlcraft/core";
+import { motorSensors } from "../../core/src/motor-feedback.js";
+import {
+  playerOperations,
+  playerStage,
+} from "../../core/src/player-lessons.js";
+export const objectiveKinds = [
+  "craft",
+  "equip",
+  "place",
+  "retrieve",
+  "store",
+  "prime",
+  "smelt",
+  "consume",
+  "activate",
+  "fill",
+  "pour",
+  "walk",
+  "heal",
+  "pickup",
+  "focus",
+  "milk",
+  "shear",
+  "feed",
+  "lead",
+  "launch",
+  "mount",
+  "dismount",
+  "sail",
+];
+export const playerSensors = [
+  ...objectiveKinds.map((k) => "goal_" + k),
+  "remaining",
+  "inventory_count",
+  "remembered",
+  "fuel_first",
+  "reverse",
+  "stop",
+  "hazard_ahead",
+  "animal_near",
+  "boat_speed",
+  "face_x",
+  "face_y",
+  "face_z",
+  "close_block",
+  "phase",
+  ...Array.from({ length: 9 }, (_, i) => "requested_slot_" + i),
+];
 import { family } from "../../core/src/generalist.js";
 import type { NetworkId, Operation } from "../../core/src/phase3.js";
 
@@ -59,25 +107,48 @@ export const miningSensors = [
     ["tool", "durability", "selected"].map((n) => n + "_" + i),
   ).flat(),
 ];
-export function stageSchema(id: NetworkId) {
+export function stageSchema(
+  id: NetworkId,
+  motorVersion?: number,
+  skillVersion?: number,
+) {
   const ids = family(id);
   return {
     inputs: [
       ...ids.map((n) => "task_" + n),
+      ...(skillVersion === 2 ? playerSensors : []),
+      ...(motorVersion === 2 ? motorSensors : []),
       ...(id.startsWith("3C") ? miningSensors : []),
     ],
     outputs: [
-      ...new Set(ids.flatMap(skillControls)),
+      ...new Set([
+        ...ids.flatMap(skillControls),
+        ...(skillVersion === 2 ? playerOperations[playerStage(id)!] : []),
+      ]),
+      ...(skillVersion === 2 && id.startsWith("3G")
+        ? Array.from({ length: 9 }, (_, i) => "slot_" + i)
+        : []),
       ...(id.startsWith("3C")
         ? [...Array.from({ length: 9 }, (_, i) => "slot_" + i), "cancel_dig"]
         : []),
     ],
   };
 }
-export function stageFeatures(id: NetworkId, o: PolicyObservation) {
+export function stageFeatures(
+  id: NetworkId,
+  o: PolicyObservation,
+  motorVersion?: number,
+  skillVersion?: number,
+) {
   const s = o.skill!;
   return [
     ...family(id).map((n) => Number(n === (s.task ?? id))),
+    ...(skillVersion === 2
+      ? (s.player?.inputs ?? playerSensors.map(() => 0))
+      : []),
+    ...(motorVersion === 2
+      ? (s.motorFeedback?.inputs ?? motorSensors.map(() => 0))
+      : []),
     ...(id.startsWith("3C")
       ? (s.miningInputs ?? miningSensors.map(() => 0))
       : []),
@@ -110,7 +181,11 @@ export function skillFeatures(o: PolicyObservation) {
     +s.loaded,
     +s.fuelled,
     Number(!!s.error),
-    s.step / (s.miningInputs ? 47 : 3),
+    s.player
+      ? s.step / 47
+      : s.motorFeedback
+        ? 0
+        : s.step / (s.miningInputs ? 47 : 3),
     s.health / 20,
     s.oxygen / 20,
     s.food / 20,
@@ -129,17 +204,20 @@ export function skillSignals(
     pitch: number;
   };
   const mining = !!o.skill?.miningInputs;
-  const choices: Operation[] = mining
-    ? ["dig"]
-    : (operations[o.skill?.task ?? id] ?? []);
-  let miningSlot: number | undefined;
-  if (mining)
+  const choices: Operation[] = o.skill?.player
+    ? playerOperations[playerStage(id)!]
+    : mining
+      ? ["dig"]
+      : (operations[o.skill?.task ?? id] ?? []);
+  let selectedSlot: number | undefined;
+  const selectSlot = o.skill?.player?.kind === "equip" && id.startsWith("3G");
+  if (mining || selectSlot)
     for (let i = 0; i < 9; i++)
       if (
         get("slot_" + i) >
-        (miningSlot === undefined ? 0.4 : get("slot_" + miningSlot))
+        (selectedSlot === undefined ? 0.4 : get("slot_" + selectedSlot))
       )
-        miningSlot = i;
+        selectedSlot = i;
   const operation = choices.reduce<Operation | undefined>(
     (best, op) => (get(op) > (best ? get(best) : 0.15) ? op : best),
     undefined,
@@ -162,7 +240,12 @@ export function skillSignals(
           Math.PI) /
         2,
     },
-    ...(mining ? { miningSlot, cancelDig: get("cancel_dig") > 0.6 } : {}),
+    ...(selectSlot && operation === "equip"
+      ? { hotbarSlot: selectedSlot }
+      : {}),
+    ...(mining
+      ? { miningSlot: selectedSlot, cancelDig: get("cancel_dig") > 0.6 }
+      : {}),
     operation,
   };
 }

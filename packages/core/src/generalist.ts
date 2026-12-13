@@ -1,104 +1,13 @@
-import {
-  networkIds,
-  phase3Networks,
-  type NetworkId,
-  type SkillSession,
-} from "./phase3.ts";
-import { motorSessions } from "./motor-sessions.ts";
-import { travelCode, travelNames } from "./travel-lessons.js";
-export const family = (id: NetworkId) =>
-  networkIds.filter((n) => n.slice(0, 2) === id.slice(0, 2));
-export const anchor = (id: NetworkId) => family(id)[0];
-export const miningNames = [
-  "Stationary target",
-  "Random heading",
-  "Elevation and pitch",
-  "Turn and reacquire",
-  "Variable distance",
-  "Aim while moving",
-  "Distractor blocks",
-  "Similar materials",
-  "Partial obstruction",
-  "Around corners",
-  "Ceiling and floor",
-  "Approach from distance",
-  "Local resource search",
-  "Lost sight",
-  "Choose a reachable target",
-  "Targeting examination",
-  "Hand gather logs",
-  "Wooden pickaxe",
-  "Coal",
-  "Choose a tool for iron",
-  "Wood and axes",
-  "Loose terrain",
-  "Clay and snow",
-  "Stone variants",
-  "Copper, iron and lapis",
-  "Gold, redstone and emerald",
-  "Diamond and deep ores",
-  "Obsidian and ancient debris",
-  "Nether and End",
-  "Leaves, wool, webs and hay",
-  "Tool loss and replacement",
-  "Mining examination",
-  "Two logs",
-  "Cobblestone",
-  "Coal drops",
-  "Raw iron",
-  "Horizontal veins",
-  "Vertical veins",
-  "Irregular veins",
-  "Fell a tree",
-  "Cliff deposits",
-  "Buried resources",
-  "Confined tunnel",
-  "Underwater deposits",
-  "Falling material",
-  "Lava and ledges",
-  "Scattered drops",
-  "Extraction examination",
-] as const;
-export const miningCode = (step: number) =>
-  "TME"[Math.floor(step / 16)] + String((step % 16) + 1).padStart(2, "0");
-export function lessons(id: NetworkId): string[] {
-  switch (id.slice(0, 2)) {
-    case "3A":
-      return motorSessions.map((s) => s.id + " " + s.name);
-    case "3B":
-      return travelNames.map((name, i) => travelCode(i) + " " + name);
-    case "3C":
-      return miningNames.map((s, i) => miningCode(i) + " " + s);
-    default:
-      return family(id).flatMap((n) =>
-        phase3Networks[n].slice(1).map((s) => phase3Networks[n][0] + " / " + s),
-      );
-  }
-}
-export function validLesson(
-  s: Pick<
-    SkillSession,
-    "generalist" | "network" | "step" | "mixed" | "travelVersion"
-  >,
-) {
-  if (!Number.isInteger(s.step) || s.step < 0) return false;
-  if (s.travelVersion && !s.network.startsWith("3B")) return false;
-  if (s.travelVersion === 1 && s.generalist)
-    return s.network === "3B.1" && s.step <= 10 && (!s.mixed || s.step === 10);
-  return s.generalist
-    ? !s.network.startsWith("3D") &&
-        anchor(s.network) === s.network &&
-        s.step < lessons(s.network).length &&
-        (!s.mixed || s.step === lessons(s.network).length - 1)
-    : !s.mixed && s.step < 4;
-}
-export function examination(id: NetworkId, step: number) {
-  return (
-    (id === "3B.1" && step % 8 === 7) ||
-    step === lessons(id).length - 1 ||
-    (id === "3C.1" && step % 16 === 15)
-  );
-}
+// Compatibility exports for existing curriculum and fixture callers.
+export {
+  family,
+  anchor,
+  miningNames,
+  miningCode,
+  lessons,
+  validLesson,
+  examination,
+} from "./skill-course.ts";
 export type MiningTask = {
   lesson: number;
   variant: number;

@@ -1,3 +1,4 @@
+import { curriculumSession } from "../packages/core/src/phase3.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
@@ -106,7 +107,7 @@ test("All arbitration fixtures support managed Mineflayer setups and disjoint he
     runSchema.parse({
       stage: "skill",
       component: "evaluation",
-      skill: a.steps[0].fixture.session,
+      skill: curriculumSession(a.steps[0].fixture.session),
       arena,
       setup: a.setup,
       mode: "minecraft",

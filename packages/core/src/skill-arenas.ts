@@ -1,13 +1,16 @@
 import type { ArenaPoint, ArenaSpec, AgentSetup } from "./index.js";
 import type { SkillFixture, SkillSession } from "./phase3.js";
 import { networkOperations } from "./phase3.js";
+import {playerStage} from "./player-lessons.js";
+import {playerFixture} from "./player-fixtures.js";
 import { family, lessons, validLesson } from "./generalist.js";
 import { miningFixture } from "./mining-fixtures.js";
-import { motorArena, motorTarget, motorSessions } from "./motor.js";
+import { motorTrialPlan, motorArena, motorTarget, motorSessions } from "./motor.js";
 import { arenaCellOrigin } from "./arenas.js";
 import { locomotionScenario, locomotionSessions } from "./locomotion.js";
-import { travelCourse, travelStep } from "./travel-lessons.js";
-import { motorTrialPlan } from "./motor.js";
+import { reservedCourse, travelStep } from "./travel-lessons.js";
+import {motorSample} from "./motor-lessons.js";
+import { skillSample } from "./skill-sampling.js";
 
 export function skillFixture(
   session: SkillSession,
@@ -16,46 +19,36 @@ export function skillFixture(
   agents: number,
   frozen = false,
 ): SkillFixture {
-  if (session.network.startsWith("3B") && session.travelVersion !== 1 &&
-      (session.generalist || (session.travelVersion===2 && session.foundationRunId))) {
-    if(!validLesson(session))throw Error("Invalid travel lesson");
-    const trial=motorTrialPlan(episode,agents,session.population);
-    const held=!frozen && trial.scenario===2;
-    const ordinal=frozen?episode-1:held?trial.evolution:2*trial.evolution+trial.scenario;
-    const specialists:Record<string,number[]>={"3B.1":[0,16,11,19],"3B.2":[32,33,37,36],"3B.3":[6,25,27,29]};
-    const lesson=session.generalist?travelStep(session.step,ordinal,seed,session.mixed):specialists[session.network][session.step];
-    const key=(seed ^ Math.imul(ordinal+1,0x9e3779b9) ^ Math.imul(lesson+1,0x85ebca6b) ^ (frozen?0x51ed270b:held?0x3419bad3:0))>>>0;
-    const base=skillFixture({network:"3B.1",step:0,population:session.population},seed,episode,agents,frozen);
-    return {...base,session,route:"locomotion",...travelCourse(lesson,key)};
+  if(playerStage(session.network)&&(session.skillVersion===2||session.generalist&&session.skillVersion!==1)){
+    if(!validLesson(session))throw Error("Invalid player lesson");
+    return playerFixture(session,seed,episode,agents,frozen)
   }
-  if (
-    session.generalist ||
-    (session.foundationRunId && session.network.startsWith("3C"))
-  ) {
+  if(session.network.startsWith("3A") && session.motorVersion!==1 && session.generalist){
+    if(!validLesson(session))throw Error("Invalid motor lesson");
+    const base=skillFixture({network:"3A.1",step:0,population:session.population},seed,episode,agents,frozen);
+    return {...base,session,...motorSample(session,seed,episode,agents,frozen)};
+  }
+  if (session.network.startsWith("3B") && session.travelVersion !== 1 &&
+      session.generalist) {
+    if(!validLesson(session))throw Error("Invalid travel lesson");
+    const sample=skillSample(session,seed,episode,agents,frozen);
+    const lesson=travelStep(sample.step,sample.ordinal,seed,session.mixed);
+    const base=skillFixture({network:"3B.1",step:0,population:session.population},seed,episode,agents,frozen);
+    return {...base,session,route:"locomotion",...reservedCourse(lesson,sample.key(lesson),sample.partition)};
+  }
+  if (session.generalist) {
     if (!validLesson(session)) throw Error("Invalid generalist lesson");
-    const trial = motorTrialPlan(episode, agents, session.population);
+    const { trial, ordinal, held:heldOut, step:practice } = skillSample(session,seed,episode,agents,frozen);
     const seq = frozen ? episode - 1 : trial.evolution * 3 + trial.scenario;
     const key =
       (seed + Math.imul(seq + 1, 2654435761) + (frozen ? 1000003 : 0)) >>> 0;
     // Independent cycles keep every lesson in both the training and held-out pools.
-    const heldOut = !frozen && trial.scenario === 2;
-    const ordinal = frozen
-      ? seq
-      : heldOut
-        ? trial.evolution
-        : trial.evolution * 2 + trial.scenario;
-    const size = session.travelVersion===1 ? locomotionSessions.length : lessons(session.network).length;
+    const size = session.motorVersion===1 ? motorSessions.length : session.travelVersion===1 ? locomotionSessions.length : lessons(session.network,session.skillVersion).length;
     const step = session.mixed
       ? (seed + ordinal + (heldOut ? Math.ceil(size / 2) : 0)) % size
-      : session.step;
+      : practice;
     if (session.network.startsWith("3C")) {
-      const lesson = session.generalist
-        ? step
-        : session.network === "3C.1"
-          ? [1, 6, 2, 3][step]
-          : session.network === "3C.2"
-            ? 16 + step
-            : 32 + step;
+      const lesson = step;
       const sample = session.mixed ? Math.floor(ordinal / size) : ordinal;
       return miningFixture(
         session,

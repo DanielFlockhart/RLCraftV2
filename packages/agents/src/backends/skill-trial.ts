@@ -1,3 +1,5 @@
+import {playerTrial} from "./player-trial.js";
+import { motorTracker,motorKeys,type MotorFrame } from "../../../core/src/motor-feedback.js";
 import { travelTracker } from "../../../core/src/travel-feedback.js";
 import {miningTrial} from "./mining-trial.js";
 import { SurvivalPolicy } from "../survival-policy.js";
@@ -13,7 +15,7 @@ import type {
 } from "../../../core/src/phase3.js";
 import { arenaCellOrigin, arenaSpawn } from "../../../core/src/arenas.js";
 
-// Loaded only for specialist sessions. Keep the pinned combat backend intact.
+// Loaded only for skill sessions. Keep the pinned combat backend intact.
 export class SkillMinecraftEnvironment extends MinecraftEnvironment {
   createSurvivalPolicy(agent: SimulationSource, root: string) {
     return new SurvivalPolicy(agent, root, () => {
@@ -53,6 +55,7 @@ export async function createSkillTrial(
   index: number,
   apply: (a: Action) => Promise<void>,
 ): Promise<SkillTrial> {
+  if(f.player)return playerTrial(b,f,index,apply);
   if(f.mining)return miningTrial(b,f,index,apply);
   const { network: id, step: k } = f.session;
   const { item, output, quantity } = f;
@@ -62,6 +65,39 @@ export async function createSkillTrial(
   const targets = f.targets.map(pos),
     first = targets[0];
   const spawn = arenaSpawn(f.arena, index);
+  if(f.motorTask){
+    const task=f.motorTask;
+    const tracker=motorTracker(task,spawn);
+    b.clearControlStates();
+    await b.look(task.startYaw,0,true);
+    function frame():MotorFrame{
+      const e=b.entity,p=e.position;
+      const floor=(n:number)=>b.blockAt(p.offset(0,-.2-n,0).floored());
+      let clearance=0,edge=0;
+      while(clearance<4&&floor(clearance)?.boundingBox!=="block")clearance++;
+      while(edge<4&&b.blockAt(p.offset(task.sign*(edge+.5),-.2,0).floored())?.boundingBox==="block")edge++;
+      const feet=b.blockAt(p.floored())?.name;
+      return {position:p,yaw:e.yaw,pitch:e.pitch,ground:e.onGround,vy:e.velocity.y,health:b.health,water:feet==="water"||!!(e as typeof e & {isInWater?:boolean}).isInWater,
+        surface:floor(0)?.name??"",ladder:feet==="ladder",clearance,edge,
+        controls:Object.fromEntries(motorKeys.map(key=>[key,b.getControlState(key)]))};
+    }
+    let state=tracker.sample(frame(),true),reward=0;
+    const tick=()=>{
+      if(state.done||state.motorFeedback.failure)return;
+      const disturbance=tracker.disturb();
+      if(disturbance==="H07")b.entity.velocity.z+=task.sign*.4;
+      if(disturbance==="H08")void b.look(b.entity.yaw+1.6,0,true).catch(()=>{});
+      state=tracker.sample(frame());
+      reward+=state.motorFeedback.reward;
+    };
+    b.on("physicsTick",tick);
+    return {inspect(){
+      const total=reward;reward=0;
+      return {...state,motorFeedback:{...state.motorFeedback,reward:total},task:task.lesson>=12&&task.lesson<24?"3A.2":"3A.1",
+       visible:true,held:false,ready:true,mounted:false,submerged:b.blockAt(b.entity.position.floored())?.name==="water",hungry:false,loaded:false,fuelled:false,
+       health:b.health,oxygen:b.oxygenLevel??20,food:b.food,step:0};
+    },async apply(a){await apply({controls:a.controls,look:a.look})},async close(){b.off("physicsTick",tick);await apply({})}};
+  }
   if(f.travel){
     const track=travelTracker(f.travel,spawn,targets.map(t=>t.offset(.5,0,.5)));
     const lesson=f.travel.lesson;

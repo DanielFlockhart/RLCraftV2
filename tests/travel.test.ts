@@ -64,7 +64,32 @@ test("48 travel lessons have varied, deterministic courses with traversable rout
         while (y < 8 && blocks[i * 8 + y] !== "air") y++;
         heights[i] = blocks[i * 8 + y + 1] === "air" ? y : 99;
       }
-      const seen = new Set([index(b.spawn)]);
+      const origin = index(b.spawn);
+      // Rotations must preserve the intended obstruction on the direct line.
+      const end = index(f.targets.at(-1)!);
+      const stride =
+        Math.sign(end - origin) * (Math.abs(end - origin) >= 18 ? 18 : 1);
+      const lesson = f.travel!.lesson;
+      if (
+        [
+          11, 12, 13, 14, 27, 28, 30, 32, 33, 34, 35, 36, 37, 40, 42, 43,
+        ].includes(lesson)
+      ) {
+        const line = Array.from(
+          { length: Math.abs((end - origin) / stride) + 1 },
+          (_, i) => origin + i * stride,
+        );
+        if (lesson >= 32 && lesson <= 37) {
+          assert.ok(line.some((i) => blocks[8 * i + 1] === "water"));
+        } else if ([27, 28, 30, 43].includes(lesson)) {
+          const holes = line.filter((i) => heights[i] === 0).length;
+          assert.equal(
+            holes,
+            lesson === 27 ? 1 : lesson === 28 ? 2 : lesson === 30 ? 3 : 8,
+          );
+        } else assert.ok(line.some((i) => heights[i] >= 5));
+      }
+      const seen = new Set([origin]);
       // Conservative grid walk with one-block climbs, swims and straight jumps across gaps.
       for (const i of seen)
         for (const d of [-18, 18, 1, -1]) {
@@ -260,28 +285,12 @@ test("recovery requires progress, and unsafe routes and missed landings fail", (
     );
   }
 });
-test("matching specialist lessons use the same courses and preserve generalist batch fairness", () => {
-  for (const [network, step, exercise] of [
-    ["3B.2", 2, 37],
-    ["3B.3", 1, 25],
-  ] as const) {
-    const branch = skillFixture(
-      {
-        ...settings,
-        network,
-        step,
-        generalist: false,
-        travelVersion: 2,
-        foundationRunId: "parent",
-      },
-      42,
-      1,
-      8,
-    );
-    const general = skillFixture({ ...settings, step: exercise }, 42, 1, 8);
-    assert.deepEqual(branch.arena, general.arena);
-    assert.deepEqual(branch.targets, general.targets);
-  }
+test("the generalist covers swimming and precision traversal with consistent batches",()=>{
+ for(const step of [37,25]){
+   const f=skillFixture({...settings,step},42,1,2);
+   assert.equal(f.travel!.lesson,step);
+   assert.deepEqual(f,skillFixture({...settings,step},42,2,2));
+ }
 });
 test("historical 11-step plans retain their last step and original gate", () => {
   const plan = createSkillPlan("old", { ...settings, step: 10 }, 0.8);
@@ -294,4 +303,23 @@ test("historical 11-step plans retain their last step and original gate", () => 
     finishPanel(plan, { panel, slot: 0, runId: "r", wins: trials, trials });
   }
   assert.equal(plan.status, "completed");
+});
+
+test("physical layouts are disjoint between fitness, held-out and frozen scenarios", () => {
+  const layouts = new Map<string, string>();
+  for (const step of practiceSteps)
+    for (let seed = 0; seed < 100; seed++) {
+      for (const bank of ["train", "held", "frozen"]) {
+        const f = skillFixture(
+          { ...settings, step },
+          seed,
+          bank === "held" ? 3 : 1,
+          8,
+          bank === "frozen",
+        );
+        const key = JSON.stringify([f.arena.blueprint, f.targets]);
+        assert.equal(layouts.get(key) ?? bank, bank);
+        layouts.set(key, bank);
+      }
+    }
 });

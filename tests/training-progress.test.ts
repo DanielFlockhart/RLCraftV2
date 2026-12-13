@@ -65,6 +65,12 @@ test("weight recent outcomes by trial count and separate performance from run an
   assert.equal(skillProgress(combat, undefined, []).metric?.rate, 0.99);
 });
 
+test("combat retries use the shared progress detail and keep the last score", () => {
+  const progress = skillProgress(undefined, { ...plan, retryRequested: true }, []);
+  assert.equal(progress.detail, "Retrying C5");
+  assert.equal(progress.metric?.rate, 0.7);
+});
+
 test("a zero evaluation score takes priority over training wins, and unmeasured steps have no score", () => {
   assert.deepEqual(
     stepScore({ session: "C4", lastWinRate: 0.9, evaluationWinRate: 0 }),

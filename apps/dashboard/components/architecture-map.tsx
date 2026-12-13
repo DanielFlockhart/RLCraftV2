@@ -1,14 +1,7 @@
 "use client";
 
 import { isCurriculum } from "../../../packages/core/src/curriculum";
-import { CombatLineage } from "./combat-lineage";
-import type { CombatHistory } from "../lib/combat-training-state";
 
-import {
-  networkIds,
-  networkPhase,
-  phase3Networks,
-} from "../../../packages/core/src/phase3";
 import { useState, type ReactNode } from "react";
 import Link from "next/link";
 import {
@@ -168,7 +161,6 @@ const counts = {
 };
 
 type MapProps = {
-  combatHistory?: CombatHistory;
   progressFor: (id: ComponentId) => Progress;
   onInspect: (id: TrainingStageId) => void;
   previewLive: boolean;
@@ -197,7 +189,6 @@ function StageNode({
   progressFor,
   onInspect,
   previewLive,
-  combatHistory,
   children,
 }: MapProps & { stage: Stage; children?: ReactNode }) {
   const progress = isTrainer(stage.id) ? progressFor(stage.id) : undefined;
@@ -228,27 +219,12 @@ function StageNode({
             <CircleDashed aria-label="Planned" size={13} />
           )}
         </div>
-        {stage.id === "phase3d" && combatHistory && (
-          <CombatLineage history={combatHistory} />
-        )}
-        {stage.phase === 3 && !(stage.id === "phase3d" && combatHistory) && (
-          <ul className={styles.skillNames}>
-            {networkIds
-              .filter((id) => networkPhase(id) === stage.id)
-              .map((id) => (
-                <li key={id}>
-                  <b>{id}</b>
-                  {phase3Networks[id][0]}
-                </li>
-              ))}
-          </ul>
-        )}
         {stage.id === "phase0" && (
           <span className={styles.preview}>
             {previewLive ? "Preview active" : "Live inputs and feeds"}
           </span>
         )}
-        {progress && !(stage.id === "phase3d" && combatHistory?.retrying) && (
+        {progress && (
           <>
             <div className={styles.detail}>
               <Status progress={progress} />
@@ -451,10 +427,7 @@ export function ArchitectureMap(props: MapProps) {
       "Phase " + stage.code,
       stage.name,
       names[stage.id],
-      ...networkIds
-        .filter((id) => networkPhase(id) === stage.id)
-        .map((id) => [id, ...phase3Networks[id]].join(" ")),
-      stage.id === "phase3d" ? "General PvP fine-tunes foundation" : "",
+      stage.phase === 3 ? "Generalist training" : "",
       isTrainer(stage.id) ? components[stage.id].join(" ") : "",
     ].some((text) => text?.toLowerCase().includes(query));
   }

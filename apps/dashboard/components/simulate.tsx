@@ -15,7 +15,7 @@ import {
   Square,
 } from "lucide-react";
 import { AgentMinimap } from "./agent-minimap";
-import { networkIds } from "../../../packages/core/src/phase3";
+import { generalistIds } from "../../../packages/core/src/phase3";
 import type { AgentState, Run } from "@mlcraft/core";
 import {
   simulationActive,
@@ -584,7 +584,7 @@ export default function Simulate({
             {mode === "random" ? (
               <p>
                 Start with randomly initialized perception, goals, memory,
-                planning, arbitration and all {networkIds.length} specialist
+                planning, arbitration and all {generalistIds.length} generalist
                 networks. The same agent plays every run in this batch.
               </p>
             ) : entries.length ? (

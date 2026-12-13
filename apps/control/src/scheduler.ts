@@ -1,3 +1,4 @@
+import {retiredTraining,retiredMessage} from "./retired-training.js";
 import type { ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import type {
@@ -248,8 +249,6 @@ export class Scheduler {
       ) => Promise<void>;
       release: (runId: string) => void;
     },
-    private naturalSpawn?: (username: string, radius: number) => void,
-    private naturalTarget?: (requestId: string, username: string, target: import("@mlcraft/core").ArenaPoint) => Promise<import("@mlcraft/core").ArenaPoint>,
     private canLaunch: (run: Run) => boolean = () => true,
     private pool: "training" | "simulation" = "training",
   ) {}
@@ -270,6 +269,7 @@ export class Scheduler {
     );
   }
   enqueue(spec: RunSpec, world?: WorldRunContext, backend?: BackendSnapshot) {
+    if(retiredTraining(spec))throw Error(retiredMessage);
     if (Boolean(spec.simulation) !== (this.pool === "simulation"))
       throw Error("Run assigned to the wrong scheduler");
     if (spec.simulation && (spec.agents !== 1 || spec.mode !== "minecraft" ||
@@ -328,6 +328,7 @@ export class Scheduler {
   pump() {
     if (this.closing) return;
     for (const run of this.store.queued(this.pool)) {
+      if(retiredTraining(run.spec)){this.update(run.id,{status:"interrupted",error:retiredMessage});continue;}
       if (!this.canLaunch(run)) continue;
       const cap = this.capacity();
       if (cap.activeRuns >= cap.maxRuns) break;
@@ -562,42 +563,6 @@ export class Scheduler {
                 () => result(),
                 (error) => result((error as Error).message),
               );
-            break;
-          }
-          case "natural-spawn": {
-            const index = Number(message.username.slice(`rl_${run.id.slice(0, 6)}_`.length));
-            const result = (error?: string) => {
-              if (child.connected)
-                child.send({ type: "setup-result", requestId: message.requestId, error }, () => {});
-            };
-            try {
-              if (!current.spec.motorTerrain || !this.naturalSpawn ||
-                  !Number.isInteger(index) || index < 0 || index >= current.spec.agents ||
-                  message.username !== `rl_${run.id.slice(0, 6)}_${index}` ||
-                  !Number.isInteger(message.radius) || message.radius < 32 || message.radius > 2048)
-                throw new Error("Invalid natural terrain spawn request");
-              this.naturalSpawn(message.username, message.radius);
-              result();
-            } catch (error) {
-              result((error as Error).message);
-            }
-            break;
-          }
-          case "natural-target": {
-            const index = Number(message.username.slice(`rl_${run.id.slice(0, 6)}_`.length));
-            const valid = current.spec.motorTerrain && this.naturalTarget &&
-              Number.isInteger(index) && index >= 0 && index < current.spec.agents &&
-              message.username === `rl_${run.id.slice(0, 6)}_${index}` &&
-              Number.isFinite(message.target.x) && Number.isFinite(message.target.z) &&
-              Math.abs(message.target.x) < 29999984 && Math.abs(message.target.z) < 29999984;
-            if (!valid) {
-              if (child.connected) child.send({ type: "setup-result", requestId: message.requestId, error: "Invalid natural terrain target request" }, () => {});
-              break;
-            }
-            this.naturalTarget!(message.requestId, message.username, message.target).then(
-              (target) => { if (child.connected) child.send({ type: "setup-result", requestId: message.requestId, target }, () => {}); },
-              (error) => { if (child.connected) child.send({ type: "setup-result", requestId: message.requestId, error: (error as Error).message }, () => {}); },
-            );
             break;
           }
           case "game-progress": {

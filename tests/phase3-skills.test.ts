@@ -13,10 +13,9 @@ import { skillFixture } from "../packages/core/src/skill-arenas.js";
 import {
   networkIds,
   phase3Networks,
-  combatTracks,
+  skillGeneralistIds,
   networkPhase,
 } from "../packages/core/src/phase3.js";
-import { combatSession } from "../packages/core/src/combat.js";
 import { MotorNeat } from "../packages/agents/src/motor-neat.js";
 import {
   arenaSpecSchema,
@@ -39,23 +38,22 @@ const spec: RunSpec = {
   seed: 1,
   tickMs: 100,
   ticksPerEpisode: 40,
-  skill: { network: "3E.1", population: 8, step: 0 },
+  skill: { network: "3E.1", generalist:true, population: 8, step: 0 },
 };
-test("24 Phase 3 networks have four valid Minecraft steps and correct dashboard routes", () => {
+test("task IDs keep their legacy fixtures and generalist dashboard routes", () => {
   assert.equal(networkIds.length, 24);
   for (const network of networkIds) {
     assert.equal(phase3Networks[network].length, 5);
     assert.ok(isTrainer(networkPhase(network)));
-    const combat = combatTracks[network];
+    if(network.startsWith("3D")) continue;
     for (let step = 0; step < 4; step++) {
       const skill = { network, step, population: 32 };
-      const run = {
-        spec: { ...spec, skill, stage: combat ? "pvp" : "skill" },
-      } as Run;
-      assert.equal(runStage(run), networkPhase(network));
-      if (combat) {
-        assert.equal(combatSession(combat[step]).id, combat[step]);
-        continue;
+      const run = {spec: {...spec,skill}} as Run;
+      assert.equal(runStage(run),undefined);
+      if(skillGeneralistIds.includes(network)){
+        run.spec.skill!.generalist=true;
+        assert.equal(runStage(run),networkPhase(network));
+        delete run.spec.skill!.generalist;
       }
       for (const episode of [1, 5, 9, 13]) {
         const fixture = skillFixture(skill, 42, episode, 8);
@@ -67,10 +65,9 @@ test("24 Phase 3 networks have four valid Minecraft steps and correct dashboard 
     }
   }
 });
-test("specialist heads run through the actual policy registry with bounded outputs", async () => {
-  for (const network of networkIds) {
-    if (combatTracks[network]) continue;
-    const skill = { network, step: 1, population: 8 },
+test("generalist heads run through the actual policy registry with bounded outputs", async () => {
+  for (const network of skillGeneralistIds) {
+    const skill = { network, generalist:true, step: 1, population: 8 },
       settings = { ...spec, skill };
     const plugin = trainingPlugins.skill;
     const trainer = plugin.createTrainer(settings);
@@ -110,7 +107,7 @@ test("specialist heads run through the actual policy registry with bounded outpu
     await policy.close();
   }
 });
-test("specialist populations preserve batches and diversity, transfer independently and evaluate frozen", () => {
+test("generalist populations preserve batches and diversity, transfer independently and evaluate frozen", () => {
   const root = mkdtempSync(join(tmpdir(), "skill-test-"));
   try {
     const n = new MotorNeat(spec, root);

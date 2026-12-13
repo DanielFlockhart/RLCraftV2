@@ -59,11 +59,11 @@ export const components = {
   phase3l: ["Vehicle traversal", "Launch a boat, board, dismount and return to land."],
   phase3a: [
     "Primitive motor skills",
-    "Reach movement targets in isolated arenas.",
+    "Master movement, camera control and precision across 96 lessons.",
   ],
   phase3b: ["Locomotion", "Navigate routes, obstacles, gaps and water."],
   phase3c: ["Targeting and mining", "Learn targeting, harvesting and extraction across 48 lessons."],
-  phase3d: ["Combat", "Train general PvP and fine-tune four specialists."],
+  phase3d: ["Combat", "Train one PvP generalist across combat scenarios."],
 };
 export const goalNetworks = {
   phase1a: "mlp",
@@ -130,7 +130,7 @@ export function runStage({ spec }: Run) {
   if (spec.speedrun) return "phase12";
   if(spec.curriculum)return spec.curriculum.lesson.startsWith("4")?("phase"+spec.curriculum.lesson.slice(0,2).toLowerCase()) as ComponentId:"phase9";
   if (spec.preview) return "phase0";
-  if (spec.skill) return networkPhase(spec.skill.network);
+  if (spec.skill) return spec.skill.generalist ? networkPhase(spec.skill.network) : undefined;
   switch (spec.stage) {
     case "motor":
       return spec.locomotion ? "phase3b" : "phase3a";
@@ -277,11 +277,13 @@ export function skillProgress(
   const session = recent && run ? sessionName(run) : undefined;
   return {
     status: run && samePlan && active(run.status) ? run.status : plan.status,
-    detail: metric
-      ? [session, `${count} / ${total} steps`].filter(Boolean).join(" · ")
-      : current
-        ? `Step ${current.session}`
-        : "Full run",
+    detail: plan.status === "running" && (plan.retryRequested || plan.retryAt) && current
+      ? `Retrying ${current.session}`
+      : metric
+        ? [session, `${count} / ${total} steps`].filter(Boolean).join(" · ")
+        : current
+          ? `Step ${current.session}`
+          : "Full run",
     metric:
       metric ?? (total ? fraction("Full run steps", count, total) : undefined),
   };

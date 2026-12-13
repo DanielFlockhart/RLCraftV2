@@ -86,3 +86,23 @@
     grid-column: 2;
   }
 }
+
+.modules {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+.modules > details {
+  border: 1px solid var(--border, #485869);
+  border-radius: 8px;
+  padding: 0 16px;
+  min-width: 0;
+}
+.modules > details > summary {
+  font-weight: 600;
+  padding: 16px 0;
+  cursor: pointer;
+}
+.modules > details[open] {
+  padding-bottom: 16px;
+}

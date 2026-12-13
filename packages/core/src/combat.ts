@@ -1,3 +1,4 @@
+import {practiceIndex} from "./skill-sampling.ts";
 import type { Action, AgentSetup, ArenaSpec, CombatFullRunStage, Observation } from "./index.js";
 import { motorTrialPlan } from "./motor.ts";
 
@@ -667,7 +668,8 @@ export function combatRehearsal(spec: import("./index.js").RunSpec, episode: num
   const practice = spec.combatPractice;
   if (!practice || spec.stage !== "pvp" || spec.combatDuel || spec.component !== "pipeline") return;
   const trial = combatTrialPlan(episode, spec.agents, spec.combatPopulation);
-  if (trial.scenario !== 1 || trial.evolution < practice.fromGeneration || trial.evolution % 4 !== 0) return;
+  // Second scored layout every fourth generation, including all its batches.
+  if (practiceIndex(trial,false,{period:8,priority:1,start:practice.fromGeneration})===undefined) return;
   const scenarioSeed = spec.seed + trial.evolution*17 + 7;
   const session = practice.session;
   return {session, scenarioSeed, arena:combatArena(session,scenarioSeed), setup:combatSetup(session)};

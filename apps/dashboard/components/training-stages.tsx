@@ -1,4 +1,6 @@
 "use client";
+import {skillCourse} from "../../../packages/core/src/skill-course";
+import {networkPhase} from "../../../packages/core/src/phase3";
 
 import { isGoal, isPerception } from "../lib/training-progress";
 import type { ReactNode } from "react";
@@ -130,6 +132,15 @@ function currentActivity(
             ? "Preparing segmentation data"
             : "Training segmentation model",
       });
+  }
+  for(const plan of history.generalists??[]){
+    if(!plan.settings.generalist)continue;
+    if(plan.status!=="running"&&plan.status!=="paused")continue;
+    const id=networkPhase(plan.settings.network);
+    if(activities.some(a=>"stage" in a.to&&a.to.stage===id))continue;
+    const course=skillCourse(plan.settings);
+    activities.push({key:plan.id,to:{stage:id},title:components[id][0],status:statusLabels[plan.status],
+      detail:["Generalist",plan.mixed?"Mixed practice":course.steps[plan.step],plan.phase].join(" · ")});
   }
   for (const id of skills) {
     const plan = history.plans[id]?.find((plan) => active(plan.status));

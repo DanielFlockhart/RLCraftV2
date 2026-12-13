@@ -1,3 +1,4 @@
+import { confirmation, rate } from "../../../packages/core/src/neat-review";
 import type { Run } from "@mlcraft/core";
 import type {
   SkillScore,
@@ -7,7 +8,8 @@ import type {
 type Trial = {
   episode: number;
   trials: number;
-  successes: number;
+  successes?: number;
+  wins?: number;
   heldOut: boolean;
 };
 type Evolution = { generation: number; generationMeanFitness: number };
@@ -42,17 +44,19 @@ export function readLessonStats(trials: string, evolution: string) {
   const result = empty();
   const unique = new Map(rows<Trial>(trials).map((row) => [row.episode, row]));
   for (const row of unique.values()) {
+    const wins = row.successes;
     if (
       !Number.isInteger(row.episode) ||
       !Number.isInteger(row.trials) ||
       row.trials <= 0 ||
-      !Number.isInteger(row.successes) ||
-      row.successes < 0 ||
-      row.successes > row.trials
+      wins === undefined ||
+      !Number.isInteger(wins) ||
+      wins < 0 ||
+      wins > row.trials
     )
       continue;
     const pool = row.heldOut ? result.heldOut : result.training;
-    pool.wins += row.successes;
+    pool.wins += wins;
     pool.trials += row.trials;
     result.batches++;
   }
@@ -104,10 +108,11 @@ export function reviewEvidence(plan: SkillPlan | undefined, step: number) {
     b = panel("confirmB"),
     ref = panel("reference"),
     reg = panel("regression");
-  const rate = (s: SkillScore) => s.wins / s.trials;
+  const evidence = a && b ? confirmation(a, b) : undefined;
   return {
     reviews,
-    confirmed: a && b ? (a.wins + b.wins) / (a.trials + b.trials) : undefined,
+    evidence,
+    confirmed: evidence?.rate,
     delta: ref && reg ? rate(reg) - rate(ref) : undefined,
   };
 }
@@ -121,7 +126,8 @@ export function lessonRuns(
   const attempts = runs
     .filter(
       (r) =>
-        r.spec.skill?.generalist &&
+        r.spec.skill &&
+        r.spec.skill.generalist &&
         !r.spec.skill.mixed &&
         r.spec.skill.step === step &&
         r.spec.component === "pipeline",
@@ -157,7 +163,9 @@ export function performanceRuns(runs: Run[], selected?: Run): Run[] {
     return (
       r.spec.component === "pipeline" &&
       other?.network === skill.network &&
-      (other.travelVersion??1)===(skill.travelVersion??1) &&
+      (other.skillVersion ?? 1) === (skill.skillVersion ?? 1) &&
+      (other.motorVersion ?? 1) === (skill.motorVersion ?? 1) &&
+      (other.travelVersion ?? 1) === (skill.travelVersion ?? 1) &&
       !!other.generalist === !!skill.generalist &&
       !!other.mixed === !!skill.mixed &&
       other.step === skill.step

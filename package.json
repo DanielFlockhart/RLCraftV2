@@ -34,6 +34,7 @@
     "cloud": "tsx scripts/cloud.ts",
     "cloud:verify": "tsx scripts/verify-cloud.ts",
     "worlds:verify": "tsx scripts/verify-worlds.ts",
+    "player:verify": "tsx scripts/verify-player.ts",
     "locomotion:verify": "tsx scripts/verify-locomotion.ts",
     "agents:verify": "tsx scripts/verify-agent-setup.ts",
     "arenas:verify": "tsx scripts/verify-agent-setup.ts"

@@ -14,7 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Fastify from "fastify";
-import { networkIds } from "../packages/core/src/phase3.js";
+import { networkIds, generalistIds } from "../packages/core/src/phase3.js";
 import { choices } from "../packages/core/src/arbitration.js";
 import { Vec3 } from "vec3";
 import type { Bot } from "mineflayer";
@@ -31,7 +31,7 @@ import {
 import { MotorNeat } from "../packages/agents/src/motor-neat.js";
 import {
   SurvivalPolicy,
-  randomSpecialists,
+  randomGeneralists,
 } from "../packages/agents/src/survival-policy.js";
 import { indexHistory } from "../apps/control/src/analytics-index.js";
 import { runStage } from "../apps/dashboard/lib/training-progress.js";
@@ -48,7 +48,7 @@ function fixture(t: TestContext) {
       stage: "skill",
       component: "pipeline",
       mode: "minecraft",
-      skill: { network: "3C.1", step: 0, population: 8 },
+      skill: { network: "3C.1",generalist:true, step: 0, population: 8 },
       agents: 8,
       episodes: 3,
       ticksPerEpisode: 50,
@@ -286,17 +286,17 @@ test("random architecture and weights are fixed across worlds, including after a
   assert.equal(tags.length, 2);
   const model = tags[0].agent.random!;
   assert.deepEqual(model, tags[1].agent.random);
-  const specialists = randomSpecialists(model);
+  const generalists = randomGeneralists(model);
   assert.deepEqual(
-    specialists.map((s) => s.c.skill?.network),
-    networkIds,
+    generalists.map((s) => s.c.skill?.network ?? "3D.1"),
+    generalistIds,
   );
   assert.equal(
-    new Set(specialists.map((s) => s.c.seed)).size,
-    networkIds.length,
+    new Set(generalists.map((s) => s.c.seed)).size,
+    generalistIds.length,
   );
   const evaluate = async (seed: number) => {
-    const { policy } = randomSpecialists({ ...model, seed })[0];
+    const { policy } = randomGeneralists({ ...model, seed })[0];
     await policy.reset(42);
     const inspection = policy.inspectModel();
     await policy.close();
@@ -478,8 +478,6 @@ test("each scheduler can only control its own queued runs", async (t) => {
   const dedicated = new Scheduler(
     store,
     () => {},
-    undefined,
-    undefined,
     undefined,
     undefined,
     undefined,

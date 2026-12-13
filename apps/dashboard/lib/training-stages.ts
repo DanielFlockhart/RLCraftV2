@@ -143,8 +143,8 @@ export const trainingStages = [
     name: "Visual feature encoder",
     icon: "ender_eye",
     description:
-      "Encode the agentâ€™s first-person images into features for perception and planning.",
-    inputs: "Rendered RGB frames from the agentâ€™s own Minecraft client.",
+      "Encode the agent’s first-person images into features for perception and planning.",
+    inputs: "Rendered RGB frames from the agent’s own Minecraft client.",
     outputs: "Compact visual features reusable by other networks.",
     evaluation:
       "Feature quality, inference latency and robustness to lighting and viewpoint changes.",
@@ -174,7 +174,7 @@ export const trainingStages = [
       "Learn spatial relationships needed to understand reachable terrain and nearby obstacles.",
     inputs: "Instrumented local block shapes and player position.",
     outputs:
-      "A 32-dimensional representation of known and occupied cells in a 7 Ã— 7 Ã— 7 grid.",
+      "A 32-dimensional representation of known and occupied cells in a 7 × 7 × 7 grid.",
     evaluation: "Occupancy reconstruction error over known cells.",
   },
   {
@@ -233,13 +233,13 @@ export const trainingStages = [
     name: "Primitive motor skills",
     icon: "stick",
     description:
-      "Train target-directed movement through nine isolated Minecraft arenas.",
+      "Train one independent NEAT population through 96 motor lessons and examinations.",
     inputs:
-      "Target delta, velocity, yaw, pitch, on-ground state and optional local depth.",
+      "Movement objectives, camera errors, velocity, surface, control history and local depth.",
     outputs:
-      "Forward, back, left, right, jump, sprint, yaw delta and pitch delta.",
+      "Forward, back, left, right, jump, sprint, sneak, yaw delta and pitch delta.",
     evaluation:
-      "Target progress and success, movement efficiency, and evolved NEAT fitness.",
+      "Verified motion, stopping and landing accuracy, alignment, retention and held-out mastery.",
   },
   {
     id: "phase3b",
@@ -252,7 +252,7 @@ export const trainingStages = [
     inputs:
       "Player pose, nearby terrain, target coordinates and exploration requests.",
     outputs:
-      "Learned player movement controls, ordered route completion and exploration coverage, with transferable population checkpoints.",
+      "Learned player movement controls, ordered route completion and exploration coverage, with independent Phase 3B checkpoints.",
     evaluation:
       "Held-out route success, completion time, path efficiency, falls, collision steps, damage and explored regions.",
   },
@@ -278,7 +278,7 @@ export const trainingStages = [
     name: "Combat",
     icon: "iron_sword",
     description:
-      "Train C0â€“C35 combat skills against passive, neutral, melee, ranged, explosive and mixed mobs with varied weapons and armor.",
+      "Train C0–C35 combat skills against passive, neutral, melee, ranged, explosive and mixed mobs with varied weapons and armor.",
     inputs:
       "Observed opponents, health, equipment, terrain and a combat objective.",
     outputs: "Attack, defence and flee skills through normal player actions.",
@@ -307,7 +307,7 @@ export const trainingStages = [
     name: "Placement and construction",
     icon: "grass_block",
     description:
-      "Place individual blocks and build rows, pillars, walls and walkways.",
+      "Place functional blocks, repair structures and build shelters and crossings.",
     inputs:
       "Target position and face, selected item, inventory, player pose and reachable nearby blocks.",
     outputs:
@@ -348,7 +348,7 @@ export const trainingStages = [
     code: "3I",
     name: "Survival and recovery",
     icon: "apple",
-    description: "Escape water and pits, avoid magma and recover hunger or health.",
+    description: "Escape water and pits, detour around hazards and recover hunger and health in sequence.",
     inputs: "Terrain, velocity, oxygen, health, hunger and held item.",
     outputs: "Movement, equipment selection and consumption.",
     evaluation: "Reach safe ground without damage or verify recovery.",
@@ -359,7 +359,7 @@ export const trainingStages = [
     code: "3J",
     name: "Local search and pickup",
     icon: "compass",
-    description: "Locate a dropped item and collect it in an isolated cell.",
+    description: "Search for specified drops around obstacles and recover scattered supplies using sightings.",
     inputs: "Visible drops, pose, geometry and inventory changes.",
     outputs: "Search turns and approach controls.",
     evaluation: "Verify pickup in the player inventory.",
@@ -371,10 +371,10 @@ export const trainingStages = [
     name: "Entity interaction",
     icon: "bucket",
     description:
-      "Approach cows and sheep and interact using the supplied equipment.",
+      "Track, feed and lead livestock, milk cows, shear sheep and gather wool.",
     inputs: "Relative entity position, reach, alignment and held item.",
     outputs: "Move, aim and use the held item on an entity.",
-    evaluation: "Verify milk or wool obtained.",
+    evaluation: "Verify alignment, animal movement, feeding and recovered milk or wool.",
   },
   {
     id: "phase3l",
@@ -382,12 +382,12 @@ export const trainingStages = [
     code: "3L",
     name: "Vehicle traversal",
     icon: "oak_planks",
-    description: "Launch a boat, board, dismount and return to land.",
+    description: "Launch and board boats, steer through channels, dock and return to shore.",
     inputs:
       "Player and vehicle pose, water, mounting state and shore position.",
     outputs: "Launch, mount, dismount and movement controls.",
     evaluation:
-      "Check vehicle creation, boarding, dismount and arrival on dry land.",
+      "Check boat identity, server-confirmed waypoints, dismounting and landing.",
   },
   {
     id: "phase4a",
@@ -459,7 +459,7 @@ export const trainingStages = [
       "Scenario success, cross-component compatibility and regressions across earlier skills.",
   },
   ...curriculum.map((s,i)=>({id:s.id,code:s.code,name:s.name,phase:9,icon:(["book","compass","oak_log","crafting_table","barrel","apple","shield","ender_pearl","ender_eye","grass_block","netherrack","ender_eye","end_stone","dragon_egg"] as const)[i],
-    description:s.lessons.map(l=>l.name).join(" Â· "),inputs:"Frozen specialist policies and a controlled scenario",outputs:"Verified milestones and execution traces",evaluation:"Task completion, survival and regression checks"})),
+    description:s.lessons.map(l=>l.name).join(" · "),inputs:"Frozen phase generalists and a controlled scenario",outputs:"Verified milestones and execution traces",evaluation:"Task completion, survival and regression checks"})),
   {
     id: "phase10",
     phase: 10,

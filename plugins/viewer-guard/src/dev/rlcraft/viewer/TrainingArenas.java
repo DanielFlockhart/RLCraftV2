@@ -43,10 +43,22 @@ final class TrainingArenas implements Listener {
     TrainingArenas(JavaPlugin plugin, Predicate<Player> viewer) {
         this.plugin = plugin; this.viewer = viewer;
         Bukkit.getPluginManager().registerEvents(this, plugin);
+        Bukkit.getMessenger().registerOutgoingPluginChannel(plugin, "rlcraft:boat");
+    }
+    @EventHandler
+    public void onBoat(org.bukkit.event.vehicle.VehicleMoveEvent event) {
+        if (!(event.getVehicle() instanceof Boat boat) || ready.isEmpty()) return;
+        Location pos = event.getTo();
+        if (ready.values().stream().noneMatch(plan -> plan.contains(pos))) return;
+        for (Entity rider : boat.getPassengers()) if (rider instanceof Player player) {
+            player.sendPluginMessage(plugin, "rlcraft:boat", java.nio.ByteBuffer.allocate(28)
+                .putInt(boat.getEntityId()).putDouble(pos.getX()).putDouble(pos.getY()).putDouble(pos.getZ()).array());
+        }
     }
     private record Point(int x, int y, int z) {}
     private record Region(Point from, Point to, Material block) {}
     private record Stock(Point position, Material block, Map<Integer, ItemStack> items) {}
+    private record Drop(Point position, ItemStack item) {}
     private record Mob(Point position, EntityType type, int count) {}
     private static int integer(Object value, int min, int max) {
         if (!(value instanceof Number)) throw new IllegalArgumentException("Expected integer");
@@ -67,8 +79,9 @@ final class TrainingArenas implements Listener {
         final Point spawn; final List<Point> cells = new ArrayList<>();
         final List<Set<UUID>> mobIds = new ArrayList<>(); final int[] kills;
         final double[] damage;
-        final boolean combat, paired;
+        final boolean combat, paired, practice;
         boolean released;
+        final List<Drop> drops = new ArrayList<>();
         final List<Region> regions = new ArrayList<>(); final List<Stock> stocks = new ArrayList<>(); final List<Mob> mobs = new ArrayList<>();
         Plan(String run, YamlConfiguration payload) {
             this.run = run;
@@ -84,6 +97,7 @@ final class TrainingArenas implements Listener {
             combat = payload.getBoolean("combat");
             ConfigurationSection spec = Objects.requireNonNull(payload.getConfigurationSection("arena"));
             ConfigurationSection blueprint = Objects.requireNonNull(spec.getConfigurationSection("blueprint"));
+            practice = blueprint.getBoolean("playerPractice");
             width = integer(blueprint.get("width"), 3, 32); depth = integer(blueprint.get("depth"), 3, 32); height = integer(blueprint.get("height"), 3, 16);
             floor = material(blueprint.get("floor")); walls = material(blueprint.get("walls")); roof = material(blueprint.get("roof"));
             if (!floor.isSolid()) throw new IllegalArgumentException("Floor must be solid");
@@ -95,6 +109,13 @@ final class TrainingArenas implements Listener {
                 check(from); check(to);
                 if (from.x > to.x || from.y > to.y || from.z > to.z) throw new IllegalArgumentException("Inverted region");
                 regions.add(new Region(from, to, material(row.get("block"))));
+            }
+            if (blueprint.getMapList("drops").size()>8) throw new IllegalArgumentException("Too many drops");
+            for (Map<?, ?> row : blueprint.getMapList("drops")) {
+                Point p = point((Map<?, ?>)row.get("position")); check(p);
+                Material type = Material.matchMaterial((String)row.get("item"));
+                if (type==null || !type.isItem() || type.isAir()) throw new IllegalArgumentException("Invalid drop");
+                drops.add(new Drop(p,new ItemStack(type,integer(row.get("count"),1,type.getMaxStackSize()))));
             }
             Set<Point> occupied = new HashSet<>();
             for (Map<?, ?> row : blueprint.getMapList("containers")) {
@@ -192,7 +213,9 @@ final class TrainingArenas implements Listener {
                 for (int z=region.from.z; z<=region.to.z && sent<512; z++)
                     for (int x=region.from.x; x<=region.to.x && sent<512; x++) {
                         org.bukkit.block.Block block = plan.world.getBlockAt(cell.x+1+x, cell.y+1+y, cell.z+1+z);
-                        if (restore && block.getType()!=region.block) block.setType(region.block,false);
+                        // A capped resync can stop before a later, overlapping bank or pier.
+                        Material expected = plan.practice ? plan.at(new Point(x,y,z)) : region.block;
+                        if (restore && block.getType()!=expected) block.setType(expected,false);
                         player.sendBlockChange(block.getLocation(),block.getBlockData());
                         sent++;
                     }
@@ -591,7 +614,14 @@ final class TrainingArenas implements Listener {
                     int x=offset%(plan.width+2), z=(offset/(plan.width+2))%(plan.depth+2), y=offset/((plan.width+2)*(plan.depth+2));
                     Material block = y==0 ? plan.floor : y==plan.height+1 ? plan.roof : x==0 || x==plan.width+1 || z==0 || z==plan.depth+1 ? plan.walls : plan.at(new Point(x-1,y-1,z-1));
                     org.bukkit.block.Block target = plan.world.getBlockAt(c.x+x,c.y+y,c.z+z);
-                    if (target.getType() != block) { target.setType(block,false); changed++; }
+                    if (target.getType() != block || (plan.practice && (block == Material.FURNACE || block == Material.WATER || block == Material.OAK_FENCE_GATE || block == Material.OAK_DOOR || block == Material.OAK_TRAPDOOR || block == Material.LEVER || block == Material.STONE_BUTTON))) {
+                        if (block==Material.FURNACE && target.getType()==block) target.setType(Material.AIR,false);
+                        target.setBlockData(block.createBlockData(),false); changed++;
+                    }
+                    if (plan.practice && block == Material.OAK_DOOR && target.getBlockData() instanceof org.bukkit.block.data.Bisected door) {
+                        door.setHalf(target.getRelative(0,-1,0).getType()==block ? org.bukkit.block.data.Bisected.Half.TOP : org.bukkit.block.data.Bisected.Half.BOTTOM);
+                        target.setBlockData(door,false);
+                    }
                     if (target.getState() instanceof Container) {
                         Container empty = (Container)target.getState(); empty.getSnapshotInventory().clear(); empty.update(true,false);
                     }
@@ -606,6 +636,11 @@ final class TrainingArenas implements Listener {
                             container.getSnapshotInventory().clear();
                             for (Map.Entry<Integer,ItemStack> item : stock.items.entrySet()) container.getSnapshotInventory().setItem(item.getKey(),item.getValue().clone());
                             container.update(true,false);
+                        }
+                        for (Drop drop : plan.drops) {
+                            org.bukkit.entity.Item item = plan.world.dropItem(plan.position(c,drop.position),drop.item.clone());
+                            item.setVelocity(new org.bukkit.util.Vector());
+                            item.setPickupDelay(0);
                         }
                         spawnMobs(plan, cellIndex);
                     }

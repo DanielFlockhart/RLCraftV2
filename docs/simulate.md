@@ -4,14 +4,14 @@ Open **Training stages → Simulate**, or use **Simulate** below the loop on the
 
 ## Pick the players
 
-- **Trained agents** lists saved action networks and agent compositions. Select one or more. A composition uses its frozen specialist champions with a survival controller that chooses actions based on the current world, inventory and nearby threats. A single checkpoint uses its own champion. A specialist can attempt survival even if it only learned a small part of the game.
-- **Random agent** initializes the survival architecture from a fresh seed for each batch. It uses the 2G perception encoder, 1F goal model, spatial and episodic memory, transition forecasts, planning, arbitration and all 24 specialist networks. Learned parameters start untrained. The planner, valid goal checks and emergency rules still apply. The configured Python runtime needs PyTorch. Repeats use the same initialization seed and start with empty memory. No training checkpoints are loaded.
+- **Trained agents** lists saved action networks and agent compositions. Select one or more. A composition uses its frozen generalist champions with a survival controller that chooses actions based on the current world, inventory and nearby threats. A single checkpoint uses its own champion. A generalist can attempt survival even if it only learned a small part of the game.
+- **Random agent** initializes the survival architecture from a fresh seed for each batch. It uses the 2G perception encoder, 1F goal model, spatial and episodic memory, transition forecasts, planning, arbitration and all 12 phase generalists. Learned parameters start untrained. The planner, valid goal checks and emergency rules still apply. The configured Python runtime needs PyTorch. Repeats use the same initialization seed and start with empty memory. No training checkpoints are loaded.
 
 Set **Runs per agent** and start. With three agents and ten runs per agent, the service plays 30 separate games. It rotates through the agents on matching seeds, creating a fresh survival world for each attempt. Previous worlds are retained.
 
 ## What counts as a win
 
-The dedicated Minecraft 1.18.1 server runs Mineflayer on Normal difficulty with generated structures, an empty starting inventory and normal hunger and damage. Deaths count and the player respawns. A verified win requires entry to the End, a dragon kill confirmed by an advancement or statistic, and the server's credits event in order. Attempts end at victory or 100,000 decisions. Neither trained specialists nor random agents are guaranteed to finish.
+The dedicated Minecraft 1.18.1 server runs Mineflayer on Normal difficulty with generated structures, an empty starting inventory and normal hunger and damage. Deaths count and the player respawns. A verified win requires entry to the End, a dragon kill confirmed by an advancement or statistic, and the server's credits event in order. Attempts end at victory or 100,000 decisions. Neither trained generalists nor random agents are guaranteed to finish.
 
 ## Running alongside training
 

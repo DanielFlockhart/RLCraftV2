@@ -1,7 +1,12 @@
 import type { Policy, Trainer, StageId, RunSpec } from "@mlcraft/core";
 import { PlaceholderPolicy, PlaceholderTrainer } from "./policy.js";
 import { MotorNeat, MotorPolicy, MotorTrainer } from "./motor-neat.js";
-import { CombatNeat, CombatPolicy, CombatTrainer, ScriptedCombatPolicy } from "./combat-neat.js";
+import {
+  CombatNeat,
+  CombatPolicy,
+  CombatTrainer,
+  ScriptedCombatPolicy,
+} from "./combat-neat.js";
 import { InteractionPolicy, InteractionTrainer } from "./interaction-neat.js";
 export interface TrainingPlugin {
   createPolicy(agentId: string, spec: RunSpec): Policy;
@@ -11,62 +16,70 @@ const placeholder: TrainingPlugin = {
   createPolicy: () => new PlaceholderPolicy(),
   createTrainer: () => new PlaceholderTrainer(),
 };
-let interactionPopulation: MotorNeat | undefined;
-const interaction: TrainingPlugin = {
-  createTrainer: (spec) => {
-    interactionPopulation = new MotorNeat(spec);
-    return new InteractionTrainer(interactionPopulation);
-  },
-  createPolicy: (agentId, spec) => {
-    if (!interactionPopulation) throw new Error("Interaction trainer must initialize before policies");
-    return new InteractionPolicy(interactionPopulation, Number(agentId.slice(agentId.lastIndexOf("_") + 1)), spec);
-  },
-};
-let motorPopulation: MotorNeat | undefined;
-const motor: TrainingPlugin = {
-  createTrainer: (spec) => {
-    motorPopulation = new MotorNeat(spec);
-    return new MotorTrainer(motorPopulation);
-  },
-  createPolicy: (agentId) => {
-    if (!motorPopulation) throw new Error("Motor trainer must initialize before policies");
-    return new MotorPolicy(motorPopulation, Number(agentId.slice(agentId.lastIndexOf("_") + 1)));
-  },
-};
-const specialists = new WeakMap<RunSpec, MotorNeat>();
-let combatPopulation: CombatNeat | undefined;
-const combat: TrainingPlugin = {
-  createTrainer: (spec) => {
-    combatPopulation = new CombatNeat(spec);
-    return new CombatTrainer(combatPopulation);
-  },
-  createPolicy: (agentId, spec) => {
-    if (spec.combatBaseline) return new ScriptedCombatPolicy();
-    if (!combatPopulation) throw new Error("Combat trainer must initialize before policies");
-    return new CombatPolicy(combatPopulation, Number(agentId.slice(agentId.lastIndexOf("_") + 1)));
-  },
-};
-/** Replace individual entries with your stage-specific AI factories.
- * The control service, dashboard and run lifecycle need no changes.
- */
-export const trainingPlugins: Record<StageId, TrainingPlugin> = {
-  skill: {
+// A worker may load multiple frozen policies. Bind every policy to the trainer
+// for its own run, even if another trainer was created more recently.
+function neatPlugin<P>(
+  name: string,
+  create: (spec: RunSpec) => P,
+  TrainerClass: new (population: P) => Trainer,
+  PolicyClass: new (population: P, index: number, spec: RunSpec) => Policy,
+  baseline?: (spec: RunSpec) => Policy | undefined,
+): TrainingPlugin {
+  const populations = new WeakMap<RunSpec, P>();
+  return {
     createTrainer(spec) {
-      const population = new MotorNeat({
+      const population = create(spec);
+      populations.set(spec, population);
+      return new TrainerClass(population);
+    },
+    createPolicy(agentId, spec) {
+      const scripted = baseline?.(spec);
+      if (scripted) return scripted;
+      const population = populations.get(spec);
+      if (!population)
+        throw Error(name + " trainer must initialize before policies");
+      return new PolicyClass(
+        population,
+        Number(agentId.slice(agentId.lastIndexOf("_") + 1)),
+        spec,
+      );
+    },
+  };
+}
+
+const interaction = neatPlugin(
+  "Interaction",
+  (spec) => new MotorNeat(spec),
+  InteractionTrainer,
+  InteractionPolicy,
+);
+const motor = neatPlugin(
+  "Motor",
+  (spec) => new MotorNeat(spec),
+  MotorTrainer,
+  MotorPolicy,
+);
+const combat = neatPlugin(
+  "Combat",
+  (spec) => new CombatNeat(spec),
+  CombatTrainer,
+  CombatPolicy,
+  (spec) => (spec.combatBaseline ? new ScriptedCombatPolicy() : undefined),
+);
+
+export const trainingPlugins: Record<StageId, TrainingPlugin> = {
+  skill: neatPlugin(
+    "Skill",
+    (spec) =>
+      new MotorNeat({
         ...spec,
         motorResume: spec.skill?.resume,
         motorTransfer: spec.skill?.transfer,
         motorSource: spec.skill?.source,
-      });
-      specialists.set(spec, population);
-      return new MotorTrainer(population);
-    },
-    createPolicy(agentId, spec) {
-      const population = specialists.get(spec);
-      if (!population) throw new Error("Skill trainer must initialize before policies");
-      return new MotorPolicy(population, Number(agentId.slice(agentId.lastIndexOf("_") + 1)));
-    },
-  },
+      }),
+    MotorTrainer,
+    MotorPolicy,
+  ),
   movement: placeholder,
   motor,
   interaction,

@@ -1,3 +1,4 @@
+import {retiredStage,retiredMessage} from "./retired-training.js";
 import { speedrunReport, type TimedAttempt } from "../../../packages/core/src/speedrun.js";
 import { SimulationStore } from "./simulation-store.js";
 import { DatabaseSync } from "node:sqlite";
@@ -72,7 +73,7 @@ export class Store {
   }
   skillPlans(): import("../../../packages/core/src/skill-plan.js").SkillPlan[] {
     return this.db
-      .prepare("SELECT body FROM skill_plans ORDER BY rowid DESC LIMIT 100")
+      .prepare("SELECT body FROM skill_plans WHERE json_extract(body,'$.settings.generalist') = 1 ORDER BY rowid DESC LIMIT 100")
       .all()
       .map((row) => JSON.parse(String(row.body)));
   }
@@ -693,19 +694,19 @@ export class Store {
     for (const row of this.db
       .prepare(
         `SELECT body FROM runs WHERE status IN ('running','pausing','paused')
-          OR (status='queued' AND json_extract(body,'$.spec.simulation') IS NOT NULL)`,
+          OR (status='queued' AND (json_extract(body,'$.spec.simulation') IS NOT NULL OR json_extract(body,'$.spec.stage') IN ('motor','interaction')))`,
       )
       .all()) {
       const run = JSON.parse(row.body as string) as Run;
-      if (!run.spec.simulation)
+      if (!run.spec.simulation && !retiredStage(run.spec.stage))
         run.recovery = {
           status: "pending",
           wasPaused: run.status !== "running",
         };
       run.status = "interrupted";
       run.error =
-        run.spec.stage === "motor"
-          ? "Control service restarted; continue from a compatible full-state checkpoint in Phase 3A if available."
+        retiredStage(run.spec.stage)
+          ? retiredMessage
           : "Control service restarted; rerun from dashboard.";
       run.updatedAt = new Date().toISOString();
       this.saveRun(run);
@@ -722,7 +723,7 @@ export class Store {
       )
       .all()
       .map((row) => JSON.parse(String(row.body)) as Run)
-      .filter((run) => !run.spec.simulation && run.recovery !== undefined);
+      .filter((run) => !retiredStage(run.spec.stage) && !run.spec.simulation && run.recovery !== undefined);
   }
   continuationOf(id: string): Run | undefined {
     const row = this.db
@@ -731,10 +732,10 @@ export class Store {
       AND COALESCE(json_extract(body, '$.error'), '') NOT LIKE 'Recovery admission rolled back:%' AND (
       json_extract(body, '$.spec.motorResume') = ? OR
       json_extract(body, '$.spec.combatResume') = ? OR
-      json_extract(body, '$.spec.interactionResume') = ?
+      json_extract(body, '$.spec.skill.resume') = ? OR json_extract(body, '$.spec.interactionResume') = ?
     ) ORDER BY rowid DESC LIMIT 1`,
       )
-      .get(id, id, id, id);
+      .get(id, id, id, id, id);
     return row ? (JSON.parse(String(row.body)) as Run) : undefined;
   }
   prune() {

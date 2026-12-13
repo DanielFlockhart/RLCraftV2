@@ -1,6 +1,8 @@
 import type { NetworkId } from "./phase3.js";
 
 export type SkillSettings = {
+  skillVersion?: 1 | 2;
+  motorVersion?: 1 | 2;
   travelVersion?: 1 | 2;
   lessonGenerations?: number[];
   network: NetworkId;
@@ -17,9 +19,9 @@ export type SkillSettings = {
   seed: number;
   sourceRunId?: string;
 };
-export type SkillPanel =
-  "screen" | "confirmA" | "confirmB" | "reference" | "regression";
+export type SkillPanel = import("./neat-review.js").ReviewPanel;
 export type SkillScore = {
+  exercises?: Record<number, { wins: number; trials: number }>;
   modules?: { wins: number; trials: number }[];
   testedStep?: number;
   runId: string;
@@ -44,6 +46,8 @@ export type SkillPlan = {
   step: number;
   segment: number;
   trained: number;
+  adaptivePractice?: boolean;
+  revision?: number;
   retentionStep?: number;
   mixed?: boolean;
   round: number;

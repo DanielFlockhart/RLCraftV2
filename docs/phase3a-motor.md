@@ -1,51 +1,38 @@
 # Phase 3A motor training
 
-## Continuing a population
+Open **Training → Primitive motor skills**. A new Full Run evolves one independent NEAT population through 96 lessons. Phase 3B can start at any time from its own population. It cannot import a 3A generalist.
 
-Use **Continue a previous population** on the Phase 3A page to start a new run from a selected terminal M0-M7 run. The checkpoint restores every genome and its partial fitness, evaluated trial rounds, species lineages, innovation and split-node maps, champion, history, episode number, and NEAT random state. Enter additional trial episodes; training continues at the next episode, including an unfinished evolution. The source run remains intact.
+| Module | Exercises | Exam | What the trainer checks |
+| --- | --- | --- | --- |
+| Fundamental movement | A01–A11 | A12 | Holding position, walking, strafing, moving diagonally and braking |
+| Camera control | B01–B11 | B12 | Yaw, pitch, signed rotation and sustained tracking |
+| Directional coordination | C01–C11 | C12 | Heading while moving, circling and changing targets |
+| Speed and momentum | D01–D11 | D12 | Acceleration, sprinting, pacing and stopping |
+| Jumping and landing | E01–E11 | E12 | Takeoff, barrier clearance, gaps and landing position |
+| Precision and sneaking | F01–F11 | F12 | Sneaking, alignment, balance and edge control |
+| Environmental movement | G01–G11 | G12 | Water, ladders, ice, soul sand and drops |
+| Integrated motor mastery | H01–H11 | H12 | Chained commands and recovery, followed by all 88 practical exercises |
 
-Continuation requires the same session, agent count, seed, backend, world generation, arena, inputs, and training settings. A service restart marks the old run interrupted; it does not silently relaunch Minecraft agents. Checkpoints written before the full-state format can restore their whole population and species history, but they restart the current evolution at its first trial, resetting partial fitness. Their missing random and split-node state is reconstructed where possible, so the continuation is a new deterministic branch rather than an exact replay.
+## Running the curriculum
 
-The Phase 3A performance view follows the `motorResume` chain when a continuation is selected. It loads saved reward and throughput samples, trial outcomes, generation fitness, and species reports from every linked run, then adds live samples from the current run. Continuation markers separate runs in the charts; each run keeps its own artifacts and downloadable evolution history.
+Select a lesson to train it alone or start a Full Run there. Settings apply to the next launch. Override the generation budget for individual lessons as needed. For ongoing mixed practice, start at A01 and enable the mixed option. A failed qualification retains its checkpoint when its generation budget runs out. Continue with the saved version 2 population and a fresh budget.
 
-## Full Run curriculum
+All genomes face the same seeded conditions in a given trial round, including partial batches. The two selection rounds and the held-out round have separate scenario sequences. When an earlier skill is available, ten scored scenarios normally include seven current exercises, two earlier ones and one weakness review. A failed review prioritises its weakest exercise. A frozen evaluation never evolves the source population.
 
-Motor (including locomotion and interaction) and combat NEAT preserve the incumbent
-champion unchanged in population slot zero and re-evaluate it in each generation's
-existing trials. Champion selection compares current training wins first, then
-current training fitness; exact ties retain the incumbent. The third trial is held
-out and cannot select the champion. Saved `bestWins` and `bestFitness` describe the
-selected champion's latest completed generation, so they can decrease as scenarios
-become harder. Global stagnation resets only when a challenger beats the current
-incumbent, or when the first champion is selected. Species-level stagnation retains
-its existing historical rules. No additional trials or checkpoint fields are needed;
-resumed checkpoints use these selection rules at their next completed evolution,
-while frozen evaluation keeps the source champion and its scores unchanged.
+Ordinary lessons default to 80% and module examinations to 85%. Each A12–G12 panel covers the module's eleven exercises. H12 covers the eleven exercises in each of the eight modules. Qualification requires 90% overall and at least 80% in every module across the two confirmation panels. Retention compares the candidate and previous champion on matching seeds. The default maximum decline is ten percentage points. Module boundaries also revisit previously qualified exams. **Evaluate all skills** runs a separate 88-exercise frozen check and leaves qualifications unchanged.
 
-**Full Run** configures M0 through M8 as one saved sequence. Each session has its own agent count, trial episodes, steps per episode, step interval, terrain seed, and client backend. Optional minimum success rate and best fitness conditions gate M0-M7; when a gate is missed, the configured number of attempts continues the full population from that stage's checkpoint. M8 evaluates the frozen M7 champion once on a different seed and can have a success-rate condition. M0-M7 must each contain at least one complete NEAT evolution so a trained champion is available for the next session.
+## Observations and feedback
 
-The control service stores the plan and starts the next session only after the previous run completes and its conditions pass. Closing the dashboard does not stop the sequence. After a control-service restart, an interrupted session resumes from its last checkpoint when possible. **Pause after current session** prevents the next session from starting; **Stop Full Run** cancels the active run and sequence. Each stage's run IDs, results, status, and error remain visible in the Full Run section.
+The agent controls forward, back, left, right, jump, sprint, sneak, yaw and pitch. The 3A inputs include direction and speed requests, camera errors, tolerances, prior controls, changes in velocity and view, local surfaces, edge and ground clearance, jump and landing timing, and command progress. The same generalist handles movement and camera control.
 
-Training → Phase 3A provides nine individual sessions, M0–M8. Each session starts a Minecraft run with a NEAT population. The agent receives 27 movement, target, physics, and depth inputs; its nine outputs control movement, jump, sprint, sneak, and look direction. Flat sessions M0–M2 do not require jumping, so their fitness can select against it; obstacle sessions need fresh exploration when the previous champion is transferred. Older 12- and 13-input checkpoints migrate their existing weights and full population without changing their learned behavior.
+The tracker samples Minecraft physics ticks independently of the policy decision interval. A standard precision stop requires five grounded ticks within 0.25 blocks at less than 0.05 blocks of horizontal movement per tick and within 5° of the requested orientation. Fine camera adjustment uses 2°. Jump exercises verify a takeoff and landing. Crossing a target while airborne does not count as a stop.
 
-| Session | Arena task                                          |
-| ------- | --------------------------------------------------- |
-| M0      | Straight flat lane                                  |
-| M1      | Seeded target directions across trial rounds        |
-| M2      | Long flat lane for sprinting                        |
-| M3      | One-block barrier                                   |
-| M4      | Seeded obstacle course                              |
-| M5      | Uneven block heights                                |
-| M6      | Water and mixed blocks                              |
-| M7      | Constructed natural terrain patch                   |
-| M8      | Frozen M7 champion evaluation on a new terrain seed |
+Use Performance to compare training and held-out outcomes. Each batch in `interaction-trials.jsonl` includes a `motorSkills` summary. Individual outcomes are saved in `skill-results.jsonl`. Distances use blocks, angles use degrees, and reaction time uses physics ticks. The displacement-to-path ratio is a straight-line efficiency measure and is expected to be low for circles or reversals.
 
-Clicking **Run** selects or creates the dedicated superflat world if no other Minecraft run is active. The control service saves the existing world and starts the motor world. Each agent occupies its own barrier-bounded arena cell, with a gap between cells. Player combat and mob spawning are disabled. Arena blocks are prepared once; agents return to spawn and release movement controls before each trial episode. The world selected before motor training remains stored and can be reactivated from Training worlds; the service does not delete it.
+## API and compatibility
 
-The NEAT population has at least eight genomes. Every genome is evaluated in three shared trial rounds before an evolutionary generation completes. When agents are fewer than genomes, multiple trial episodes are needed per round; the dashboard shows trial episodes and completed NEAT evolutions separately. M1 uses one seeded target direction per round; the other sessions use three seeded target distances. Every genome in a round gets the same relative target, and standard motor sessions keep the three scenarios fixed across evolutions. Fitness averages the first two trial rewards, which reflect target progress, a one-time arrival bonus, step cost, and death; the third round is held out. A trial stops controlling an agent as soon as it reaches the target. Per-trial reports include success rate and mean steps to target.
+Use `POST /phase3/skills` or `POST /phase3/skills/full-runs` with `network: "3A.1"`, `generalist: true` and a zero-based step from 0 through 95. New sessions record `motorVersion: 2`. A Full Run accepts 96 positive `lessonGenerations` values. For a complete manual review, provide a compatible source, `evaluate: true`, step 95 and 88 evaluation episodes in `generations`.
 
-Phase 3 uses the same NEAT evolution engine as [combat revision 4](combat-evolution.md). New populations use the v3 evolution state and seed families with up to 256 hidden nodes and 12 hidden layers. Mutation can add connections, split edges, add chains, duplicate branches, introduce recurrent feedback and prune connections. The effective weight mutation probability is capped at 16 divided by the number of connections. Feedback state resets between trials. Only the first two scenarios affect selection. Successes rank before reward.
+Standalone motor, terrain, locomotion and interaction training operations return HTTP 410. Historical runs and artifacts remain available. Unversioned 3A records retain their original M0–M8 numbering and input schema. Start a fresh population for the expanded curriculum.
 
-The engine adapts the compatibility threshold, protects species and behavioural niches, retests archive members and reserves fresh and exploratory slots according to population size. New motor populations seeded from a champion still include about a quarter fresh genomes. Existing v1 and v2 populations retain their saved trial state and use the newer operators at the next reproduction boundary. Transfers clear task-specific scores. The checkpoint includes the population, champion, species lineages, compatibility threshold, and the most recent 256 evolution reports. Complete fitness and species history is saved in `evolution.jsonl`, and compact trial outcomes are saved in `motor-trials.jsonl`. The run atomically updates `checkpoint.json` after every completed episode. M1–M7 load the latest completed previous-session champion when available. M8 requires an evolved M7 checkpoint and a different terrain seed, then evaluates unchanged champion copies without reproduction or weight updates.
-
-Motor runs collect pose, local physics, and an 8×6 local geometry image with a 16-block range on protocol agents; this keeps input sampling bounded with larger populations. The policy has 27 inputs: world and agent-relative target direction, target distance, world and agent-relative velocity, yaw and pitch, ground and jump state, water and collision state, and selected lower, middle, and upper depth rays with a validity signal. Its nine outputs control forward, back, left, right, jump, sprint, sneak, yaw change, and pitch change. Fabric agents offer an RGB camera but use renderer capacity and currently have no local depth channel. The NEAT policy consumes available geometry when provided. Checkpoints from the prior 12- and 13-input layouts migrate their full populations and saved innovation state when loaded. M7 and M8 use generated arena terrain in a superflat world, rather than a naturally generated overworld. Terrain and target layouts are deterministic for the session seed so runs can be compared. Downstream code can load a frozen checkpoint through `loadMotorSkill(sourceRunId, artifactRoot, session)`, call `reset`, then provide a policy observation with a motor target delta to `act`.
+Run `npm run locomotion:verify -- --motor` for an isolated Paper smoke test with six short training exercises and an 88-exercise frozen review. These short trials verify execution and telemetry. They do not measure the ability of a fully trained population.

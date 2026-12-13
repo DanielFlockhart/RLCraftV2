@@ -55,7 +55,7 @@ export async function readSelector(c: AgentComposition, root: string) {
     String(m.catalogue) !== String(choices) ||
     Object.entries(m.hashes).some(([k, h]) => c.hashes[k] !== h)
   )
-    throw Error("Incompatible selector or specialist");
+    throw Error("Incompatible selector or skill policy");
   return m;
 }
 type Context = {
@@ -226,7 +226,7 @@ export async function runArbitrated({
         break;
       }
       const context = await inspect(first, op, fixture);
-      // A changed target must be rediscovered by the specialist before it can finish.
+      // A changed target must be rediscovered by the skill policy before it can finish.
       const trigger = job.lesson === "4C.4" ? op === "planks" : completed === 0;
       let previous = "",
         lastDecision = -5,
@@ -236,7 +236,7 @@ export async function runArbitrated({
         state.ticks++;
         if (pendingError) throw pendingError;
         if (pending && Date.now() - actionAt > 15000)
-          throw Error("Specialist action timeout");
+          throw Error("Skill policy action timeout");
         const feedback = work.inspect();
         // Only the arena driver sees the schedule. Selection uses observations below.
         if (

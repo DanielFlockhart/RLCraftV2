@@ -1,7 +1,7 @@
-import type { ModelInspection, RunSpec } from "@mlcraft/core";
+import type { Action, ModelInspection, PolicyObservation, RunSpec } from "@mlcraft/core";
 import {
   MOTOR_TRIALS_PER_EVOLUTION,
-  motorTrialPlan,
+  playerTrialPlan,
 } from "../../core/src/motor.js";
 import { MAX_INSPECTION_EDGES } from "./inspection.js";
 
@@ -236,7 +236,12 @@ export abstract class NeatPopulation<Behavior> {
     this.nextNode = inputCount + outputCount + 1;
   }
 
-  protected abstract trial(episode: number): ReturnType<typeof motorTrialPlan>;
+  abstract act(index: number, observation: PolicyObservation): Action;
+  abstract inspect(role: "policy" | "trainer", agentIndex?: number): ModelInspection;
+
+  protected trial(episode: number) {
+    return playerTrialPlan(this.spec, episode);
+  }
 
   protected recall?: Genome;
   protected signature(_trials: readonly Behavior[]): string | undefined { return undefined; }
@@ -1001,6 +1006,318 @@ export abstract class NeatPopulation<Behavior> {
         recurrentConnections: enabledConnections.filter((connection) => connection.recurrent).length,
       },
     };
+  }
+
+  // Resume preserves partially scored generations. Transfers retain topology and
+  // innovation identity but start scoring the new lesson at a generation boundary.
+  protected restorePopulation(checkpoint: any, inputNames: readonly string[], outputNames: readonly string[], transfer: boolean) {
+      const saved = checkpoint.resumeState;
+      if (
+        checkpoint.kind !== "neat-rl" || saved?.version !== 1 ||
+        !Array.isArray(checkpoint.population) ||
+        checkpoint.population.length !== this.trial(1).population ||
+        JSON.stringify(checkpoint.inputs) !== JSON.stringify(inputNames) ||
+        JSON.stringify(checkpoint.outputs) !== JSON.stringify(outputNames) ||
+        !Number.isSafeInteger(checkpoint.episode) ||
+        checkpoint.episode < 0 ||
+        !Number.isSafeInteger(checkpoint.generation) ||
+        checkpoint.generation < 0 ||
+        !Number.isSafeInteger(checkpoint.species) ||
+        checkpoint.species < 1 ||
+        !Number.isFinite(checkpoint.generationBestFitness) ||
+        !Number.isSafeInteger(saved.randomState) ||
+        saved.randomState < 0 ||
+        !Number.isSafeInteger(saved.nextInnovation) ||
+        saved.nextInnovation < 1 ||
+        !Number.isSafeInteger(saved.nextNode) ||
+        saved.nextNode < 1 ||
+        !Number.isSafeInteger(saved.nextSpeciesId) ||
+        saved.nextSpeciesId < 1 ||
+        !Number.isSafeInteger(saved.lastGlobalImproved) ||
+        (saved.evolutionVersion !== undefined &&
+          saved.evolutionVersion !== 1 &&
+          saved.evolutionVersion !== 2 && saved.evolutionVersion !== 3) ||
+        (saved.evolutionVersion >= 2 &&
+          (!Number.isFinite(saved.compatibilityThreshold) ||
+            saved.compatibilityThreshold < 0.03 ||
+            saved.compatibilityThreshold > 1.2)) ||
+        typeof saved.hasChampion !== "boolean" ||
+        !Array.isArray(saved.innovations) ||
+        !Array.isArray(saved.splitNodes) ||
+        !Array.isArray(saved.evaluated) ||
+        !Array.isArray(checkpoint.speciesLineages) ||
+        !Array.isArray(checkpoint.speciesHistory) ||
+        checkpoint.population.some(
+          (genome: Genome) => !validGenome(genome),
+        )
+      ) throw new Error("Checkpoint cannot restore the complete NEAT state");
+      this.state = saved.randomState;
+      // Preserve the entire in-flight generation. Only reproduction changes at its boundary.
+      if (saved.evolutionVersion === 3) {
+        const d = saved.diversity;
+        if (!d || !Array.isArray(d.archive) || !Array.isArray(d.history) ||
+            !Array.isArray(d.origins) || !Number.isSafeInteger(d.stale) ||
+            d.archive.some((a: { genome: Genome }) => !validGenome(a.genome)))
+          throw new Error("Invalid NEAT diversity checkpoint");
+        if (transfer) {
+          this.diversity.history = d.history;
+          this.diversity.origins = d.origins;
+          this.diversity.cohorts = d.cohorts;
+        } else this.diversity = d;
+      }
+      this.compatibilityThreshold =
+        saved.evolutionVersion >= 2 &&
+        Number.isFinite(saved.compatibilityThreshold)
+          ? saved.compatibilityThreshold
+          : COMPATIBILITY_THRESHOLD;
+      this.innovations = new Map(saved.innovations);
+      this.splitNodes = new Map(saved.splitNodes);
+      this.nextInnovation = saved.nextInnovation;
+      this.nextNode = saved.nextNode;
+      this.genomes = structuredClone(checkpoint.population).map((genome: Genome) => ({
+        ...genome,
+        wins: Number.isSafeInteger(genome.wins) ? genome.wins : 0,
+      }));
+      this.evaluated = new Map(
+        saved.evaluated.map(([index, scenarios]: [number, number[]]) => [
+          index,
+          new Set(scenarios),
+        ]),
+      );
+      this.heldoutRewards = new Map(saved.heldoutRewards ?? []);
+      this.trainingBehaviors = new Map(saved.trainingBehaviors ?? []);
+      this.behaviorNiches = Number(checkpoint.behaviorNiches) || 0;
+      this.behaviorPreserved = Number(checkpoint.behaviorPreserved) || 0;
+      this.overflowImmigrants = Number(checkpoint.overflowImmigrants) || 0;
+      this.heldoutPopulationMeanReward = Number(saved.heldoutPopulationMeanReward) || 0;
+      this.trialWins = new Set(saved.trialWins ?? []);
+      this.episode = checkpoint.episode;
+      this.generation = checkpoint.generation;
+      this.species = checkpoint.species;
+      this.generationBestFitness = checkpoint.generationBestFitness;
+      this.generationMeanFitness = Number(checkpoint.generationMeanFitness) || 0;
+      this.generationBestWins = Number(checkpoint.generationBestWins) || 0;
+      this.nextSpeciesId = saved.nextSpeciesId;
+      this.lastGlobalImproved = saved.lastGlobalImproved;
+      this.lineages = structuredClone(checkpoint.speciesLineages).map((lineage: SpeciesLineage) => ({
+        ...lineage,
+        bestWins: Number.isSafeInteger(lineage.bestWins) ? lineage.bestWins : -1,
+        representative: { ...lineage.representative, wins: Number(lineage.representative.wins) || 0 },
+      }));
+      this.history = structuredClone(checkpoint.speciesHistory);
+      this.champion =
+        saved.hasChampion && checkpoint.champion
+          ? { ...structuredClone(checkpoint.champion), wins: Number(checkpoint.champion.wins) || 0 }
+          : undefined;
+      if (transfer) {
+        this.episode =
+          this.generation * this.trial(1).episodesPerEvolution;
+        this.evaluated.clear();
+        this.trialWins.clear();
+        this.heldoutRewards.clear();
+        this.trainingBehaviors.clear();
+        this.behaviorNiches = 0;
+        this.behaviorPreserved = 0;
+        this.overflowImmigrants = 0;
+        this.heldoutPopulationMeanReward = 0;
+        this.genomes.forEach((genome) => {
+          genome.fitness = 0;
+          genome.wins = 0;
+        });
+        this.champion = undefined;
+        this.generationBestFitness = 0;
+        this.generationMeanFitness = 0;
+        this.generationBestWins = 0;
+        this.lastGlobalImproved = this.generation;
+        this.lineages.forEach((lineage) => {
+          lineage.bestFitness = 0;
+          lineage.bestWins = -1;
+          lineage.lastImproved = this.generation;
+        });
+      }
+  }
+  protected restoreTeacher(prior: any, slot: number | undefined, inputs: readonly string[], outputs: readonly string[]) {
+    const teacher = slot === undefined ? prior.champion : prior.population?.[slot];
+    if (!validGenome(teacher) || JSON.stringify(prior.inputs) !== JSON.stringify(inputs) ||
+        JSON.stringify(prior.outputs) !== JSON.stringify(outputs) ||
+        !teacher.connections.every(e => this.innovations.get(e.from + ":" + e.to) === e.innovation))
+      throw new Error("Incompatible recall lineage");
+    this.recall = this.copy(teacher);
+  }
+  protected loadCandidate(checkpoint: any, slot: number | undefined, inputNames: readonly string[], outputNames: readonly string[]) {
+      const legacyInputs =
+        JSON.stringify(checkpoint.inputs) ===
+        JSON.stringify(inputNames.slice(0, -1));
+      if (
+        checkpoint.kind !== "neat-rl" ||
+        !validGenome(checkpoint.champion) ||
+        (!legacyInputs &&
+          JSON.stringify(checkpoint.inputs) !== JSON.stringify(inputNames)) ||
+        JSON.stringify(checkpoint.outputs) !== JSON.stringify(outputNames)
+      )
+        throw new Error("NEAT source checkpoint is incompatible");
+      const original: Genome = slot === undefined ? checkpoint.champion : checkpoint.population?.[slot];
+      if (!validGenome(original)) throw new Error("Missing frozen candidate");
+      const remap = (id: number) =>
+        legacyInputs && id >= inputNames.length - 1 ? id + 1 : id;
+      const source: Genome = legacyInputs
+        ? {
+            fitness: original.fitness,
+            wins: Number(original.wins) || 0,
+            nodes: [
+              ...original.nodes.map((node) => ({
+                ...node,
+                id: remap(node.id),
+              })),
+              { id: inputNames.length - 1, depth: 0 },
+            ],
+            connections: original.connections.map((connection) => ({
+              ...connection,
+              from: remap(connection.from),
+              to: remap(connection.to),
+            })),
+          }
+        : original;
+      for (const connection of source.connections) {
+        this.innovations.set(
+          `${connection.from}:${connection.to}`,
+          connection.innovation,
+        );
+        this.nextInnovation = Math.max(
+          this.nextInnovation,
+          connection.innovation + 1,
+        );
+      }
+      this.nextNode = Math.max(
+        this.nextNode,
+        ...source.nodes.map((node) => node.id + 1),
+      );
+      if (this.spec.component !== "evaluation")
+        this.compatibilityThreshold = TRANSFER_COMPATIBILITY_THRESHOLD;
+      const { population } = this.trial(1);
+      this.genomes = Array.from({ length: population }, (_, index) => {
+        if (
+          this.spec.component !== "evaluation" &&
+          index >= Math.ceil(population * 0.75)
+        )
+          return this.initial();
+        const genome = this.copy(source);
+        if (index && this.spec.component !== "evaluation") this.mutate(genome);
+        return genome;
+      });
+      if (this.spec.component === "evaluation")
+        this.champion = { ...this.copy(source), fitness: source.fitness, wins: Number(source.wins) || 0 };
+  }
+  protected restoreLegacyPopulation(checkpoint: any, session: string | undefined, inputNames: readonly string[], outputNames: readonly string[], population = this.trial(1).population, length = this.trial(1).episodesPerEvolution) {
+    this.evolutionVersion = 3;
+    this.compatibilityThreshold = COMPATIBILITY_THRESHOLD;
+    const legacyInputs =
+      JSON.stringify(checkpoint.inputs) ===
+      JSON.stringify(inputNames.slice(0, -1));
+    if (
+      checkpoint.kind !== "neat-rl" ||
+      checkpoint.session !== session ||
+      checkpoint.seed !== this.spec.seed ||
+      (!legacyInputs &&
+        JSON.stringify(checkpoint.inputs) !== JSON.stringify(inputNames)) ||
+      JSON.stringify(checkpoint.outputs) !== JSON.stringify(outputNames) ||
+      !Number.isSafeInteger(checkpoint.generation) ||
+      checkpoint.generation < 0 ||
+      !Array.isArray(checkpoint.population) ||
+      checkpoint.population.length !== population ||
+      checkpoint.population.some(
+        (genome: Genome) =>
+          !Array.isArray(genome.nodes) || !Array.isArray(genome.connections),
+      ) ||
+      !Array.isArray(checkpoint.speciesLineages) ||
+      !Array.isArray(checkpoint.speciesHistory)
+    )
+      throw new Error("Legacy checkpoint has no compatible full population");
+    const remap = (id: number) =>
+      legacyInputs && id >= inputNames.length - 1 ? id + 1 : id;
+    const convert = (genome: Genome): Genome => ({
+      fitness: 0,
+      wins: 0,
+      nodes: [
+        ...genome.nodes.map((node) => ({ ...node, id: remap(node.id) })),
+        ...(legacyInputs ? [{ id: inputNames.length - 1, depth: 0 }] : []),
+      ],
+      connections: genome.connections.map((connection) => ({
+        ...connection,
+        from: remap(connection.from),
+        to: remap(connection.to),
+      })),
+    });
+    this.genomes = checkpoint.population.map(convert);
+    this.champion =
+      checkpoint.generation > 0 && checkpoint.champion
+        ? {
+            ...convert(checkpoint.champion),
+            fitness: checkpoint.champion.fitness,
+            wins: Number(checkpoint.champion.wins) || 0,
+          }
+        : undefined;
+    this.lineages = checkpoint.speciesLineages.map(
+      (lineage: SpeciesLineage) => ({
+        ...lineage,
+        bestWins: -1,
+        representative: convert(lineage.representative),
+      }),
+    );
+    this.history = structuredClone(checkpoint.speciesHistory);
+    this.generation = checkpoint.generation;
+    this.episode =
+      this.generation * length;
+    this.species = Math.max(1, this.lineages.length);
+    this.generationBestFitness = Number(checkpoint.generationBestFitness) || 0;
+    this.generationMeanFitness = Number(checkpoint.generationMeanFitness) || 0;
+    this.nextSpeciesId = Math.max(
+      1,
+      ...this.lineages.map((lineage) => lineage.id + 1),
+      ...this.history.flatMap((entry) =>
+        entry.species.map((species) => species.id + 1),
+      ),
+    );
+    this.lastGlobalImproved = this.champion ? this.generation : 0;
+    this.state =
+      (this.spec.seed ^ Math.imul(this.generation + 1, 0x9e3779b9)) >>> 0;
+    const graphs = [
+      ...this.genomes,
+      ...this.lineages.map((lineage) => lineage.representative),
+      ...(this.champion ? [this.champion] : []),
+    ];
+    for (const genome of graphs) {
+      for (const node of genome.nodes)
+        this.nextNode = Math.max(this.nextNode, node.id + 1);
+      for (const connection of genome.connections) {
+        this.nextInnovation = Math.max(
+          this.nextInnovation,
+          connection.innovation + 1,
+        );
+        this.innovations.set(
+          `${connection.from}:${connection.to}`,
+          connection.innovation,
+        );
+      }
+    }
+    // Legacy checkpoints omitted the split registry. Recover splits still
+    // represented in a genome; extinct splits receive new innovations later.
+    for (const genome of graphs)
+      for (const connection of genome.connections.filter(
+        (edge) => !edge.enabled,
+      )) {
+        const split = genome.nodes.find(
+          (node) =>
+            node.id >= inputNames.length + 1 + outputNames.length &&
+            genome.connections.some(
+              (edge) => edge.from === connection.from && edge.to === node.id,
+            ) &&
+            genome.connections.some(
+              (edge) => edge.from === node.id && edge.to === connection.to,
+            ),
+        );
+        if (split) this.splitNodes.set(connection.innovation, split.id);
+      }
   }
   protected checkpointState() {
     return {

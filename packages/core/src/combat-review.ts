@@ -1,7 +1,15 @@
+import {
+  reviewDecision,
+  reviewTrials,
+  dropped,
+  improving,
+  confirmation,
+  rate,
+} from "./neat-review.ts";
+export { wilson } from "./neat-review.ts";
 import type {
   CombatChampion,
   CombatPanel,
-  CombatPanelScore,
   CombatReview,
   CombatSession,
 } from "./index.js";
@@ -49,40 +57,30 @@ export function nextPanel(
   const scores = review.scores;
   const current = (slot?: number) => ({ runId: review.source, session, slot });
   const find = (panel: CombatPanel) => scores.find((s) => s.panel === panel);
-  if (gate !== undefined) {
-    const screens = scores.filter((s) => s.panel === "screen");
-    for (const slot of review.candidates)
-      if (!screens.some((s) => s.slot === slot))
-        return { panel: "screen", candidate: current(slot), episodes: 4 };
-    const best = screens.reduce((a, b) => (rate(a) >= rate(b) ? a : b));
-    review.selected = best.slot;
-    if (rate(best) >= gate) {
-      for (const panel of ["confirmA", "confirmB"] as const)
-        if (!find(panel))
-          return { panel, candidate: current(review.selected), episodes: 8 };
-      const a = find("confirmA")!,
-        b = find("confirmB")!;
-      review.spread = Math.abs(rate(a) - rate(b));
-      review.interval = wilson(a.wins + b.wins, a.trials + b.trials);
-      review.passed = (a.wins + b.wins) / (a.trials + b.trials) >= gate;
-    } else review.passed = false;
+  const decision = reviewDecision(review.candidates, scores, {
+    gate,
+    prior: !!review.prior,
+    auditAfterFailure: true,
+  });
+  if (decision.selected !== undefined) review.selected = decision.selected;
+  if (decision.evidence) {
+    review.spread = decision.evidence.spread;
+    review.interval = decision.evidence.interval;
   }
-  // Paired regression on the same layouts. No prior-stage scores enter fitness.
-  if (review.prior) {
-    if (!find("reference"))
-      return { panel: "reference", candidate: review.prior, episodes: 4 };
-    if (!find("regression"))
-      return {
-        panel: "regression",
-        candidate: {
-          ...current(review.selected),
-          session: review.prior.session,
-        },
-        episodes: 4,
-      };
-    review.regressionDelta =
-      rate(find("regression")!) - rate(find("reference")!);
-    if (retest && review.regressionDelta < -0.1 - Number.EPSILON) {
+  if (decision.passed !== undefined) review.passed = decision.passed;
+  if (decision.next) {
+    const panel = decision.next;
+    const candidate =
+      panel === "reference"
+        ? review.prior!
+        : panel === "regression"
+          ? { ...current(review.selected), session: review.prior!.session }
+          : current(decision.slot);
+    return { panel, candidate, episodes: reviewTrials(panel, 4) };
+  }
+  if (review.prior && decision.delta !== undefined) {
+    review.regressionDelta = decision.delta;
+    if (retest && dropped(decision.delta)) {
       if (!find("repeatReference"))
         return {
           panel: "repeatReference",
@@ -110,31 +108,16 @@ export function nextPanel(
   review.complete = true;
 }
 
-const rate = (s: CombatPanelScore) => s.wins / s.trials;
 export function reviewRate(review: CombatReview) {
   const confirmations = review.scores.filter((s) =>
     s.panel.startsWith("confirm"),
   );
   if (confirmations.length === 2)
-    return (
-      confirmations.reduce((v, s) => v + s.wins, 0) /
-      confirmations.reduce((v, s) => v + s.trials, 0)
-    );
+    return confirmation(confirmations[0], confirmations[1]).rate;
   return Math.max(
     0,
     ...review.scores.filter((s) => s.panel === "screen").map(rate),
   );
-}
-
-// Descriptive interval only. Agents in a batch share a layout.
-export function wilson(wins: number, trials: number): [number, number] {
-  const z = 1.96,
-    p = wins / trials,
-    denom = 1 + (z * z) / trials;
-  const centre = (p + (z * z) / (2 * trials)) / denom;
-  const half =
-    (z * Math.sqrt((p * (1 - p) + (z * z) / (4 * trials)) / trials)) / denom;
-  return [Math.max(0, centre - half), Math.min(1, centre + half)];
 }
 
 export type DuelBatch = {
@@ -189,8 +172,8 @@ export function duelProgress(
     contact: 1 - s!.zero / s!.trials,
     decisive: (2 * s!.wins) / s!.trials,
   }));
-  const improving =
-    (mid.contact + last.contact) / 2 >= base.contact + 0.02 ||
-    (mid.decisive + last.decisive) / 2 >= base.decisive + 0.005;
-  return { generations, ...last, improving, stopped: !improving };
+  const progress =
+    improving([base.contact, mid.contact, last.contact]) ||
+    improving([base.decisive, mid.decisive, last.decisive], 0.005);
+  return { generations, ...last, improving: progress, stopped: !progress };
 }

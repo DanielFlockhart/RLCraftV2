@@ -104,8 +104,6 @@ export function createSimulationRuntime(
         server.applyTrainingRules(id, run, rules, agents),
       release: (run) => server.releaseTrainingRules(run),
     },
-    undefined,
-    undefined,
     () =>
       server.state.status === "running" &&
       !!server.state.rulesReady &&

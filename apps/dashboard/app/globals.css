@@ -2954,143 +2954,6 @@ footer span:first-child {
   display: grid;
   gap: 20px;
 }
-.motor-full-run {
-  display: grid;
-  gap: 16px;
-}
-.motor-full-run-heading {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  flex-wrap: wrap;
-}
-.motor-full-run-heading h3,
-.motor-full-run-heading p {
-  margin: 0;
-}
-.motor-full-run-heading p,
-.motor-full-run-progress p {
-  color: var(--muted);
-  font-size: 12px;
-  margin-top: 6px;
-}
-.motor-full-run-heading label {
-  display: grid;
-  gap: 5px;
-  color: var(--muted);
-  font-size: 11px;
-}
-.motor-full-run-progress {
-  display: grid;
-  gap: 10px;
-  padding: 16px;
-  border: 1px solid var(--border);
-  border-radius: 7px;
-}
-.motor-full-run-progress progress {
-  width: 100%;
-}
-.motor-full-run-progress-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px;
-}
-.motor-full-run-progress-grid > div {
-  display: grid;
-  gap: 4px;
-  padding: 9px;
-  border: 1px solid var(--border);
-  border-radius: 5px;
-  min-width: 0;
-}
-.motor-full-run-progress-grid span,
-.motor-full-run-progress-grid small,
-.motor-full-run-stages small {
-  color: var(--muted);
-  font-size: 11px;
-}
-.motor-full-run-stages {
-  display: grid;
-  gap: 8px;
-}
-.motor-full-run-stages details {
-  border: 1px solid var(--border);
-  border-radius: 7px;
-  padding: 12px;
-}
-.motor-full-run-stages summary {
-  cursor: pointer;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-.motor-full-run-stages summary::before {
-  content: "▸";
-  color: var(--muted);
-}
-.motor-full-run-stages details[open] summary::before {
-  content: "▾";
-}
-.motor-full-run-stages summary span {
-  margin-left: auto;
-  color: var(--muted);
-  font-size: 11px;
-  text-align: right;
-}
-.motor-full-run-stages .input-limit-grid {
-  margin: 14px 0 10px;
-}
-.motor-telemetry {
-  display: grid;
-  gap: 18px;
-}
-.motor-telemetry-heading {
-  display: flex;
-  justify-content: space-between;
-  align-items: end;
-  gap: 16px;
-}
-.motor-telemetry-heading h3 {
-  margin: 0 0 5px;
-}
-.motor-telemetry-heading p,
-.motor-agent-chart p {
-  color: var(--muted);
-  font-size: 12px;
-  margin: 0;
-}
-.motor-telemetry-heading label {
-  display: grid;
-  gap: 6px;
-  min-width: 225px;
-  color: var(--muted);
-  font-size: 11px;
-}
-.motor-telemetry-heading select {
-  width: 100%;
-}
-.motor-telemetry-stats {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 10px;
-}
-.motor-telemetry-stats > div {
-  display: grid;
-  gap: 5px;
-  padding: 14px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  min-width: 0;
-}
-.motor-telemetry-stats small {
-  color: var(--muted);
-  font-size: 11px;
-}
-.motor-telemetry-stats strong {
-  font-size: 18px;
-  overflow-wrap: anywhere;
-}
 .neat-chart-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -3133,92 +2996,9 @@ footer span:first-child {
 .neat-chart-grid > .neat-chart-custom .chart {
   height: 220px;
 }
-.motor-agent-chart {
-  display: grid;
-  gap: 8px;
-  min-width: 0;
-  padding: 16px;
-  border: 1px solid var(--border);
-  border-radius: 7px;
-}
-.motor-agent-chart h4 {
-  margin: 0;
-}
-.motor-species-history {
-  display: grid;
-  gap: 12px;
-  min-width: 0;
-  overflow-x: auto;
-  padding: 16px;
-  border: 1px solid var(--border);
-  border-radius: 7px;
-}
-.motor-species-history > div {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  align-items: center;
-  gap: 12px;
-}
-.motor-species-history h4 {
-  margin: 0;
-}
-.motor-species-history label {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  color: var(--muted);
-  font-size: 12px;
-}
-.motor-species-history table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 12px;
-}
-.motor-species-history th,
-.motor-species-history td {
-  padding: 8px;
-  border-bottom: 1px solid var(--border);
-  text-align: left;
-  white-space: nowrap;
-}
-.motor-agent-chart .chart {
-  height: 260px;
-}
-.motor-agent-list {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));
-  gap: 8px;
-}
-.motor-agent-list > div {
-  display: grid;
-  gap: 3px;
-  padding: 9px;
-  border: 1px solid var(--border);
-  border-radius: 5px;
-  font-size: 11px;
-}
-.motor-agent-list small {
-  color: var(--muted);
-}
-.motor-viewer-help p {
-  color: var(--muted);
-  line-height: 1.6;
-}
 @media (max-width: 800px) {
-  .motor-full-run-progress-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .motor-telemetry-stats {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
   .neat-chart-grid {
     grid-template-columns: minmax(0, 1fr);
-  }
-}
-@media (max-width: 600px) {
-  .motor-telemetry-heading {
-    display: grid;
   }
 }
 .motor-training > .panel {
@@ -3557,6 +3337,9 @@ footer span:first-child {
 .combat-timing-panel {
   padding: 12px 16px;
 }
+.combat-training, .motor-training, .combat-training [role="tabpanel"], .motor-training > .panel {
+  min-width: 0;
+}
 .combat-tabs {
   position: sticky;
   top: 0;
@@ -3582,7 +3365,7 @@ footer span:first-child {
 .combat-training [role="tabpanel"] {
   scroll-margin-top: 60px;
 }
-.combat-training #combat-architecture-title {
+.combat-training .combat-architecture-title {
   scroll-margin-top: 80px;
 }
 @media (max-width: 1080px) {
@@ -3594,7 +3377,7 @@ footer span:first-child {
     font-size: 12px;
   }
   .combat-training [role="tabpanel"],
-  .combat-training #combat-architecture-title {
+  .combat-training .combat-architecture-title {
     scroll-margin-top: 120px;
   }
 }

@@ -1,3 +1,5 @@
+import { playerExercise } from "../packages/core/src/player-lessons.js";
+import { motorStep } from "../packages/core/src/motor-lessons.js";
 import { travelStep } from "../packages/core/src/travel-lessons.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -5,11 +7,10 @@ import { randomUUID } from "node:crypto";
 import { mkdtempDisposable, mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Run, RunSpec } from "@mlcraft/core";
+import type { Run } from "@mlcraft/core";
 import { MotorNeat } from "../packages/agents/src/motor-neat.js";
-import { CombatNeat } from "../packages/agents/src/combat-neat.js";
 
-test("controller launches, transfers, verifies and promotes real specialist checkpoints using simulated game outcomes", async () => {
+test("controller launches, transfers, verifies and promotes real generalist checkpoints using simulated game outcomes", async () => {
   await using tmp = await mkdtempDisposable(
     join(tmpdir(), "skill-controller-"),
   );
@@ -43,13 +44,10 @@ test("controller launches, transfers, verifies and promotes real specialist chec
     const train = async (run: Run) => {
       const spec = run.spec,
         s = spec.skill;
-      const engine =
-        spec.stage === "pvp"
-          ? new CombatNeat(spec, root)
-          : new MotorNeat(
-              { ...spec, motorResume: s?.resume, motorTransfer: s?.transfer },
-              root,
-            );
+      const engine = new MotorNeat(
+        { ...spec, motorResume: s?.resume, motorTransfer: s?.transfer },
+        root,
+      );
       for (let e = engine.checkpoint().episode; e < spec.episodes; e++) {
         for (let i = 0; i < spec.agents; i++) {
           engine.assign(i);
@@ -68,38 +66,18 @@ test("controller launches, transfers, verifies and promotes real specialist chec
       );
       store.saveRun({ ...run, status: "completed", episode: spec.episodes });
     };
-    for (const network of ["3B.1", "3C.1", "3D.1"]) {
-      const combat = network === "3D.1";
+    for (const network of ["3A.1", "3B.1", "3C.1", "3G.1"]) {
       worlds.catalog = async () =>
         ({
           active: { profileId: "p", generationId: generation.id },
           profiles: [
             {
               id: "p",
-              name: combat
-                ? "MLCraft Combat Superflat"
-                : "MLCraft Interaction Superflat",
+              name: "MLCraft Interaction Superflat",
               generations: [generation],
             },
           ],
         }) as any;
-      const parent = randomUUID();
-      if (combat) {
-        const spec: RunSpec = {
-          mode: "minecraft",
-          stage: "pvp",
-          backend: "mineflayer",
-          component: "pipeline",
-          combat: "C0",
-          combatPopulation: 8,
-          agents: 2,
-          episodes: 12,
-          seed: 42,
-          tickMs: 100,
-          ticksPerEpisode: 100,
-        };
-        await train({ id: parent, spec } as Run);
-      }
       // A checkpointed Combat plan without a worker can yield to 3C.
       const parked = randomUUID();
       if (network === "3C.1") {
@@ -119,14 +97,13 @@ test("controller launches, transfers, verifies and promotes real specialist chec
         headers,
         payload: {
           network,
-          generalist: !combat,
-          step: combat ? 2 : 46,
+          step: network === "3A.1" ? 94 : 46,
+          lessonGenerations: Array(network === "3A.1" ? 96 : 48).fill(1),
           agents: 2,
           seed: 42,
           population: 8,
           generations: 1,
           ticksPerEpisode: 100,
-          sourceRunId: combat ? parent : undefined,
         },
       });
       assert.equal(res.statusCode, 201, res.body);
@@ -155,7 +132,28 @@ test("controller launches, transfers, verifies and promotes real specialist chec
               JSON.stringify({
                 episode: i + 1,
                 heldOut: true,
-                ...(network==="3B.1"?{travel:{lesson:travelStep(47,i,spec.seed)}}:{}),
+                ...(network === "3A.1"
+                  ? {
+                      motorSkills: {
+                        lesson: motorStep(spec.skill!.step, i, spec.seed),
+                      },
+                    }
+                  : {}),
+                ...(network === "3B.1"
+                  ? {
+                      travel: {
+                        lesson: travelStep(spec.skill!.step, i, spec.seed),
+                      },
+                    }
+                  : {}),
+                ...(network === "3G.1"
+                  ? {
+                      player: {
+                        lesson: playerExercise(spec.skill!, i, spec.seed),
+                        partition: "frozen",
+                      },
+                    }
+                  : {}),
                 trials: 2,
                 successes: 2,
                 wins: 2,
@@ -167,11 +165,7 @@ test("controller launches, transfers, verifies and promotes real specialist chec
             ).join("\n") + "\n";
           await mkdir(join(root, run.id), { recursive: true });
           await writeFile(
-            join(
-              root,
-              run.id,
-              combat ? "combat-trials.jsonl" : "interaction-trials.jsonl",
-            ),
+            join(root, run.id, "interaction-trials.jsonl"),
             lines,
           );
           store.saveRun({
@@ -182,6 +176,30 @@ test("controller launches, transfers, verifies and promotes real specialist chec
         }
       }
       const plan = (await app.inject({ url, headers })).json()[0];
+      const trained = store.getRun(plan.source)!;
+      const old = {
+        ...trained,
+        id: randomUUID(),
+        spec: {
+          ...trained.spec,
+          skill: { ...trained.spec.skill!, generalist: false },
+        },
+      };
+      store.saveRun(old);
+      assert.throws(() => scheduler.enqueue(old.spec), /retired/);
+      for (const action of ["rerun", "resume"]) {
+        const result = await app.inject({
+          url: "/runs/" + old.id + "/" + action,
+          method: "POST",
+          headers,
+        });
+        assert.equal(result.statusCode, 410);
+      }
+      const rows = (
+        await app.inject({ url: "/phase3/skills/history/" + network, headers })
+      ).json();
+      assert.ok(rows.some((r: Run) => r.id === plan.source));
+      assert.ok(!rows.some((r: Run) => r.id === old.id));
       assert.equal(plan.status, "completed", plan.error);
       assert.equal(plan.champions.length, 2);
       assert.equal(plan.champions[1].regressionDelta, 0);
@@ -190,10 +208,17 @@ test("controller launches, transfers, verifies and promotes real specialist chec
         assert.equal(saved.status, "paused");
         store.saveCombatFullRun({ ...saved, status: "completed" });
       }
-      if (!combat) {
+      {
         const branch = {
-          network: network === "3B.1" ? "3B.2" : "3C.3",
-          step: 0,
+          network:
+            network === "3A.1"
+              ? "3A.2"
+              : network === "3B.1"
+                ? "3B.2"
+                : network === "3G.1"
+                  ? "3G.2"
+                  : "3C.3",
+          step: network === "3G.1" ? 22 : 0,
           agents: 2,
           seed: 42,
           population: 8,
@@ -208,11 +233,56 @@ test("controller launches, transfers, verifies and promotes real specialist chec
             payload,
           });
         assert.equal((await post(branch)).statusCode, 400);
+        for (const evaluate of [true, false]) {
+          const refused = await post({
+            ...branch,
+            network,
+            sourceRunId: old.id,
+            evaluate,
+          });
+          assert.equal(refused.statusCode, 400);
+        }
+        if (network === "3A.1") {
+          assert.equal(plan.settings.motorVersion, 2);
+          const panels = plan.history[1].scores.filter(
+            (s: { panel: string }) =>
+              s.panel === "confirmA" || s.panel === "confirmB",
+          );
+          assert.equal(panels.length, 2);
+          assert.ok(panels.every((s: { trials: number }) => s.trials === 176));
+          for (const target of ["3B.1", "3B.2"])
+            assert.equal(
+              (
+                await post({
+                  ...branch,
+                  network: target,
+                  generalist: target === "3B.1",
+                  sourceRunId: plan.source,
+                })
+              ).statusCode,
+              400,
+            );
+        }
         const result = await post({ ...branch, sourceRunId: plan.source });
-        assert.equal(result.statusCode, 201, result.body);
-        const child = result.json();
-        assert.equal(child.spec.skill.foundationRunId, plan.source);
+        assert.equal(result.statusCode, 400);
+        assert.equal(plan.settings.generalist, true);
+        const follow = await post({
+          ...branch,
+          network,
+          sourceRunId: plan.source,
+        });
+        assert.equal(follow.statusCode, 201, follow.body);
+        const child = follow.json();
+        assert.equal(child.spec.skill.generalist, true);
         assert.equal(child.spec.skill.transfer, true);
+        if (network === "3G.1") {
+          assert.equal(child.spec.skill.skillVersion, 2);
+          const review = plan.history[1].scores.find(
+            (s: { panel: string }) => s.panel === "confirmA",
+          );
+          assert.equal(review.trials, 84);
+          assert.equal(Object.keys(review.exercises).length, 42);
+        }
         await train(child);
       }
     }

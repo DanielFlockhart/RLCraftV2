@@ -1,3 +1,6 @@
+import {trainingEpisodes,episodeCheckpoint,neatMetrics} from "./training-episodes.js";
+import {curriculumSession} from "../../../packages/core/src/phase3.js";
+import {savedSession} from "../../../packages/core/src/skill-course.js";
 import { eligibleAttempt, recordSplit, speedrunReward, type SpeedrunClock } from "../../../packages/core/src/speedrun.js";
 import { publishPhase3Checkpoint } from "./phase3-checkpoint.js";
 import { stageSkillCommit, stageCombatCommit, finishCombatCommit } from "./combat-commit.js";
@@ -13,7 +16,6 @@ import { resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { performance } from "node:perf_hooks";
 import { createHash, randomUUID } from "node:crypto";
-import { locomotionScenario, locomotionTargets, locomotionReached, locomotionReward, newLocomotionTrace, type LocomotionTrace } from "../../../packages/core/src/locomotion.js";
 import type {
   AgentState,
   Environment,
@@ -33,12 +35,6 @@ import type {
 } from "@mlcraft/core";
 import {
   motorDelta,
-  motorReachedTarget,
-  motorReward,
-  motorTarget,
-  motorTrialPlan,
-  motorNaturalTarget,
-  motorContinuousScenario,
 } from "../../../packages/core/src/motor.js";
 import {
   combatReward,
@@ -49,12 +45,11 @@ import {
   combatDuelArena,
   combatContinuousScenario,
   combatValidationArena,
-  combatTrialPlan,
   COMBAT_DAMAGE_REWARD,
   COMBAT_DEFEAT_TRAINING_DAMAGE_REWARD,
   COMBAT_DEFEAT_TRAINING_ZERO_DAMAGE_TIMEOUT_PENALTY,
 } from "../../../packages/core/src/combat.js";
-import { isSuitableMiningTool, miningToolTier, requiredPickaxeTier, INTERACTION_TARGET_LOAD_TIMEOUT_MS, interactionRequest, interactionTrialArena, interactionContinuousScenario } from "../../../packages/core/src/interaction.js";
+import { miningToolTier, requiredPickaxeTier } from "../../../packages/core/src/interaction.js";
 import type { SkillResult } from "../../../packages/core/src/interaction.js";
 import {
   effectiveStepMs,
@@ -264,39 +259,6 @@ function requestSetup(username: string, setup?: import("@mlcraft/core").AgentSet
     send({ type: "agent-setup", requestId, username, setup });
   });
 }
-function requestNaturalSpawn(username: string, radius: number) {
-  const requestId = randomUUID();
-  return new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      setupRequests.delete(requestId);
-      reject(new Error("Natural terrain spawn was not acknowledged"));
-    }, 15000);
-    setupRequests.set(requestId, { resolve, reject, timer });
-    send({ type: "natural-spawn", requestId, username, radius });
-  });
-}
-const targetRequests = new Map<
-  string,
-  {
-    resolve: (target: ArenaPoint) => void;
-    reject: (error: Error) => void;
-    timer: ReturnType<typeof setTimeout>;
-  }
->();
-function requestNaturalTarget(
-  username: string,
-  target: ArenaPoint,
-): Promise<ArenaPoint> {
-  const requestId = randomUUID();
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      targetRequests.delete(requestId);
-      reject(new Error("Natural terrain target lookup timed out"));
-    }, 30000);
-    targetRequests.set(requestId, { resolve, reject, timer });
-    send({ type: "natural-target", requestId, username, target });
-  });
-}
 function requestRules() {
   const requestId = randomUUID();
   return new Promise<void>((resolve, reject) => {
@@ -442,19 +404,6 @@ process.on(
         m.error ? combatRequest.reject(new Error(m.error)) : m.status ? combatRequest.resolve(m.status) : combatRequest.reject(new Error("Combat status missing"));
         return;
       }
-      const targetRequest = targetRequests.get(m.requestId);
-      if (targetRequest) {
-        clearTimeout(targetRequest.timer);
-        targetRequests.delete(m.requestId);
-        m.error
-          ? targetRequest.reject(new Error(m.error))
-          : m.target
-            ? targetRequest.resolve(m.target)
-            : targetRequest.reject(
-                new Error("Natural target lookup returned no position"),
-              );
-        return;
-      }
       const request = setupRequests.get(m.requestId);
       if (request) {
         clearTimeout(request.timer);
@@ -558,10 +507,6 @@ const members: Array<{
   motorTrialDone?: boolean;
   motorSuccess?: boolean;
   motorSuccessSteps?: number;
-  locomotionTargets?: ArenaPoint[];
-  locomotionTrace?: LocomotionTrace;
-  locomotionRouteLength?: number;
-  locomotionCompletedMs?: number;
   combatInitialTargets?: number;
   combatStatusIndex?: number;
   combatDamage?: number;
@@ -590,7 +535,7 @@ function reportAgents() {
 }
 function meanAgentReward() {
   const evaluated =
-    spec.stage === "motor" || spec.stage === "pvp"
+    spec.stage === "pvp"
       ? members.filter((member) => member.motorTrialActive)
       : members;
   return evaluated.length
@@ -601,7 +546,7 @@ function meanAgentReward() {
 let lastModelSample = 0;
 async function reportModels(force = false) {
   // Motor genomes only change when assignments rotate or evolution completes.
-  if ((spec.stage === "motor" || spec.stage === "pvp") && !force) return;
+  if ((spec.stage === "pvp") && !force) return;
   if (!force && Date.now() - lastModelSample < 2000) return;
   const snapshot: import("@mlcraft/core").ModelSnapshot = {
     source: "runtime",
@@ -786,6 +731,14 @@ async function runSkillTrial(
       state.ticks++;
       current = await observe();
       const after = current.observation.skill;
+      if(fixture.motorTask){
+        state.status="active";
+        state.position=current.raw.position;
+        state.motorTarget=after.target;
+        state.motorControls=Object.entries(action.controls??{}).filter(([,on])=>on).map(([name])=>name);
+        if(action.look)state.motorControls.push("yaw "+Math.round(action.look.yaw*180/Math.PI)+"°","pitch "+Math.round(action.look.pitch*180/Math.PI)+"°");
+        if(index===0&&tick%4===0)reportAgents();
+      }
       if (spec.curriculum) {
         const {health,food,inventory,position} = current.raw;
         Object.assign(state,{health,food,inventory,position});
@@ -798,7 +751,7 @@ async function runSkillTrial(
         -1,
         Math.min(1, range(observation) - range(current.observation)),
       );
-      const reward = after.travel?.reward ?? (
+      const reward = after.motorFeedback?.reward ?? after.travel?.reward ?? (
         (after.done ? 5 : 0) +
         (after.health <= 0 ? -3 : 0) +
         (after.progress - observation.skill.progress) * 2 +
@@ -810,7 +763,7 @@ async function runSkillTrial(
         0.003);
       state.reward += reward;
       const done =
-        after.done || !!after.travel?.failure || after.health <= 0 || tick === spec.ticksPerEpisode;
+        after.done || !!after.player?.failure || !!after.motorFeedback?.failure || !!after.travel?.failure || after.health <= 0 || tick === spec.ticksPerEpisode;
       if (spec.component === "pipeline")
         await trainer.observe(state.id, {
           observation,
@@ -838,12 +791,12 @@ async function runSkillTrial(
         ? "SUCCESS"
         : stopping
           ? "INTERRUPTED"
-          : last.health <= 0 || last.travel?.failure
+          : last.health <= 0 || last.player?.failure || last.motorFeedback?.failure || last.travel?.failure
             ? "FAILURE"
             : "TIMEOUT",
       ...(!last.done
         ? {
-            reason: travelFailure ?? (
+            reason: last.motorFeedback?.failure ?? travelFailure ?? (
               last.health <= 0
                 ? ("AGENT_DIED" as const)
                 : stopping
@@ -860,6 +813,8 @@ async function runSkillTrial(
       ...(spec.curriculum?{before,after,inferenceMs,target:last.target}:{}),
       request: fixture.session,
       result,
+      ...(fixture.player?{player:{...fixture.player,...last.player,inputs:undefined,failure:last.done?undefined:last.player?.failure??result.reason}}:{}),
+      motorSkills:last.motorFeedback,
       mining:last.miningStats,
       travel:last.travel && {...last.travel.stats,lesson:fixture.travel!.lesson,
         failure:travelFailure},
@@ -896,13 +851,9 @@ async function main() {
     type: "log",
     level: "info",
     message:
-      spec.simulation ? "Survival simulation · "+spec.simulation.agent.name+" · reach the End, defeat the dragon and reach credits." : spec.stage === "motor"
-        ? `Minecraft ${spec.locomotion ? "locomotion" : "motor"} session ${spec.locomotion ?? spec.motor}: NEAT population evolves from target-reaching rewards.`
-        : spec.stage === "pvp"
+      spec.simulation ? "Survival simulation · "+spec.simulation.agent.name+" · reach the End, defeat the dragon and reach credits." : spec.stage === "pvp"
           ? `Minecraft combat ${spec.combat}: ${spec.component === "evaluation" ? "frozen evaluation" : "NEAT population training"}.`
-        : spec.stage === "skill" ? "Phase 3 specialist "+spec.skill?.network+" in isolated Minecraft cells." : spec.stage === "interaction"
-          ? `Minecraft interaction session ${spec.interaction}: NEAT population evolves from aiming and mining outcomes.`
-        : `${spec.mode} Â· ${spec.component} Â· ${spec.stage}. Policy and trainer are placeholders; no learning is performed.`,
+        : spec.stage === "skill" ? "Phase 3 generalist "+spec.skill?.network+" in isolated Minecraft cells." : `${spec.mode} Â· ${spec.component} Â· ${spec.stage}. Policy and trainer are placeholders; no learning is performed.`,
   });
   try {
     if (spec.simulation?.agent.random) {
@@ -1071,7 +1022,7 @@ async function main() {
           if(!loaded.has(key)){
             if(skill.network.startsWith('3D'))loaded.set(key,members.map(()=>loadCombatSkill(skill.source!,config.artifactDir,skill.network==='3D.1'?'C3':'C5')))
             else{
-              frozen.skill={...skill,foundationRunId:JSON.parse(bytes.toString()).foundationRunId};
+              frozen.skill=curriculumSession(skill,JSON.parse(bytes.toString()));
               plugin.createTrainer(frozen)
               loaded.set(key,members.map(m=>plugin.createPolicy(m.state.username,frozen)))
             }
@@ -1267,198 +1218,212 @@ async function main() {
       }
       return;
     }
-    if (spec.stage === "interaction" || spec.stage==="skill") {
-      if (!spec.arena || (!spec.interaction&&!spec.skill))
-        throw new Error("Interaction run requires a session and isolated arena");
-      if (members.some((member) => spec.skill ? !member.env.createSkillTrial : !member.env.prepareInteraction || !member.env.inspectInteraction))
-        throw new Error("Selected backend does not expose Phase 3C player controls and target feedback");
-      const firstEpisode = spec.interactionResume || spec.skill?.resume
-        ? Number((await bounded(trainer.checkpoint())).episode) + 1 : 1;
-      if (firstEpisode > 1)
-        send({ type: "progress", episode: firstEpisode - 1, progress: (firstEpisode - 1) / spec.episodes });
-      for (let episode = firstEpisode; episode <= spec.episodes && !stopping; episode++) {
+    const progress = (episode: number) => {
+      send({ type: "progress", episode, progress: episode / spec.episodes });
+    };
+    const episodes = (hold: (first: boolean) => Promise<void>) =>
+      trainingEpisodes(spec, {
+        checkpoint: () => bounded(trainer.checkpoint()),
+        stopping: () => stopping,
+        hold,
+        progress,
+      });
+    async function commitTrial(
+      intent: ReturnType<typeof stageCombatCommit>,
+      metrics: import("@mlcraft/core").Metric[],
+    ) {
+      await finishCombatCommit(dir, await intent);
+      for (const metric of metrics)
+        send({
+          type: "metric",
+          metric,
+          agents: members.map((m) => ({ ...m.state })),
+        });
+    }
+    async function completeTraining(checkpoint: Record<string, unknown>) {
+      // The full NEAT population is stored on disk. Keep IPC completion small and
+      // wait for the send callback before the worker disconnects.
+      await new Promise<void>((resolve, reject) => {
+        if (!process.connected)
+          return reject(
+            new Error("Control service disconnected before completion"),
+          );
+        process.send?.(
+          {
+            type: "done",
+            checkpoint: {
+              kind: checkpoint.kind,
+              generation: checkpoint.generation,
+              bestFitness: checkpoint.bestFitness,
+              runId: run.id,
+            },
+          },
+          (error) => (error ? reject(error) : resolve()),
+        );
+      });
+    }
+    if (spec.stage==="skill") {
+      if (!spec.arena || !spec.skill)
+        throw new Error(
+          "Interaction run requires a session and isolated arena",
+        );
+      if (members.some((member) => !member.env.createSkillTrial))
+        throw new Error(
+          "Selected backend does not expose Phase 3C player controls and target feedback",
+        );
+      for await (const { episode, trial, heldOut } of episodes(async () => {
         if (paused) {
           send({ type: "paused" });
           while (paused && !stopping) await sleep(100);
           if (!stopping) send({ type: "resumed" });
         }
-        if (stopping) break;
+      })) {
         timingEpisode = episode;
         timingTick = 0;
         timingPhase = "preparing";
         reportTiming();
-        const mixed = spec.continuous
-          ? interactionContinuousScenario(episode, spec.agents, spec.seed) : undefined;
-        const fixture = spec.skill
-          ? skillFixture(
-              spec.skill.network.startsWith("3B") && !spec.skill.travelVersion ? {...spec.skill,travelVersion:1} : spec.skill,
-              spec.seed,
-              episode,
-              spec.agents,
-              spec.component === "evaluation",
-            )
-          : undefined;
-        const trialArena = fixture?.arena ?? mixed?.arena ?? interactionTrialArena(
-          spec.interaction!, spec.arena, episode, spec.agents, spec.seed,
+        const fixture = skillFixture(
+          savedSession(spec.skill),
+          spec.seed,
+          episode,
+          spec.agents,
+          spec.component === "evaluation",
         );
+        const trialArena = fixture.arena;
         activeArena = trialArena;
         await bounded(requestArena(undefined, trialArena), 320000);
         for (let index = 0; index < members.length; index++) {
           const member = members[index];
           member.state.status = "resetting";
+          member.state.motorControls = undefined;
           member.state.reward = 0;
-          if(fixture && member.state.health<=0)await respawnMember(member,index);
-          await bounded(member.env.reset!(fixture ? {...fixture.setup,spawn:arenaSpawn(trialArena,index)} : mixed
-            ? { ...mixed.setup, spawn: arenaSpawn(trialArena, index) }
-            : memberSetup(index)!));
+          if (fixture && member.state.health <= 0)
+            await respawnMember(member, index);
+          await bounded(
+            member.env.reset!({
+              ...fixture.setup,
+              spawn: arenaSpawn(trialArena, index),
+            }),
+          );
           await bounded(member.env.teleport!(arenaSpawn(trialArena, index)));
         }
-        const trial = motorTrialPlan(episode, spec.agents,spec.skill?.population);
-        const heldOut = spec.component==="evaluation" || trial.scenario === 2;
-        const activeMembers = members.map((member, index) => ({ member, index }))
-          .filter(({ index }) => spec.component==="evaluation" || trial.batch * spec.agents + index < trial.population);
+        const activeMembers = members
+          .map((member, index) => ({ member, index }))
+          .filter(
+            ({ index }) =>
+              spec.component === "evaluation" ||
+              trial.batch * spec.agents + index < trial.population,
+          );
         timingPhase = "training";
         reportTiming();
-        const trialStart=performance.now();
-        const results = await Promise.all(activeMembers.map(async ({ member, index }) => {
-          if(fixture)return runSkillTrial(member,index,fixture,episode);
-          const request = interactionRequest(
-            spec.interaction!, trialArena, index, episode,
-            spec.seed + trial.evolution * 101 + trial.scenario * 17 + (heldOut ? 1000003 : 0),
-            !!spec.continuous,
-          );
-          const interactionContext = { block: request.target.block!,
-            tools: mixed?.tools ?? spec.setup?.items.map((item) => item.item.replace(/^minecraft:/, "")) ?? [] };
-          await bounded(member.env.prepareInteraction!(request), INTERACTION_TARGET_LOAD_TIMEOUT_MS + 10000);
-          await bounded(member.policy.reset(spec.seed + episode * 31 + index), 5000);
-          const started = Date.now();
-          const initial = await bounded(Promise.resolve(member.env.observe(member.state.ticks)), 5000);
-          let before = await bounded(member.env.inspectInteraction!(request), 5000);
-          let actions = 0, wrongBlockBreaks = 0, won = false, toolCorrect = false,
-            wrongToolAttempt = false, actionFailure = false;
-          for (let tick = 1; tick <= spec.ticksPerEpisode && !stopping; tick++) {
-            timingTick = tick;
-            const observation = await bounded(Promise.resolve(member.env.observe(member.state.ticks)), 5000);
-            await recordInputs(member.state.username, "before", observation.inputs, episode);
-            const action = await bounded(member.policy.act(policyObservation(observation, request.target.position, interactionContext)), 5000);
-            actions += Number(!!action.look) + Number(!!action.dig) + Number(!!action.equip) +
-              Object.values(action.controls ?? {}).filter(Boolean).length;
-            const prematureDig = !!spec.continuous && !!action.dig &&
-              (!before.aimed || before.distance > 4.4 ||
-                !isSuitableMiningTool(request.target.block!, action.equip ?? before.heldItem));
-            try {
-              await bounded(member.env.apply(prematureDig ? { ...action, dig: false } : action), 15000);
-            } catch (error) {
-              actionFailure = true;
-              member.state.reward -= 1;
-              await bounded(trainer.observe(member.state.id, {
-                observation: policyObservation(observation, request.target.position, interactionContext),
-                action, reward: -1,
-                nextObservation: policyObservation(observation, request.target.position, interactionContext),
-                done: true,
-              }), 5000);
-              send({ type: "log", level: "warn",
-                message: `${member.state.username} interaction action failed: ${(error as Error).message}` });
-              break;
-            }
-            await sleep(spec.tickMs);
-            const after = await bounded(member.env.inspectInteraction!(request), 5000);
-            const digTarget = after.lastDigTarget;
-            const intendedTarget = request.target.position!;
-            const dugTarget = !!digTarget && digTarget.x === intendedTarget.x &&
-              digTarget.y === intendedTarget.y && digTarget.z === intendedTarget.z;
-            if (digTarget && !dugTarget) wrongBlockBreaks++;
-            toolCorrect = request.skill !== "MINE" || isSuitableMiningTool(request.target.block!, after.heldItem);
-            if (action.dig && !toolCorrect) wrongToolAttempt = true;
-            won = request.skill === "AIM"
-              ? after.aimed && after.targetExists
-              : dugTarget && !after.targetExists && toolCorrect && wrongBlockBreaks === 0;
-            const interactionAimProgress = (before.aimErrorDegrees - after.aimErrorDegrees) / 90;
-            const reward = Math.max(-0.25, Math.min(0.25,
-              interactionAimProgress)) +
-              (after.aimed ? 0.03 : 0) + (won ? 2 : 0) -
-              (action.dig && !dugTarget ? 0.2 : 0) -
-              (request.skill === "MINE" && action.dig && !toolCorrect ? 0.25 : 0);
-            await bounded(trainer.observe(member.state.id, {
-              observation: policyObservation(observation, request.target.position, interactionContext), action, reward, won, interactionAimProgress,
-              nextObservation: policyObservation(await bounded(Promise.resolve(member.env.observe(++member.state.ticks)), 5000), request.target.position, interactionContext),
-              done: won || tick === spec.ticksPerEpisode || !after.targetExists,
-            }), 5000);
-            member.state.reward += reward;
-            before = after;
-            if (won || !after.targetExists) break;
-          }
-          await bounded(member.env.apply({}), 5000);
-          const final = await bounded(Promise.resolve(member.env.observe(member.state.ticks)), 5000);
-          const inventory = Object.fromEntries([...new Set([...Object.keys(initial.inventory), ...Object.keys(final.inventory)])]
-            .map((item) => [item, (final.inventory[item] ?? 0) - (initial.inventory[item] ?? 0)] as const)
-            .filter(([, count]) => count !== 0));
-          const failureReason = actionFailure ? "INTERACTION_FAILED" :
-            wrongToolAttempt ? "MISSING_TOOL" :
-            wrongBlockBreaks ? "INTERACTION_FAILED" :
-            !before.targetExists ? "TARGET_LOST" :
-            before.distance > 4.4 ? "TARGET_UNREACHABLE" : "TIMEOUT";
-          const result: SkillResult = {
-            status: won ? "SUCCESS" : stopping ? "INTERRUPTED" : failureReason === "TIMEOUT" ? "TIMEOUT" : "FAILURE",
-            ...(!won ? { reason: stopping ? "INTERACTION_FAILED" : failureReason } : {}),
-            state_delta: { inventory, ...(request.skill === "MINE" ? { targetRemoved: !before.targetExists } : {}) },
-            duration_ms: Date.now() - started,
-            metrics: { actions, aimErrorDegrees: before.aimErrorDegrees, wrongBlockBreaks,
-              ...(request.skill === "MINE" ? { toolCorrect } : {}) },
-          };
-          await updateObservation(member);
-          member.state.status = "active";
-          return { username: member.state.username, request, result, beforeHealth:initial.health,afterHealth:final.health,beforeFood:initial.food,afterFood:final.food };
-        }));
-        const elapsedMs=Math.max(1,performance.now()-trialStart);
-        const decisions=results.reduce((sum,row)=>sum+row.result.metrics.actions,0);
+        const trialStart = performance.now();
+        const results = await Promise.all(
+          activeMembers.map(({ member, index }) =>
+            runSkillTrial(member, index, fixture, episode),
+          ),
+        );
+        const elapsedMs = Math.max(1, performance.now() - trialStart);
+        const decisions = results.reduce(
+          (sum, row) => sum + row.result.metrics.actions,
+          0,
+        );
         const report = await bounded(trainer.endEpisode(episode));
-        const successes = results.filter(({ result }) => result.status === "SUCCESS").length;
+        const successes = results.filter(
+          ({ result }) => result.status === "SUCCESS",
+        ).length;
         const failures: Record<string, number> = {};
         for (const { result } of results)
-          if (result.reason) failures[result.reason] = (failures[result.reason] ?? 0) + 1;
-        const mining:Record<string,number|string>={trials:results.length,successes,duration:0};
-        if(fixture?.mining)for(const row of results){
-          if(!("mining" in row)||!row.mining)continue;
-          mining.duration=Number(mining.duration)+row.result.duration_ms;
-          for(const [key,value] of Object.entries(row.mining))
-            mining[key]=key!=="lesson"&&typeof value==="number"?Number(mining[key]??0)+value:String(value);
-        }
-        const travel:Record<string,number>={};
-        if(fixture?.travel)for(const row of results){
-          if(!("travel" in row)||!row.travel)continue;
-          for(const [key,v] of Object.entries(row.travel)){
-            if(key==="failure"&&typeof v==="string") travel[v]=(travel[v]??0)+1;
-            if(key!=="lesson"&&typeof v==="number")travel[key]=(travel[key]??0)+v;
+          if (result.reason)
+            failures[result.reason] = (failures[result.reason] ?? 0) + 1;
+        const mining: Record<string, number | string> = {
+          trials: results.length,
+          successes,
+          duration: 0,
+        };
+        if (fixture?.mining)
+          for (const row of results) {
+            if (!("mining" in row) || !row.mining) continue;
+            mining.duration = Number(mining.duration) + row.result.duration_ms;
+            for (const [key, value] of Object.entries(row.mining))
+              mining[key] =
+                key !== "lesson" && typeof value === "number"
+                  ? Number(mining[key] ?? 0) + value
+                  : String(value);
           }
-        }
+        const motorSkills: Record<string, number> = {};
+        if (fixture?.motorTask)
+          for (const row of results) {
+            if (!("motorSkills" in row) || !row.motorSkills) continue;
+            const { stats, failure } = row.motorSkills;
+            for (const [key, v] of Object.entries(stats))
+              motorSkills[key] = (motorSkills[key] ?? 0) + Number(v);
+            const reason =
+              failure || (row.result.status === "TIMEOUT" ? "TIMEOUT" : "");
+            if (reason) motorSkills[reason] = (motorSkills[reason] ?? 0) + 1;
+          }
+        const travel: Record<string, number> = {};
+        if (fixture?.travel)
+          for (const row of results) {
+            if (!("travel" in row) || !row.travel) continue;
+            for (const [key, v] of Object.entries(row.travel)) {
+              if (key === "failure" && typeof v === "string")
+                travel[v] = (travel[v] ?? 0) + 1;
+              if (key !== "lesson" && typeof v === "number")
+                travel[key] = (travel[key] ?? 0) + v;
+            }
+          }
         const outcome = {
-          ...(fixture?.travel?{travel:{...travel,lesson:fixture.travel.lesson}}:{}),
-          ...(fixture?.mining?{mining}:{}),
+          ...(fixture?.motorTask
+            ? {
+                motorSkills: {
+                  ...motorSkills,
+                  lesson: fixture.motorTask.lesson,
+                },
+              }
+            : {}),
+          ...(fixture?.player
+            ? {
+                player: {
+                  lesson: fixture.player.lesson,
+                  partition: fixture.player.partition,
+                  seed: fixture.player.seed,
+                  branch: fixture.player.branch,
+                },
+              }
+            : {}),
+          ...(fixture?.travel
+            ? { travel: { ...travel, lesson: fixture.travel.lesson } }
+            : {}),
+          ...(fixture?.mining ? { mining } : {}),
           trials: results.length,
           successes,
           successRate: results.length ? successes / results.length : 0,
           meanReward: activeMembers.length
-            ? activeMembers.reduce((sum, { member }) => sum + member.state.reward, 0) / activeMembers.length
+            ? activeMembers.reduce(
+                (sum, { member }) => sum + member.state.reward,
+                0,
+              ) / activeMembers.length
             : 0,
           meanDurationMs: results.length
-            ? results.reduce((sum, row) => sum + row.result.duration_ms, 0) / results.length
+            ? results.reduce((sum, row) => sum + row.result.duration_ms, 0) /
+              results.length
             : 0,
           failures,
           heldOut,
         };
         const metric: import("@mlcraft/core").Metric = {
-          kind: "interaction-trial", at: Date.now(), runId: run.id,
-          episode, reward: outcome.meanReward, stepsPerSecond: fixture?1000*decisions/elapsedMs:0,
-          tickMs: fixture?elapsedMs*results.length/Math.max(1,decisions):0, workerMemoryMb: process.memoryUsage().rss / 1024 / 1024,
+          kind: "interaction-trial",
+          at: Date.now(),
+          runId: run.id,
+          episode,
+          reward: outcome.meanReward,
+          stepsPerSecond: fixture ? (1000 * decisions) / elapsedMs : 0,
+          tickMs: fixture
+            ? (elapsedMs * results.length) / Math.max(1, decisions)
+            : 0,
+          workerMemoryMb: process.memoryUsage().rss / 1024 / 1024,
           interaction: outcome,
-          neat: {
-            generation: report.generation ?? 0, species: report.species ?? 1,
-            bestFitness: report.bestFitness ?? 0, generationBestFitness: report.generationBestFitness ?? 0,
-            population: report.population ?? trial.population,
-            bestWins: report.bestWins ?? 0, generationBestWins: report.generationBestWins ?? 0,
-            heldoutPopulationMeanReward: report.heldoutPopulationMeanReward ?? 0,
-          },
+          neat: neatMetrics(report, trial.population),
         };
         const trialLine =
           JSON.stringify({
@@ -1474,14 +1439,11 @@ async function main() {
           results
             .map((row) => JSON.stringify({ episode, heldOut, ...row }))
             .join("\n") + "\n";
-        const checkpoint = {
-          ...(await bounded(trainer.checkpoint())),
-          runId: run.id,
-          stage: spec.stage,
-          seed: spec.seed,
+        const checkpoint = episodeCheckpoint(
+          run,
           episode,
-          createdAt: new Date().toISOString(),
-        };
+          await bounded(trainer.checkpoint()),
+        );
         const evolution =
           report.generation && episode % trial.episodesPerEvolution === 0
             ? JSON.stringify({ episode, at: metric.at, ...report }) + "\n"
@@ -1492,9 +1454,8 @@ async function main() {
             results.some((row) => row.result.status === "INTERRUPTED")
           )
             break;
-          await finishCombatCommit(
-            dir,
-            await stageSkillCommit(
+          await commitTrial(
+            stageSkillCommit(
               dir,
               checkpoint,
               metric,
@@ -1502,6 +1463,7 @@ async function main() {
               resultLines,
               evolution,
             ),
+            [metric],
           );
         } else {
           await appendFile(
@@ -1513,27 +1475,19 @@ async function main() {
           await saveCheckpoint(checkpoint);
           if (evolution)
             await appendFile(resolve(dir, "evolution.jsonl"), evolution);
+          send({
+            type: "metric",
+            metric,
+            agents: members.map((member) => ({ ...member.state })),
+          });
         }
-        send({
-          type: "metric",
-          metric,
-          agents: members.map((member) => ({ ...member.state })),
-        });
-        send({ type: "progress", episode, progress: episode / spec.episodes });
+        progress(episode);
         await reportModels(true);
       }
       if (!stopping) {
         timingPhase = "finishing";
         reportTiming();
-        const checkpoint = await bounded(trainer.checkpoint());
-        await new Promise<void>((resolve, reject) => {
-          if (!process.connected)
-            return reject(new Error("Control service disconnected before completion"));
-          process.send?.(
-            { type: "done", checkpoint: { ...checkpoint, runId: run.id } },
-            (error) => error ? reject(error) : resolve(),
-          );
-        });
+        await completeTraining(await bounded(trainer.checkpoint()));
       }
       return;
     }
@@ -1593,31 +1547,12 @@ async function main() {
       tickTotal = 0;
       tickCount = 0;
     }
-    const firstEpisode =
-      spec.motorResume || spec.combatResume
-        ? Number((await bounded(trainer.checkpoint())).episode) + 1
-        : 1;
-    if (firstEpisode > 1)
-      send({
-        type: "progress",
-        episode: firstEpisode - 1,
-        progress: (firstEpisode - 1) / spec.episodes,
-      });
-    let retriedCombatEpisode = false;
-    for (
-      let episode = firstEpisode;
-      episode <= spec.episodes && !stopping;
-      episode++
-    ) {
-      if (episode > firstEpisode) await hold();
-      if (stopping) break;
+    for await (const {episode,firstEpisode,trial:combatTrial,heldOut:combatHeldOut,retry,retrying} of episodes(async first=>{
+      if(!first)await hold();
+    })) {
       const rehearsal = combatRehearsal(spec,episode);
       const combatMixed = rehearsal ?? (spec.stage === "pvp" && spec.continuous
         ? combatContinuousScenario(episode, spec.agents, spec.seed, spec.combatPopulation) : undefined);
-      const locomotionTrial = spec.locomotion ? locomotionScenario(spec.locomotion, spec.seed, episode, spec.agents) : undefined;
-      const motorMixed = spec.stage === "motor" && !spec.locomotion && spec.continuous
-        ? motorContinuousScenario(episode, spec.agents, spec.seed) : undefined;
-      const combatTrial = combatTrialPlan(episode, spec.agents, spec.combatPopulation);
       const combatEvaluation = spec.stage === "pvp" && spec.component === "evaluation";
       const combatObjective = spec.combatObjective ?? "defeat";
       const combatDefeatTraining =
@@ -1625,7 +1560,6 @@ async function main() {
       const combatDamageReward = combatDefeatTraining
         ? COMBAT_DEFEAT_TRAINING_DAMAGE_REWARD
         : COMBAT_DAMAGE_REWARD;
-      const combatHeldOut = combatEvaluation || combatTrial.scenario === 2;
       const mirror = !combatEvaluation && spec.combatDuel && combatTrial.scenario === 1 &&
         combatTrial.evolution >= (spec.combatMirroredFrom ?? Infinity);
       const combatScenarioSeed = combatEvaluation ? spec.seed + (spec.combatOpponent ? Math.ceil(episode/2) : episode) * 37 :
@@ -1641,7 +1575,7 @@ async function main() {
       const expectedCombatTargets = spec.combatDuel ? 1 :
         combatTrialArena?.blueprint.entities.reduce((sum, entity) => sum + entity.count, 0) ?? 0;
       if (combatMixed && combatHeldOut) combatTrialArena!.blueprint.spawn.z = 16;
-      activeArena = combatTrialArena ?? locomotionTrial?.arena ?? motorMixed?.arena ?? spec.arena;
+      activeArena = combatTrialArena ?? spec.arena;
       timingEpisode = episode;
       timingTick = 0;
       generationStarted = performance.now();
@@ -1653,7 +1587,7 @@ async function main() {
       send({
         type: "log",
         level: "info",
-        message: `Preparing ${spec.stage === "motor" || spec.stage === "pvp" ? "trial episode" : "generation"} ${episode}/${spec.episodes}.`,
+        message: `Preparing ${spec.stage === "pvp" ? "trial episode" : "generation"} ${episode}/${spec.episodes}.`,
       });
       await bounded(prepareStage(spec.stage, episode));
       if (episode > firstEpisode) {
@@ -1668,7 +1602,7 @@ async function main() {
       // unload. Rebuild once all clients are present before the first trial.
       if (
         activeArena?.resetEachEpisode &&
-        (episode > firstEpisode || spec.stage === "pvp" || !!spec.continuous || !!spec.locomotion)
+        (episode > firstEpisode || spec.stage === "pvp" || !!spec.continuous)
       ) {
         for (const member of members) await bounded(member.env.apply({}));
         await bounded(requestArena(undefined, activeArena), 320000);
@@ -1692,51 +1626,10 @@ async function main() {
             await bounded(members[i].env.reset!(memberSetup(i)!));
         }
       }
-      if (spec.stage === "motor")
-        for (const member of members) await bounded(member.env.apply({}));
       // Spawn placement resets every generation even when terrain is preserved.
       if (episode > 1 && activeArena && spec.stage !== "pvp")
         for (let i = 0; i < members.length; i++)
           await bounded(members[i].env.teleport!(arenaSpawn(activeArena, i)));
-      if (spec.motorTerrain) {
-        const previous = members.map((member) => member.state.position);
-        await Promise.all(
-          members.map((member) =>
-            bounded(
-              requestNaturalSpawn(
-                member.state.username,
-                spec.motorTerrain!.spreadRadius,
-              ),
-            ),
-          ),
-        );
-        await Promise.all(
-          members.map(async (member, index) => {
-            const deadline = Date.now() + 45000;
-            while (!stopping && Date.now() < deadline) {
-              const position = (
-                await bounded(
-                  Promise.resolve(member.env.observe(member.state.ticks)),
-                  5000,
-                )
-              ).position;
-              if (
-                !previous[index] ||
-                Math.hypot(
-                  position.x - previous[index]!.x,
-                  position.z - previous[index]!.z,
-                ) > 4
-              )
-                return;
-              await sleep(250);
-            }
-            if (!stopping)
-              throw new Error(
-                `${member.state.username} did not reach a natural terrain spawn`,
-              );
-          }),
-        );
-      }
       if (spec.stage === "pvp") {
         const expected = expectedCombatTargets;
         const missingOpponents = async (timeoutMs: number) => {
@@ -1781,99 +1674,20 @@ async function main() {
           await appendFile(resolve(dir, "combat-invalid-trials.jsonl"), JSON.stringify({
             episode, scenario: combatMixed?.session ?? spec.combat, failedCells: missing.map((member) => member.state.username),
           }) + "\n");
-          if (retriedCombatEpisode) throw new Error("Combat trial preparation timed out after cell recovery and a trial retry");
-          retriedCombatEpisode = true;
-          episode--;
+          if (retrying) throw new Error("Combat trial preparation timed out after cell recovery and a trial retry");
+          retry();
           continue;
         }
-        retriedCombatEpisode = false;
       }
-      const naturalTargets = spec.motorTerrain
-        ? await Promise.all(
-            members.map(async (member) => {
-              const index = Number(
-                member.state.id.slice(member.state.id.lastIndexOf(":") + 1),
-              );
-              let spawn = (
-                await bounded(
-                  Promise.resolve(member.env.observe(member.state.ticks)),
-                )
-              ).position;
-              for (let placement = 0; placement < 4; placement++) {
-                for (let attempt = 0; attempt < 24; attempt++) {
-                  const candidate = motorNaturalTarget(
-                    spawn,
-                    spec.seed,
-                    spec.motorTerrain!.worldSeed,
-                    episode,
-                    index + (placement * 24 + attempt) * spec.agents,
-                    spec.motorTerrain!.minDistance,
-                    spec.motorTerrain!.maxDistance,
-                  );
-                  try {
-                    const target = await requestNaturalTarget(
-                      member.state.username,
-                      candidate,
-                    );
-                    return { spawn, target };
-                  } catch (error) {
-                    if (
-                      !(error instanceof Error) ||
-                      !error.message.includes(
-                        "No standable surface near target",
-                      )
-                    )
-                      throw error;
-                  }
-                }
-                if (placement === 3) break;
-                const previous = spawn;
-                await requestNaturalSpawn(
-                  member.state.username,
-                  spec.motorTerrain!.spreadRadius,
-                );
-                const deadline = Date.now() + 45000;
-                while (!stopping && Date.now() < deadline) {
-                  spawn = (
-                    await bounded(
-                      Promise.resolve(member.env.observe(member.state.ticks)),
-                      5000,
-                    )
-                  ).position;
-                  if (
-                    Math.hypot(spawn.x - previous.x, spawn.z - previous.z) > 4
-                  )
-                    break;
-                  await sleep(250);
-                }
-                if (
-                  stopping ||
-                  Math.hypot(spawn.x - previous.x, spawn.z - previous.z) <= 4
-                )
-                  throw new Error(
-                    `${member.state.username} did not reach a new natural terrain spawn`,
-                  );
-                send({
-                  type: "log",
-                  level: "warn",
-                  message: `${member.state.username} moved to a new spawn because nearby targets were all unsuitable.`,
-                });
-              }
-              throw new Error(
-                `${member.state.username} found no standable target after four natural terrain spawn locations`,
-              );
-            }),
-          )
-        : undefined;
       for (const m of members) {
         if (
-          (spec.stage === "motor" || spec.stage === "pvp") &&
-          (spec.arena || spec.motorTerrain)
+          (spec.stage === "pvp") &&
+          spec.arena
         ) {
           const index = Number(
             m.state.id.slice(m.state.id.lastIndexOf(":") + 1),
           );
-          const trial = spec.stage === "pvp" ? combatTrial : motorTrialPlan(episode, spec.agents);
+          const trial = combatTrial;
           m.motorTrialActive = combatEvaluation ||
             trial.batch * spec.agents + index < trial.population;
           m.motorTrialDone = !m.motorTrialActive;
@@ -1896,37 +1710,12 @@ async function main() {
             } : undefined;
             m.combatStatusIndex = Number(m.state.id.slice(m.state.id.lastIndexOf(":") + 1));
           }
-          const natural = naturalTargets?.[index];
-          if (locomotionTrial) {
-            m.locomotionTargets = locomotionTargets(activeArena!, locomotionTrial.points, index);
-            m.locomotionTrace = newLocomotionTrace();
-            m.locomotionCompletedMs = undefined;
-            let previous = arenaSpawn(activeArena!, index);
-            m.locomotionRouteLength = m.locomotionTargets.reduce((sum, point) => {
-              const length = Math.hypot(point.x - previous.x, point.y - previous.y, point.z - previous.z);
-              previous = point; return sum + length;
-            }, 0);
-            await bounded(m.env.apply({ look: { yaw: locomotionTrial.yaw, pitch: 0 } }));
-          }
-          m.target = locomotionTrial ? m.locomotionTargets![0] :
-            spec.stage === "motor"
-              ? natural
-                ? natural.target
-                : motorTarget(
-                    activeArena!,
-                    motorMixed?.session ?? spec.motor!,
-                    index,
-                    episode,
-                    spec.continuous ? (spec.seed ^ episode) >>> 0 : spec.seed,
-                    spec.agents,
-                  )
-              : undefined;
+          m.target=undefined;
           if (spec.stage === "pvp" && combatObjective === "retreat") {
             const spawn = arenaSpawn(activeArena!, index);
             const local = activeArena!.blueprint.spawn;
             m.target = { x: spawn.x - local.x + (local.x < 9 ? 16 : 1), y: spawn.y, z: spawn.z - local.z + 16 };
           }
-          m.state.motorSpawn = natural?.spawn ?? (spec.locomotion ? arenaSpawn(activeArena!, index) : undefined);
           m.state.motorTarget = m.target;
         }
         await bounded(m.policy.reset(spec.seed + episode));
@@ -1946,7 +1735,7 @@ async function main() {
         type: "log",
         level: "info",
         message:
-          spec.stage === "motor" || spec.stage === "pvp"
+          spec.stage === "pvp"
             ? `Trial episode ${episode} ready: ${members.filter((member) => member.motorTrialActive).length} genomes are being evaluated.`
             : spec.simulation ? "Survival attempt started." : `Generation ${episode} ready: ${members.length} agents. Waiting for policy actions (placeholder policies remain idle).`,
       });
@@ -2083,7 +1872,7 @@ async function main() {
         await Promise.all(
           members.map(async (m, index) => {
             if (
-              (spec.stage === "motor" || spec.stage === "pvp") &&
+              (spec.stage === "pvp") &&
               m.motorTrialDone
             )
               return;
@@ -2094,7 +1883,7 @@ async function main() {
               5000,
             );
             if (before.health <= 0) {
-              if (spec.stage === "motor" || spec.stage === "pvp") {
+              if (spec.stage === "pvp") {
                 m.motorTrialDone = true;
                 m.state.status = "dead";
                 reportAgents();
@@ -2193,30 +1982,11 @@ async function main() {
                   : -Math.max(0, before.health - after.health) * 1.5 +
                     (combatObjective === "defend" ? 0.02
                       : retreatReached ? 20 : Math.max(-0.4, Math.min(0.4, retreatDistance(before) - retreatDistance(after))))
-                : spec.locomotion && stepTarget && m.locomotionTrace
-                  ? locomotionReward(before, after, stepTarget, m.locomotionTrace, locomotionTrial?.course === "L8")
-                  : m.target
-                  ? motorReward(
-                      before,
-                      after,
-                      m.target,
-                      m.motorSuccess,
-                      !!spec.motorTerrain,
-                    )
                   : reward(spec.stage, before, after));
-            const waypointReached = !!spec.locomotion && !!stepTarget && locomotionReached(after, stepTarget);
-            if (waypointReached) {
-              m.locomotionTrace!.waypointsReached++;
-              m.target = m.locomotionTargets![m.locomotionTrace!.waypointsReached] ?? stepTarget;
-              m.state.motorTarget = m.target;
-            }
             const reached =
               after.health > 0 &&
               (spec.stage === "pvp"
-                ? combatObjective === "defeat" ? verifiedWin : retreatReached
-                : spec.locomotion ? waypointReached && m.locomotionTrace!.waypointsReached === m.locomotionTargets!.length
-                : !!m.target &&
-                  motorReachedTarget(after, m.target, !!spec.motorTerrain));
+                ? combatObjective === "defeat" ? verifiedWin : retreatReached : false);
             m.state.reward += value;
             m.state.health = after.health;
             m.state.food = after.food;
@@ -2228,7 +1998,7 @@ async function main() {
                   observation: policyObservation(before, stepTarget, undefined, m.combatTargetId),
                   action,
                   reward: value,
-                  won: !!speedReward || ((spec.stage === "pvp" || spec.stage === "motor") && reached),
+                  won: !!speedReward || ((spec.stage === "pvp") && reached),
                   nextObservation: policyObservation(after, stepTarget, undefined, m.combatTargetId),
                   done:
                     !!speedReward || reached ||
@@ -2245,11 +2015,10 @@ async function main() {
               );
             completedSteps++;
             if (speedReward) m.state.targetReached = true;
-            if ((spec.stage === "motor" || spec.stage === "pvp") && reached) {
+            if ((spec.stage === "pvp") && reached) {
               m.motorTrialDone = true;
               m.motorSuccess = true;
               m.motorSuccessSteps = tick;
-              m.locomotionCompletedMs = trainingElapsedMs + performance.now() - began;
               m.state.targetReached = true;
               m.state.targetSteps = tick;
               await bounded(m.env.apply({}), 5000);
@@ -2259,7 +2028,7 @@ async function main() {
               await bounded(m.env.apply({}), 5000);
             }
             if (after.health <= 0) {
-              if (spec.stage === "motor" || spec.stage === "pvp") {
+              if (spec.stage === "pvp") {
                 m.motorTrialDone = true;
                 m.state.status = "dead";
                 reportAgents();
@@ -2275,7 +2044,7 @@ async function main() {
         const now = performance.now();
         timingTick = tick;
         motorAllDone =
-          (spec.stage === "motor" || spec.stage === "pvp") &&
+          (spec.stage === "pvp") &&
           members.every((member) => member.motorTrialDone);
         const generationDone =
           !!simulationClock?.splits.credits ||
@@ -2392,33 +2161,13 @@ async function main() {
           }
         }
         const report =
-          spec.component === "pipeline" || spec.stage === "motor" || combatEvaluation
+          spec.component === "pipeline" || combatEvaluation
             ? await bounded(trainer.endEpisode(episode))
             : {};
         const successful = members.filter((member) => member.motorSuccess);
         const activeTrials = members.filter(
           (member) => member.motorTrialActive,
         ).length;
-        const motorOutcome =
-          spec.stage === "motor"
-            ? {
-                trials: activeTrials,
-                successes: successful.length,
-                successRate: activeTrials
-                  ? successful.length / activeTrials
-                  : 0,
-                meanSuccessSteps: successful.length
-                  ? successful.reduce(
-                      (sum, member) => sum + (member.motorSuccessSteps ?? 0),
-                      0,
-                    ) / successful.length
-                  : null,
-                evolutionGeneration: report.generation ?? 0,
-                species: report.species ?? 1,
-                bestFitness: report.bestFitness ?? 0,
-                generationBestFitness: report.generationBestFitness ?? 0,
-              }
-            : undefined;
         const combatOutcome =
           spec.stage === "pvp"
             ? {
@@ -2501,73 +2250,8 @@ async function main() {
             : undefined;
         let motorCheckpoint: Record<string, unknown> | undefined;
         const pendingMetrics: import("@mlcraft/core").Metric[] = [];
-        if (spec.stage === "motor" || spec.stage === "pvp" && !combatEvaluation) {
+        if (spec.stage === "pvp" && !combatEvaluation) {
           motorCheckpoint = await bounded(trainer.checkpoint());
-          if (spec.stage === "motor") await saveCheckpoint({
-            ...motorCheckpoint,
-            runId: run.id,
-            stage: spec.stage,
-            seed: spec.seed,
-            episode,
-            createdAt: new Date().toISOString(),
-          });
-        }
-        if (motorOutcome) {
-          const trialMetric: import("@mlcraft/core").Metric = {
-            kind: "motor-trial",
-            at: Date.now(),
-            runId: run.id,
-            episode,
-            reward: meanAgentReward(),
-            stepsPerSecond: 0,
-            tickMs: 0,
-            workerMemoryMb: process.memoryUsage().rss / 1024 / 1024,
-            motor: {
-              trials: motorOutcome.trials,
-              successes: motorOutcome.successes,
-              successRate: motorOutcome.successRate,
-              meanSuccessSteps: motorOutcome.meanSuccessSteps,
-            },
-          };
-          send({
-            type: "metric",
-            metric: trialMetric,
-            agents: members.map((m) => ({ ...m.state })),
-          });
-          await appendFile(
-            resolve(dir, "metrics.jsonl"),
-            JSON.stringify(trialMetric) + "\n",
-          );
-          await appendFile(
-            resolve(dir, "motor-trials.jsonl"),
-            JSON.stringify({ episode, at: trialMetric.at, ...motorOutcome }) +
-              "\n",
-          );
-        }
-        if (spec.locomotion && locomotionTrial) {
-          const evaluated = members.filter((m) => m.motorTrialActive);
-          const completed = evaluated.filter((m) => m.motorSuccess);
-          const failures: Record<string, number> = {};
-          const outcomes = evaluated.map((m) => {
-            const trace = m.locomotionTrace!;
-            const reason = m.motorSuccess ? undefined : m.state.health <= 0 ? "DIED" :
-              trace.collisions > Math.max(10, timingTick / 3) ? "BLOCKED" : "TIMEOUT";
-            if (reason) failures[reason] = (failures[reason] ?? 0) + 1;
-            return { agent: m.state.username, success: !!m.motorSuccess, reason,
-              waypointsReached: trace.waypointsReached, waypointCount: m.locomotionTargets!.length,
-              pathLength: trace.pathLength, collisions: trace.collisions, falls: trace.falls, damage: trace.damage,
-              exploredCells: trace.visited.size, durationMs: m.locomotionCompletedMs ?? trainingElapsedMs,
-              pathEfficiency: m.motorSuccess ? Math.min(1, (m.locomotionRouteLength ?? 0) / Math.max(0.001, trace.pathLength)) : null };
-          });
-          const mean = (key: "pathLength" | "collisions" | "falls" | "damage" | "exploredCells") =>
-            outcomes.reduce((sum, o) => sum + o[key], 0) / Math.max(1, outcomes.length);
-          await appendFile(resolve(dir, "locomotion-trials.jsonl"), JSON.stringify({
-            episode, at: Date.now(), session: spec.locomotion, course: locomotionTrial.course, scenarioSeed: locomotionTrial.seed,
-            ...motorOutcome, heldOut: locomotionTrial.heldOut,
-            meanCompletionMs: completed.length ? completed.reduce((sum, m) => sum + (m.locomotionCompletedMs ?? 0), 0) / completed.length : null,
-            meanPathEfficiency: completed.length ? outcomes.filter((o) => o.success).reduce((sum, o) => sum + (o.pathEfficiency ?? 0), 0) / completed.length : null,
-            meanPathLength: mean("pathLength"), collisionTicks: mean("collisions"), falls: mean("falls"), damage: mean("damage"), exploredCells: mean("exploredCells"), failures, outcomes,
-          }) + "\n");
         }
         if (combatOutcome) {
           const trialMetric: import("@mlcraft/core").Metric = {
@@ -2600,10 +2284,10 @@ async function main() {
           }
         }
         if (
-          (spec.stage === "motor" || spec.stage === "pvp") &&
+          (spec.stage === "pvp") &&
           report.generation
         ) {
-          const previous = spec.stage === "pvp" ? combatTrial.evolution : motorTrialPlan(episode, spec.agents).evolution;
+          const previous = combatTrial.evolution;
           if (report.generation > previous) {
             const speciesHistory = motorCheckpoint?.speciesHistory as
               | Array<{
@@ -2622,24 +2306,7 @@ async function main() {
               tickMs: 0,
               workerMemoryMb: process.memoryUsage().rss / 1024 / 1024,
               neat: {
-                generation: report.generation,
-                species: report.species ?? 1,
-                bestFitness: report.bestFitness ?? 0,
-                population: report.population ?? Math.max(8, spec.agents),
-                generationBestFitness: report.generationBestFitness ?? 0,
-                generationMeanFitness: report.generationMeanFitness,
-                ...(spec.stage === "pvp" ? {
-                  behaviorNiches: report.behaviorNiches,
-                  behaviorPreserved: report.behaviorPreserved,
-                  overflowImmigrants: report.overflowImmigrants,
-                } : {}),
-                ...((spec.stage === "pvp" || spec.stage === "motor") ? {
-                  bestWins: report.bestWins ?? 0,
-                  generationBestWins: report.generationBestWins ?? 0,
-                } : {}),
-                ...((spec.stage === "pvp" || spec.stage === "motor")
-                  ? { heldoutPopulationMeanReward: report.heldoutPopulationMeanReward ?? 0 }
-                  : {}),
+                ...neatMetrics(report,Math.max(8,spec.agents)),
                 speciesDetails: speciesHistory?.at(-1)?.species,
               },
             };
@@ -2681,8 +2348,6 @@ async function main() {
             ...(speedClock ? { speedrun: speedClock } : {}),
             endedBy: simulationClock?.splits.credits || (spec.speedrun && speedClock?.splits.credits) ? "victory" : forceEndGeneration
               ? "manual"
-              : motorAllDone && motorOutcome?.successes === motorOutcome?.trials
-                ? "targets-reached"
                 : motorAllDone
                   ? "trials-finished"
                   : "limit",
@@ -2690,29 +2355,12 @@ async function main() {
               performance.now() - generationStarted - generationPausedMs,
             totalElapsedMs: performance.now() - started,
             report,
-            ...(motorOutcome ? { motor: motorOutcome } : {}),
             ...(combatOutcome ? { combat: combatOutcome } : {}),
-            ...(spec.motorTerrain
-              ? {
-                  terrain: {
-                    worldSeed: spec.motorTerrain.worldSeed,
-                    spreadRadius: spec.motorTerrain.spreadRadius,
-                    targets: members.map((m) => ({
-                      username: m.state.username,
-                      spawn: m.state.motorSpawn,
-                      target: m.state.motorTarget,
-                    })),
-                  },
-                }
-              : {}),
             agents: members.map((m) => m.state),
             at: Date.now(),
           }) + "\n";
         if (pendingMetrics.length) {
-          const intent = await stageCombatCommit(dir,{...motorCheckpoint,runId:run.id,stage:spec.stage,
-            seed:spec.seed,episode,createdAt:new Date().toISOString()},pendingMetrics,episodeRow);
-          await finishCombatCommit(dir,intent);
-          for (const metric of pendingMetrics) send({type:"metric",metric,agents:members.map(m=>({...m.state}))});
+          await commitTrial(stageCombatCommit(dir,episodeCheckpoint(run,episode,motorCheckpoint!),pendingMetrics,episodeRow),pendingMetrics);
         } else await appendFile(resolve(dir,"episodes.jsonl"),episodeRow);
         await reportModels(true);
         lastGenerationMs =
@@ -2728,11 +2376,11 @@ async function main() {
         timingPhase = "between";
         timingAdvancing = false;
         reportTiming();
-        send({ type: "progress", episode, progress: episode / spec.episodes });
+        progress(episode);
         send({
           type: "log",
           level: "info",
-          message: `${spec.stage === "motor" ? "Trial episode" : "Generation"} ${episode} finished after ${timingTick} steps.`,
+          message: `Generation ${episode} finished after ${timingTick} steps.`,
         });
       }
     }
@@ -2751,26 +2399,7 @@ async function main() {
       // The final combat episode was already committed with its log entries.
       if (!spec.simulation && spec.stage !== "pvp") await saveCheckpoint(checkpoint);
       await reportModels(true);
-      // The full NEAT population is stored on disk. Keep IPC completion small and
-      // wait for the send callback before the worker disconnects.
-      await new Promise<void>((resolve, reject) => {
-        if (!process.connected)
-          return reject(
-            new Error("Control service disconnected before completion"),
-          );
-        process.send?.(
-          {
-            type: "done",
-            checkpoint: {
-              kind: checkpoint.kind,
-              generation: checkpoint.generation,
-              bestFitness: checkpoint.bestFitness,
-              runId: run.id,
-            },
-          },
-          (error) => (error ? reject(error) : resolve()),
-        );
-      });
+      await completeTraining(checkpoint);
     }
   } finally {
     hierarchy?.close();

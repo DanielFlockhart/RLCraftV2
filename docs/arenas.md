@@ -43,7 +43,7 @@ Active/queued arena footprints cannot overlap. Concurrent arena and unrestricted
 
 - Interior dimensions: width/depth `3–32`, height `3–16`.
 - Up to 32 regions, 8 stocked containers and 16 mobs per cell.
-- At most 524,288 shell/interior blocks and 128 configured mobs across a run. A Phase 3A motor session uses 8,092 blocks per isolated agent, so its standard layout fits 64 agents.
+- At most 524,288 shell/interior blocks and 128 configured mobs across a run. A version 2 Phase 3A cell uses 6,460 blocks per isolated agent, so 64 agents fit the standard budget.
 - The configured `MAX_AGENTS` default is 64. It applies across active workers; Minecraft's player-slot limit and the separate Fabric rendered-client limit do not raise it.
 - Up to 100 saved blueprints. Cells use the configured agent capacity; 100 player slots do not automatically increase worker limits.
 
