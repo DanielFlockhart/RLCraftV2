@@ -1,4 +1,4 @@
-import { phaseGeneralist, type NetworkId } from "./phase3.ts";
+import { generalistIds, phaseGeneralist, type NetworkId } from "./phase3.ts";
 
 import type {
   Hazard,
@@ -57,10 +57,16 @@ export const operations = {
   eat: ["3I.2", 1, "Recover hunger"],
   escape: ["3I.1", 0, "Reach safety"],
   gate: ["3H.1", 1, "Open the gate"],
+  align: ["3A.2", 0, "Centre the camera on the ore"],
+  pickup: ["3J.1", 0, "Recover a dropped apple"],
+  milk: ["3K.1", 0, "Fill a bucket from a cow"],
+  shear: ["3K.1", 2, "Collect wool from a sheep"],
+  board: ["3L.1", 1, "Launch and board a boat"],
+  dock: ["3L.1", 3, "Return the boat to shore and dismount"],
 } as const satisfies Record<string, readonly [NetworkId, number, string]>;
 // Scenario steps still address individual tasks, but each phase has one frozen controller.
 export const curriculumTasks: NetworkId[] = [
-  ...new Set(Object.values(operations).map(row=>row[0])), "3D.1", "3D.3"
+  ...new Set([...generalistIds,...Object.values(operations).map(row=>row[0])]), "3D.3"
 ];
 export const curriculumGeneralists = [...new Set(curriculumTasks.map(phaseGeneralist))];
 export type Op = keyof typeof operations;
@@ -74,7 +80,7 @@ export type ScenarioSpec = {
 };
 export type CurriculumLesson = ScenarioSpec & {
   id: string;
-  stage: Phase9Id | Phase4Id;
+  stage: Phase9Id | Phase4Id | "phase4r";
   name: string;
   objective: string;
   networks: NetworkId[];
@@ -349,7 +355,7 @@ for (const l of lessons.filter((l) => l.stage === "phase9g")) {
   l.events = ["hostile"];
   l.networks = capabilities(l.steps, l.events);
 }
-function exercises(id: Phase4Id, name: string, rows: Exercise[]) {
+function exercises(id: Phase4Id | "phase4r", name: string, rows: Exercise[]) {
   const code = id.slice(5).toUpperCase();
   return {
     id,
@@ -395,7 +401,48 @@ export const arbitrationStages = [
   ]),
 ];
 export const arbitrationLessons = arbitrationStages.flatMap((s) => s.lessons);
-export const allLessons = [...lessons, ...arbitrationLessons];
+// Live Phase 7B scenarios use real task fixtures and the same server events
+// as the arena tests. Keep their IDs separate from qualification lessons.
+const fieldLessons = exercises("phase4r", "Skill selection in Minecraft", [
+  ["Craft planks with logs already in hand", ["planks"]],
+  ["Craft sticks from stored planks", ["sticks"]],
+  ["Centre the camera on exposed ore", ["align"]],
+  ["Recover a dropped apple", ["pickup"]],
+  ["Milk a cow for supplies", ["milk"]],
+  ["Shear a sheep for wool", ["shear"]],
+  ["Open a gate to continue travelling", ["gate"]],
+  ["Launch and board a boat", ["board"]],
+  ["Bring a boat back to shore and dismount", ["dock"]],
+  ["Escape fire while gathering wood, then craft planks", ["log", "planks"], "fire"],
+  ["Escape water and finish gathering stone", ["stone"], "water"],
+  ["Eat while mining coal and finish the deposit", ["coal"], "hunger"],
+  ["Survive an ambush and finish mining iron", ["iron"], "hostile"],
+  ["Reach the marker despite a fire", ["walk"], "fire"],
+  ["Recover air during a detour", ["detour"], "water"],
+  ["Eat before finishing the detour", ["detour"], "hunger"],
+  ["Deal with a pursuer while navigating around cover", ["detour"], "hostile"],
+  ["Escape a flooded worksite and finish making planks", ["log", "planks"], "water"],
+  ["Survive a fire and finish mining coal", ["coal"], "fire"],
+  ["Deal with hunger and an ambush while gathering stone", ["stone"], "hunger", "hostile"],
+]).lessons;
+export const allLessons = [...lessons, ...arbitrationLessons, ...fieldLessons];
+
+function scenarioGroup(name: string, ids: string[]) {
+  return { name, lessons: ids.map(id => {
+    const lesson = allLessons.find(l => l.id === id);
+    if (!lesson || lesson.blocked) throw Error("Unknown skill scenario " + id);
+    return lesson;
+  }) };
+}
+export const skillScenarioGroups = [
+  scenarioGroup("Materials and crafting", ["4R.1","9A.3","4R.2","9A.4","9D.2","9D.3","9D.4"]),
+  scenarioGroup("Tools, smelting and storage", ["9E.1","9E.2","9E.3","9E.4","9J.1","9J.2","9J.3"]),
+  scenarioGroup("Travel, memory and navigation", ["4R.3","9B.2","9B.3","9H.1","9H.2","9H.3","4R.7","4R.8","4R.9"]),
+  scenarioGroup("Food, supplies and livestock", ["4R.4","4R.5","4R.6","9F.3","9F.4","4R.12","4R.16"]),
+  scenarioGroup("Environmental emergencies", ["4R.10","4R.11","4R.14","4R.15","4R.18","4R.19","4C.5"]),
+  scenarioGroup("Threats and interrupted work", ["4R.13","4R.17","4R.20","4C.4","4C.6","4C.7","9G.3","9G.4"]),
+];
+export const skillScenarios = skillScenarioGroups.flatMap(g => g.lessons);
 export const arbitrationComponents = Object.fromEntries(
   arbitrationStages.map((s) => [
     s.id,
@@ -445,6 +492,8 @@ export type AgentComposition = {
   created: number;
 };
 export type Assignment = {
+  fineTuneSelector?: boolean;
+  selectorStage?: "7B" | "10";
   parent: string;
   lesson: string;
   difficulty: number;
@@ -453,6 +502,7 @@ export type Assignment = {
   offset: number;
 };
 export type DecisionTrace = {
+  selection?: import("./skill-selector.js").SkillPrediction;
   arbitration?: ArbitrationTrace;
   skill: Op;
   network: NetworkId;
@@ -502,6 +552,8 @@ export type EvaluationResult = {
   regression: boolean;
 };
 export type CurriculumRun = {
+  matchedSeeds?: string[];
+  fineTuneSelector?: boolean;
   version: number;
   id: string;
   created: number;
@@ -514,7 +566,10 @@ export type CurriculumRun = {
     | "blocked"
     | "failed"
     | "interrupted";
-  mode: (typeof modes)[number];
+  mode: (typeof modes)[number] | "End-to-end" | "Skill scenarios";
+  // Verified child IDs in queue order, excluding failed launch attempts.
+  rollouts?: string[];
+  selectorUpdate?: string;
   difficulty: number;
   seed: number;
   trials: number;

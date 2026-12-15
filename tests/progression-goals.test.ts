@@ -1,7 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, rm, mkdir, writeFile, readdir } from "node:fs/promises";
+import {
+  mkdtemp,
+  rm,
+  mkdir,
+  writeFile,
+  readdir,
+  readFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
@@ -87,6 +94,44 @@ test(
       for (const metric of [result.feasibility, result.expected_progress])
         assert.ok(metric != null && metric >= 0 && metric <= 1);
       assert.equal(models.review(job.id).test.groups.all.rows, 48);
+
+      // Simulate an interruption between the final epoch and publishing scores.
+      const original = join(directory, "models", job.id);
+      job.status = "failed";
+      await writeFile(join(original, "job.json"), JSON.stringify(job));
+      const resumed = models.rerun(job.id);
+      await finish(resumed);
+      const recovered = join(directory, "models", resumed.id, "output");
+      const saved = JSON.parse(
+        await readFile(join(recovered, "config.json"), "utf8"),
+      );
+      assert.equal(saved.evaluation_recovered_from, job.id);
+      assert.deepEqual(resumed.metrics, job.metrics);
+      assert.deepEqual(
+        resumed.evaluation?.splits.test,
+        job.evaluation?.splits.test,
+      );
+      for (const file of [
+        "training-state.pt",
+        "history.jsonl",
+        "checkpoint.pt",
+      ]) {
+        assert.deepEqual(
+          await readFile(join(recovered, file)),
+          await readFile(join(original, "output", file)),
+        );
+      }
+      const metaPath = join(original, "output", "dataset.json");
+      const meta = JSON.parse(await readFile(metaPath, "utf8"));
+      meta.split_hashes.train = "changed";
+      await writeFile(metaPath, JSON.stringify(meta));
+      const mismatch = models.rerun(job.id);
+      await assert.rejects(
+        finish(mismatch),
+        /Evaluation recovery dataset changed/,
+      );
+      assert.equal(mismatch.status, "failed");
+      assert.equal(mismatch.metrics.length, 0);
     } finally {
       await models.close();
       await datasets.close();

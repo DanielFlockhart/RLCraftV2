@@ -691,6 +691,13 @@ export class Scheduler {
       });
     }
   }
+  park(id: string) {
+    const child = this.workers.get(id);
+    if (this.store.getRun(id)?.status !== "running" || !child?.connected)
+      throw Error("Worker unavailable for checkpoint handoff");
+    this.update(id, { status: "pausing" });
+    child.send({ type: "park" });
+  }
   action(id: string, action: "pause" | "resume" | "cancel") {
     const run = this.store.getRun(id);
     if (!run || Boolean(run.spec.simulation) !== (this.pool === "simulation"))

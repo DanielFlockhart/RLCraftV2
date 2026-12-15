@@ -170,6 +170,21 @@ test("common input boundary strips unselected channels/fields and marks missing 
   );
 });
 
+test("selection forwards arbitration controls and retains asynchronous observations", async () => {
+  let interrupted=false;
+  const source:Environment={
+    async connect(){}, async close(){}, async apply(){},
+    async observe(){return snapshot()},
+    interrupt(){assert.equal(this,source);interrupted=true},
+    survival(){assert.equal(this,source);return {air:12,burning:false}}
+  };
+  const selected=selectedEnvironment(source,context().inputs);
+  assert.equal((await selected.observe(1)).health,snapshot().health);
+  assert.deepEqual(selected.survival?.(),{air:12,burning:false});
+  selected.interrupt!();
+  assert.ok(interrupted);
+});
+
 test("common backend boundary preserves Phase 3C target controls", async () => {
   const request = { skill: "AIM" as const, target: { block: "stone", position: { x: 8, y: -60, z: 8 } } };
   let prepared = false;

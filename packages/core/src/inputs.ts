@@ -54,6 +54,8 @@ export interface AgentInputInspection extends AgentInputFrame {
   networkInputs?: { tick: number; names: string[]; values: number[] };
 }
 export interface PolicyObservation {
+  /** Snapshot at the most recent curriculum selection. Per-tick inputs stay separate. */
+  decisionState?: import("./skill-selector.js").SkillState;
   survival?: import("./simulation.js").SurvivalIntent;
   skill?: import("./phase3.js").SkillFeedback;
   tick: number;

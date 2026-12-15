@@ -72,7 +72,7 @@ export function DatasetInspector({
       </Link>
       <div className="dataset-inspector-heading">
         <div>
-          <div className="eyebrow">PHASE 1A / DATA EXAMPLES</div>
+          <div className="eyebrow">PHASE 2A / DATA EXAMPLES</div>
           <h1>Inside the inventory.</h1>
           <p>
             Dataset {id.slice(0, 8)} ·{" "}
@@ -177,7 +177,7 @@ export function DatasetInspector({
           </div>
           <p className="world-help">
             {data.coverage.complete
-              ? "This split covers every case in the defined Phase 1A matrix."
+              ? "This split covers every case in the defined Phase 2A matrix."
               : "Some defined cases are missing. Increase this split's size or expand the dataset to complete the matrix."}{" "}
             {data.coverage.blocked_rows.toLocaleString()} examples have no
             currently valid goal.

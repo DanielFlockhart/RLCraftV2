@@ -9,7 +9,7 @@ export async function GET(_request: Request, { params }: { params: Promise<{ run
     return Response.json({ error: "Run not found." }, { status: 404 });
   }
   try {
-    const { origin, token } = dashboardControlConnection();
+    const { origin, token } = dashboardControlConnection(`runs/${runId}`);
     const response = await fetch(`${origin}/runs/${runId}/artifacts/checkpoint.json`, {
       headers: { authorization: `Bearer ${token}` },
       cache: "no-store",

@@ -15,11 +15,11 @@ Open **Training → Primitive motor skills**. A new Full Run evolves one indepen
 
 ## Running the curriculum
 
-Select a lesson to train it alone or start a Full Run there. Settings apply to the next launch. Override the generation budget for individual lessons as needed. For ongoing mixed practice, start at A01 and enable the mixed option. A failed qualification retains its checkpoint when its generation budget runs out. Continue with the saved version 2 population and a fresh budget.
+Select the starting lesson and set its initial generation budget. Reviews repeat after the budget is reached. Use **Next lesson** to transfer the population. At the final lesson, choose **Start mixed practice** for ongoing practice across the course.
 
 All genomes face the same seeded conditions in a given trial round, including partial batches. The two selection rounds and the held-out round have separate scenario sequences. When an earlier skill is available, ten scored scenarios normally include seven current exercises, two earlier ones and one weakness review. A failed review prioritises its weakest exercise. A frozen evaluation never evolves the source population.
 
-Ordinary lessons default to 80% and module examinations to 85%. Each A12–G12 panel covers the module's eleven exercises. H12 covers the eleven exercises in each of the eight modules. Qualification requires 90% overall and at least 80% in every module across the two confirmation panels. Retention compares the candidate and previous champion on matching seeds. The default maximum decline is ten percentage points. Module boundaries also revisit previously qualified exams. **Evaluate all skills** runs a separate 88-exercise frozen check and leaves qualifications unchanged.
+Ordinary lessons default to 80% and module examinations to 85%. Each A12–G12 panel covers the module's eleven exercises. H12 covers the eleven exercises in each of the eight modules. Qualification requires 90% overall and at least 80% in every module across the two confirmation panels. Retention compares the candidate and a rotating earlier champion on matching seeds. The default maximum decline is ten percentage points. Module boundaries also revisit previously qualified exams. **Evaluate all skills** runs a separate 88-exercise frozen check and leaves qualifications unchanged.
 
 ## Observations and feedback
 

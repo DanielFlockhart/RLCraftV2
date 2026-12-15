@@ -1,3 +1,10 @@
+import { exploration, routeSkill } from "./skill-router.js";
+import { phaseGeneralist } from "../../../packages/core/src/phase3.js";
+import {
+  validateSelector,
+  type SelectorModel,
+  type SelectorContext,
+} from "../../../packages/core/src/skill-selector.js";
 import { createHash } from "node:crypto";
 import { readFile, appendFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -40,7 +47,6 @@ import type {
   SkillFixture,
   SkillSession,
 } from "../../../packages/core/src/phase3.js";
-import type { SkillMinecraftEnvironment } from "../../../packages/agents/src/backends/skill-trial.js";
 import { arenaCellOrigin } from "../../../packages/core/src/arenas.js";
 
 export async function readSelector(c: AgentComposition, root: string) {
@@ -49,10 +55,11 @@ export async function readSelector(c: AgentComposition, root: string) {
   const bytes = await readFile(join(root, "arbitration", id, "model.json"));
   if (createHash("sha256").update(bytes).digest("hex") !== c.hashes.selector)
     throw Error("Selector changed");
-  const m: ArbitrationModel = JSON.parse(bytes.toString());
+  const m: ArbitrationModel | SelectorModel = JSON.parse(bytes.toString());
+  if (m.version === 2) validateSelector(m);
   if (
-    m.version !== 1 ||
-    String(m.catalogue) !== String(choices) ||
+    (m.version !== 2 &&
+      (m.version !== 1 || String(m.catalogue) !== String(choices))) ||
     Object.entries(m.hashes).some(([k, h]) => c.hashes[k] !== h)
   )
     throw Error("Incompatible selector or skill policy");
@@ -67,7 +74,7 @@ type Context = {
   spec: RunSpec;
   dir: string;
   child: string;
-  selector?: ArbitrationModel;
+  selector?: ArbitrationModel | SelectorModel;
   policy: (session: SkillSession, index: number) => Promise<Policy>;
   status: (operation?: CombatArenaOperation) => Promise<CombatArenaSnapshot>;
   observe: (
@@ -77,13 +84,16 @@ type Context = {
     id?: number,
     combat?: boolean,
   ) => PolicyObservation;
+  record?: (raw: Observation) => Promise<void>;
   report: () => void;
   stop: () => boolean;
-  inspect: (
+  inspect: ((
     raw: Observation,
     op: Op,
     f: SkillFixture,
-  ) => Promise<{ prediction?: number }>;
+  ) => Promise<SelectorContext & { prediction?: number }>) & {
+    rememberFrame?: (raw: Observation) => void;
+  };
 };
 export interface SkillExecution {
   session: SkillSession;
@@ -103,12 +113,16 @@ export async function runArbitrated({
   policy,
   status,
   observe,
+  record,
   report,
   stop,
   inspect,
 }: Context): Promise<Episode> {
-  const { state } = member,
-    env = member.env as SkillMinecraftEnvironment;
+  const { state,env } = member;
+  if(!env.interrupt||!env.survival||!env.createSkillTrial)
+    throw Error("Arbitration requires skill trials, survival state and interrupt controls");
+  const interrupt=env.interrupt.bind(env);
+  const createTrial=env.createSkillTrial.bind(env);
   const start = Date.now(),
     rules = job.composition.arbitration?.rules ?? defaults;
   const metrics: ArbitrationMetrics = {
@@ -135,6 +149,10 @@ export async function runArbitrated({
   };
   const origin = arenaCellOrigin(scenario.arena, index);
   const events = [...scenario.events!];
+  const sample =
+    job.fineTuneSelector && !job.heldOut
+      ? exploration(scenario.seed, index)
+      : undefined;
   const evidence = new Set<string>();
   let encounterStatus: CombatArenaSnapshot["cells"][number] | undefined;
   let responded = false;
@@ -151,7 +169,7 @@ export async function runArbitrated({
     controls.set(key, {
       session,
       policy: p,
-      trial: fixture ? await env.createSkillTrial(fixture, index) : undefined,
+      trial: fixture ? await createTrial(fixture, index) : undefined,
     });
   };
   const stack = new TaskStack();
@@ -170,7 +188,7 @@ export async function runArbitrated({
     pendingError: unknown,
     actionAt = 0;
   const settle = async () => {
-    env.interrupt();
+    interrupt();
     if (pending) {
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
@@ -219,13 +237,14 @@ export async function runArbitrated({
       fixture.retarget = events.includes("obstruction");
       await register("work", fixture.session, fixture);
       const work = controls.get("work")!.trial!;
-      const first = env.observe(state.ticks),
+      const first = await env.observe(state.ticks),
         before = first.inventory;
       if (op === "planks" && !before.oak_log) {
         failure = "Missing crafting materials";
         break;
       }
-      const context = await inspect(first, op, fixture);
+      let context = await inspect(first, op, fixture);
+      let decisionState: PolicyObservation["decisionState"];
       // A changed target must be rediscovered by the skill policy before it can finish.
       const trigger = job.lesson === "4C.4" ? op === "planks" : completed === 0;
       let previous = "",
@@ -273,7 +292,9 @@ export async function runArbitrated({
           } while (events.length && !nested);
           await sleep(spec.tickMs);
         }
-        const raw = env.observe(state.ticks);
+        const raw = await env.observe(state.ticks);
+        if (record) await record(raw);
+        inspect.rememberFrame?.(raw);
         const { health, food, inventory, position } = raw;
         Object.assign(state, { health, food, inventory, position });
         if (health <= 0) {
@@ -327,12 +348,58 @@ export async function runArbitrated({
           safe === rules.stableTicks,
         ]);
         if (signature !== previous || tick - lastDecision >= 5) {
+          const neural = selector?.version === 2 ? selector : undefined;
+          if (t > 0 && (neural || !job.heldOut)) {
+            context = await inspect(raw, op, fixture);
+            o.forecast = context.prediction;
+          }
           const began = performance.now();
           const decision = decide(
             o,
-            job.lesson.startsWith("4A") ? undefined : selector,
+            job.lesson.startsWith("4A") || selector?.version !== 1
+              ? undefined
+              : selector,
             rules,
           );
+          const { decisionState: snapshot, ...routing } = routeSkill(
+            neural,
+            job.composition.sources,
+            op,
+            raw,
+            context,
+            { air, burning, threat, progress: feedback.progress },
+            undefined,
+            sample?.(),
+          );
+          decisionState = snapshot;
+          if (routing.selection) {
+            // The classifier chooses a phase. Only then resolve its action variant
+            // (e.g. eat vs escape) within the available trial controllers.
+            const selected = routing.selection.selected;
+            const matches = (choice: Choice) => {
+              const exec = controls.get(choice);
+              return (
+                exec &&
+                phaseGeneralist(exec.session.network) === selected &&
+                decision.ranking.some(
+                  (row) => row.skill === choice && row.eligible,
+                )
+              );
+            };
+            const choice = matches(decision.teacher)
+              ? decision.teacher
+              : (decision.ranking.find((row) => matches(row.skill))?.skill ??
+                "wait");
+            decision.selected = decision.raw = choice;
+            decision.override = false;
+            decision.confidence =
+              routing.selection.ranking.find((r) => r.network === selected)
+                ?.probability ?? 0;
+            decision.reason =
+              choice === "wait"
+                ? "Selected skill cannot run in this state"
+                : "Neural skill selection";
+          }
           metrics.ms += performance.now() - began;
           if (decision.override) metrics.overrides++;
           let next = decision.selected;
@@ -404,6 +471,10 @@ export async function runArbitrated({
             JSON.stringify({
               ...base,
               ...context,
+              ...routing,
+              selectorTarget: controls.has(active)
+                ? phaseGeneralist(controls.get(active)!.session.network)
+                : undefined,
               network,
               skill: op,
               goal: operations[op][2],
@@ -481,7 +552,11 @@ export async function runArbitrated({
             observation.combat.objective =
               active === "flee" ? "retreat" : "defeat";
           const time = performance.now();
-          const action = await exec.policy.act({ ...observation, skill });
+          const action = await exec.policy.act({
+            ...observation,
+            decisionState,
+            skill,
+          });
           metrics.calls++;
           metrics.ms += performance.now() - time;
           if (active === "fight" || active === "flee") responded = true;
@@ -526,7 +601,7 @@ export async function runArbitrated({
     await settle();
     for (const c of controls.values()) await c.trial?.close();
   }
-  const survived = env.observe(state.ticks).health > 0;
+  const survived = (await env.observe(state.ticks)).health > 0;
   const success =
     survived &&
     !failure &&

@@ -1,7 +1,9 @@
 "use client";
+import { stageCode } from "../lib/training-stages";
+import { RetentionPanel, BatchControl } from "./neat-review-controls";
+import { skillRetention } from "../lib/retention";
 import { useState, type ReactNode } from "react";
 import type { Run } from "@mlcraft/core";
-import { motorTrialPlan } from "../../../packages/core/src/motor";
 import {
   newCourse,
   skillCourse,
@@ -51,7 +53,6 @@ export function SkillTrack(props: TrackProps) {
   const [source, setSource] = useState("");
   const [view, setView] = useState("");
   const [planId, setPlanId] = useState("");
-  const [mixed, setMixed] = useState(false);
   const [settings, update] = useState({
     population: 256,
     agents: Math.min(32, maxAgents),
@@ -100,14 +101,17 @@ export function SkillTrack(props: TrackProps) {
     }
     choose(i);
   }
-  const owner = plans.find((p) => ["running", "paused"].includes(p.status));
   const history = plans.filter((p) => p.settings.network === network);
+  const owner =
+    plans.find((p) => p.status === "running") ??
+    history.find((p) => p.status === "paused") ??
+    plans.find((p) => p.status === "paused");
   const plan =
     history.find((p) => p === owner) ??
     history.find((p) => p.id === planId) ??
     history[0];
   const planned = plan && skillCourse(plan.settings);
-  const total = plan && planned ? planned.steps.length - plan.settings.step : 0;
+  const total = planned?.steps.length ?? 0;
   const recent = runs.filter(
     (r) =>
       r.spec.skill?.network === network &&
@@ -129,7 +133,7 @@ export function SkillTrack(props: TrackProps) {
     (r) => r.spec.mode === "minecraft" && active(r.status),
   );
   const values = [
-    ["generations", "Generations per lesson", 1, 10000],
+    ["generations", "Initial generations per lesson", 1, 10000],
     ["threshold", "Promotion (%)", 1, 100],
     ...(modules.length
       ? [["examThreshold", "Examination (%)", 1, 100] as const]
@@ -149,13 +153,7 @@ export function SkillTrack(props: TrackProps) {
     !valid ||
     (!!source && !prior);
   const cannotTrain = blocked || (transfer && !trained);
-  const rounds = motorTrialPlan(
-    1,
-    Math.max(1, settings.agents),
-    settings.population,
-  ).episodesPerEvolution;
-  const singleTooLarge = limits[step] * rounds > 100000;
-  function start(mode: "run" | "single" | "evaluate", allSkills = false) {
+  function start(mode: "run" | "evaluate", allSkills = false) {
     const { threshold, examThreshold, regressionTolerance, ...base } = settings;
     if (mode === "run") setPlanId("");
     void perform(path + (mode === "run" ? "/full-runs" : ""), {
@@ -170,14 +168,11 @@ export function SkillTrack(props: TrackProps) {
             threshold: threshold / 100,
             examThreshold: examThreshold / 100,
             regressionTolerance: regressionTolerance / 100,
-            continueMixed: mixed,
           }
-        : mode === "evaluate"
-          ? {
-              evaluate: true,
-              generations: allSkills ? course.examTrials(course.final) : trials,
-            }
-          : { generations: limits[step] }),
+        : {
+            evaluate: true,
+            generations: allSkills ? course.examTrials(course.final) : trials,
+          }),
     });
   }
   const selector = (
@@ -226,52 +221,22 @@ export function SkillTrack(props: TrackProps) {
       {picker}
     </div>
   );
-  const samples = props.metrics
-    .filter((m) => m.runId === current?.id && (m.interaction || m.combat))
-    .sort((a, b) => a.at - b.at);
   const latestMetric = props.metrics.findLast(
     (m) => m.runId === latest?.id && (m.interaction || m.combat),
   );
   const result = latestMetric?.interaction ?? latestMetric?.combat;
-  const remaining =
-    plan &&
-    planned &&
-    plan.status === "running" &&
-    !plan.mixed &&
-    samples.length > 1 &&
-    current?.spec.component === "pipeline" &&
-    current.spec.skill?.planId === plan.id
-      ? (Math.max(
-          0,
-          (planned.steps
-            .slice(plan.step)
-            .reduce(
-              (sum, _, i) =>
-                sum +
-                (plan.settings.lessonGenerations?.[plan.step + i] ??
-                  plan.settings.generations),
-              0,
-            ) -
-            plan.trained) *
-            motorTrialPlan(1, plan.settings.agents, plan.settings.population)
-              .episodesPerEvolution -
-            samples.length,
-        ) *
-          (samples.at(-1)!.at - samples[0].at)) /
-        (samples.length - 1)
-      : undefined;
   const budget = owner === plan && plan ? plan.settings : settings;
   const full = panel(
     name + " Full Run",
     <>
       <p>
         {steps.length} lessons · {budget.population} genomes · {budget.agents}{" "}
-        agents per batch · {budget.generations} default generations per lesson
+        agents per batch · {budget.generations} initial generations per lesson
       </p>
       {!ready && <p role="status">Waiting for the training controller.</p>}
       {owner && owner !== plan && (
         <p role="status">
-          Another Full Run is active on {owner.settings.network.slice(0, 2)}.
+          Another Full Run is active on {stageCode(owner.settings.network.slice(0, 2))}.
         </p>
       )}
       {occupied && !current && (
@@ -300,10 +265,7 @@ export function SkillTrack(props: TrackProps) {
           />
           {!plan.mixed && (
             <p>
-              {plan.trained} /{" "}
-              {plan.settings.lessonGenerations?.[plan.step] ??
-                plan.settings.generations}{" "}
-              generations ·{" "}
+              {plan.trained} generations ·{" "}
               {Math.round(
                 100 *
                   planned.gate(
@@ -316,6 +278,80 @@ export function SkillTrack(props: TrackProps) {
             </p>
           )}
           {plan.error && <p role="alert">{plan.error}</p>}
+          {plan.status === "unqualified" && !owner && (
+            <button
+              disabled={busy || !online || !ready || occupied}
+              onClick={() =>
+                perform(path + "/full-runs/" + plan.id + "/resume")
+              }
+            >
+              Continue from checkpoint
+            </button>
+          )}
+          {owner === plan && plan.controlsVersion === 2 && (
+            <BatchControl
+              key={plan.id}
+              current={plan.settings.agents}
+              pending={plan.pendingAgents}
+              disabled={busy || !online}
+              limit={Math.min(maxAgents, plan.settings.population)}
+              apply={(agents) =>
+                perform(path + "/full-runs/" + plan.id + "/resize-batches", {
+                  agents,
+                })
+              }
+            />
+          )}
+          {owner === plan && (plan.controlsVersion === 2 || !plan.mixed) && (
+            <div className={styles.actions}>
+              {plan.controlsVersion === 2 && (
+                <button
+                  className="secondary"
+                  disabled={
+                    busy ||
+                    !online ||
+                    plan.status !== "running" ||
+                    plan.nextRequested ||
+                    plan.previousRequested ||
+                    (!plan.mixed && plan.step === 0)
+                  }
+                  onClick={() =>
+                    perform(path + "/full-runs/" + plan.id + "/previous-lesson")
+                  }
+                >
+                  Previous lesson
+                </button>
+              )}
+              {!plan.mixed && (
+                <button
+                  disabled={
+                    busy ||
+                    !online ||
+                    plan.status !== "running" ||
+                    plan.previousRequested ||
+                    plan.nextRequested
+                  }
+                  onClick={() =>
+                    perform(path + "/full-runs/" + plan.id + "/next-lesson")
+                  }
+                >
+                  {plan.step === planned.final
+                    ? "Start mixed practice"
+                    : "Next lesson"}
+                </button>
+              )}
+              <small role="status">
+                {plan.nextRequested || plan.previousRequested
+                  ? "Switching after the current training or evaluation block."
+                  : "Switching transfers the population. Skipped lessons stay unqualified."}
+              </small>
+            </div>
+          )}
+          <RetentionPanel
+            rows={skillRetention(plan, planned.steps)}
+            tolerance={plan.settings.regressionTolerance ?? defaultTolerance}
+            legacy={plan.controlsVersion !== 2}
+          />
           {owner === plan && (
             <PlanControls
               status={plan.status}
@@ -371,7 +407,7 @@ export function SkillTrack(props: TrackProps) {
       {fields}
       <div className={styles.actions}>
         <label>
-          Generation limit for {steps[step]}
+          Initial generations for {steps[step]}
           <input
             type="number"
             min={1}
@@ -383,15 +419,13 @@ export function SkillTrack(props: TrackProps) {
           />
         </label>
         <button className="secondary" onClick={() => setOverrides({})}>
-          Reset all lesson limits
+          Reset initial generations
         </button>
       </div>
       <p>
-        Up to{" "}
-        {(
-          limits.slice(step).reduce((a, b) => a + b, 0) * rounds
-        ).toLocaleString()}{" "}
-        training batches before reviews and mixed practice .
+        Training stays on the selected lesson until you choose Next lesson.
+        After the initial generations, each additional generation gets a new
+        review. On the last lesson you can switch to continuous mixed practice.
         {course.moduleGate &&
           " Final qualification requires " +
             Math.round(
@@ -415,48 +449,28 @@ export function SkillTrack(props: TrackProps) {
       <div className={styles.actions}>
         <button
           className="primary"
-          disabled={cannotTrain || (mixed && step !== 0)}
+          disabled={cannotTrain}
           onClick={() => start("run")}
-        >
-          Start Full Run
-        </button>
-        <button
-          className="secondary"
-          disabled={cannotTrain || singleTooLarge}
-          onClick={() => start("single")}
         >
           {transfer
             ? "Transfer and train"
             : prior
               ? "Continue selected lesson"
-              : "Train selected lesson"}
+              : "Start Full Run"}
         </button>
       </div>
-      {!valid && <p role="alert">Check lesson limits and training settings.</p>}
-      {singleTooLarge && (
-        <p>
-          Reduce the lesson limit to at most {Math.floor(100000 / rounds)}{" "}
-          generations for a single session.
-        </p>
+      {!valid && (
+        <p role="alert">Check initial generations and training settings.</p>
       )}
       {transfer && !trained && (
         <p>A transfer requires a completed generation on the source lesson.</p>
       )}
-      {mixed && step !== 0 && (
-        <p>Start at the first lesson or turn off mixed practice in Settings.</p>
-      )}
       <p>
         Full Run starts at the selected lesson. Up to three candidates share a
         screening panel. The leader faces two independent confirmations and a
-        retention check on the previous lesson.
+        retention check against a saved champion. Earlier lessons rotate through
+        reviews.
       </p>
-      {remaining !== undefined && (
-        <p>
-          Estimated training time at the current batch rate ·{" "}
-          {Math.ceil(remaining / 60000)} min if all remaining generations run,
-          excluding evaluations.
-        </p>
-      )}
       {plan?.revision !== undefined && (
         <p>Revision priority · {steps[plan.revision]}</p>
       )}
@@ -530,6 +544,7 @@ export function SkillTrack(props: TrackProps) {
               <a href={"/?view=training&run=" + s.runId}>
                 {s.testedStep !== undefined &&
                   planned?.steps[s.testedStep] + " · "}
+                {s.repeat && "Repeat "}
                 {s.panel} / slot {s.slot} / {s.wins} of {s.trials}
               </a>
             </p>
@@ -543,9 +558,9 @@ export function SkillTrack(props: TrackProps) {
     <>
       {fields}
       <button
-        disabled={cannotTrain || !prior || singleTooLarge}
+        disabled={cannotTrain || !prior}
         className="primary"
-        onClick={() => start("single")}
+        onClick={() => start("run")}
       >
         Continue population
       </button>
@@ -651,18 +666,9 @@ export function SkillTrack(props: TrackProps) {
           </label>
         ))}
       </TrainingFields>
-      <label style={{ display: "flex" }}>
-        <input
-          style={{ width: "auto" }}
-          type="checkbox"
-          checked={mixed}
-          onChange={(e) => setMixed(e.target.checked)}
-        />
-        Continue mixed practice after qualification
-      </label>
       {!valid && (
         <p role="alert">
-          Check lesson limits and training settings before training.
+          Check initial generations and training settings before training.
         </p>
       )}
       <p>

@@ -189,7 +189,7 @@ export class GoalModelManager {
     if (!job) throw new Error("Goal model not found");
     return job;
   }
-  start(request: unknown) {
+  start(request: unknown, evaluationFrom?: string) {
     if (this.closing) throw new Error("Control service is shutting down");
     if (this.active)
       throw new Error(
@@ -356,6 +356,7 @@ export class GoalModelManager {
         "--output-dir",
         join(this.directory, job.id, "output"),
         ...flags,
+        ...(evaluationFrom ? ["--evaluation-from", evaluationFrom] : []),
         ...(parent
           ? [
               "--parent-dir",
@@ -373,11 +374,26 @@ export class GoalModelManager {
       finish = resolve;
     });
     this.active = { job, child, done };
+    const timeout = setTimeout(() => {
+      job.error = "Training reported no progress for six hours";
+      child.kill("SIGKILL");
+    }, 6 * 3600000);
     const log = (line: string) => {
       job.logs.push(line.slice(0, 4000));
       if (job.logs.length > 100) job.logs.shift();
       try {
         const event = JSON.parse(line);
+        if (
+          [
+            "loading",
+            "baseline",
+            "epoch",
+            "training_progress",
+            "recovered",
+            "completed",
+          ].includes(event.event)
+        )
+          timeout.refresh();
         if (event.event === "loading") job.phase = `Loading ${event.split}`;
         if (event.event === "baseline") job.phase = "Training";
         if (event.event === "training_progress")
@@ -398,10 +414,6 @@ export class GoalModelManager {
     child.once("error", (error) => {
       job.error = `Could not start training with ${this.python}: ${error.message}. Check PYTHON_PATH.`;
     });
-    const timeout = setTimeout(() => {
-      job.error = "Training exceeded the six-hour limit";
-      child.kill("SIGKILL");
-    }, 6 * 3600000);
     child.once("close", (code) => {
       clearTimeout(timeout);
       if (job.status === "running") {
@@ -461,14 +473,31 @@ export class GoalModelManager {
   }
   rerun(id: string) {
     const job = this.get(id);
-    return this.start({
-      datasetId: job.datasetId,
-      parameters: job.parameters,
-      ...(job.parentId ? { parentId: job.parentId } : {}),
-      ...(job.trainingMode && job.trainingMode !== "from_scratch"
-        ? { trainingMode: job.trainingMode }
-        : {}),
-    });
+    const recover =
+      job.status === "failed" &&
+      !job.parentId &&
+      job.modelVersion.startsWith("progression-") &&
+      job.metrics.at(-1)?.epoch === job.parameters.epochs &&
+      [
+        "training-state.pt",
+        "checkpoint.pt",
+        "history.jsonl",
+        "dataset.json",
+        "config.json",
+      ].every((file) =>
+        existsSync(join(this.directory, job.id, "output", file)),
+      );
+    return this.start(
+      {
+        datasetId: job.datasetId,
+        parameters: job.parameters,
+        ...(job.parentId ? { parentId: job.parentId } : {}),
+        ...(job.trainingMode && job.trainingMode !== "from_scratch"
+          ? { trainingMode: job.trainingMode }
+          : {}),
+      },
+      recover ? job.id : undefined,
+    );
   }
   artifact(id: string, file: string) {
     const job = this.get(id);

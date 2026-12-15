@@ -1,17 +1,72 @@
-import {arbitrationComponents,curriculumComponents} from "../../../packages/core/src/curriculum";
-import {networkPhase,skillSessionName} from "../../../packages/core/src/phase3";
-import type { GoalModelJob, Metric, Run, RunStatus } from "@mlcraft/core";
+import { stageCode } from "./training-stages";
+import {
+  arbitrationComponents,
+  curriculumComponents,
+} from "../../../packages/core/src/curriculum";
+import {
+  networkPhase,
+  skillGeneralistIds,
+  skillSessionName,
+} from "../../../packages/core/src/phase3";
+import {
+  currentCourse,
+  newCourse,
+} from "../../../packages/core/src/skill-course";
+import type { SkillPlan } from "../../../packages/core/src/skill-plan";
+import type {
+  CombatChampion,
+  GoalModelJob,
+  Metric,
+  Run,
+  RunStatus,
+} from "@mlcraft/core";
 
-export const fullRunSkills = ["phase3a", "phase3b", "phase3c", "phase3d"] as const;
-export const skills = [...fullRunSkills,"phase3e","phase3f","phase3g","phase3h","phase3i","phase3j","phase3k","phase3l"] as const;
+export const fullRunSkills = [
+  "phase3a",
+  "phase3b",
+  "phase3c",
+  "phase3d",
+] as const;
+export const skills = [
+  ...fullRunSkills,
+  "phase3e",
+  "phase3f",
+  "phase3g",
+  "phase3h",
+  "phase3i",
+  "phase3j",
+  "phase3k",
+  "phase3l",
+] as const;
 export type Skill = (typeof skills)[number];
 
-import {memoryStages,type MemoryStage} from "../../../packages/core/src/planning";
-export function isMemory(id?:string): id is MemoryStage{return !!id && Object.hasOwn(memoryStages,id)}
+import {
+  memoryStages,
+  type MemoryStage,
+} from "../../../packages/core/src/planning";
+export function isWorkspaceStage(id?: string): id is MemoryStage {
+  return !!id && Object.hasOwn(memoryStages, id);
+}
 export const components = {
   ...memoryStages,
-  ...curriculumComponents, ...arbitrationComponents,
-  phase12: ["Speedrunning", "Minimise full-game completion time after consistent survival wins."],
+  ...curriculumComponents,
+  ...arbitrationComponents,
+  phase4b: [
+    "Supervised pre-training",
+    "Select a skill from goals, observed surroundings, player state, memory and plans.",
+  ],
+  phase4r: [
+    "Reinforcement learning",
+    "Refine skill selection through goal-driven Minecraft scenarios.",
+  ],
+  phase10: [
+    "End-to-end learning",
+    "Every run updates the Phase 7 selector through reinforcement learning.",
+  ],
+  phase12: [
+    "Speedrunning",
+    "Minimise full-game completion time after consistent survival wins.",
+  ],
   phase1b: [
     "State representations",
     "Encode carried items, storage and player context.",
@@ -25,16 +80,22 @@ export const components = {
     "Candidate scoring",
     "Rank parameterised goals with a shared scorer.",
   ],
-  phase2a: ["Visual encoder", "Extract visual features with a residual CNN."],
-  phase2c: ["Spatial encoder", "Encode a local voxel grid with a 3D CNN."],
+  phase2a: [
+    "Visual encoder",
+    "Learn colour, contrast and scene content from RGB frames and available masks.",
+  ],
+  phase2c: [
+    "Spatial encoder",
+    "Learn occupancy, footing, headroom, adjacent steps and hazards in a 7 × 7 × 7 grid.",
+  ],
   phase2d: ["Multimodal fusion", "Fuse available observation channels."],
   phase2e: [
     "Entity attention",
-    "Pool visible entities and relative positions.",
+    "Estimate entity types, distances and nearest movement from visible entities.",
   ],
   phase2f: [
     "Inventory embeddings",
-    "Encode items, slot indices and quantities.",
+    "Learn item quantities, tools and recipe ingredients from inventory slots.",
   ],
   phase2g: ["Temporal GRU", "Predict the next frame from recent observations."],
   phase1a: [
@@ -49,20 +110,44 @@ export const components = {
     "Semantic perception",
     "Segment mobs, terrain and resources from labelled images.",
   ],
-  phase3e: ["Crafting","Make recipe batches with personal and table grids."],
-  phase3f: ["Placement and construction","Build rows, pillars, walls and walkways."],
-  phase3g: ["Containers and smelting","Transfer stacks and process materials."],
-  phase3h: ["Item and fluid use", "Use consumables, operate gates, levers and tables, and collect or place water."],
-  phase3i: ["Survival and recovery", "Escape water and pits, avoid magma and recover hunger or health."],
-  phase3j: ["Local search and pickup", "Locate a dropped item and collect it in an isolated cell."],
-  phase3k: ["Entity interaction", "Approach cows and sheep and interact using the supplied equipment."],
-  phase3l: ["Vehicle traversal", "Launch a boat, board, dismount and return to land."],
+  phase3e: ["Crafting", "Make recipe batches with personal and table grids."],
+  phase3f: [
+    "Placement and construction",
+    "Build rows, pillars, walls and walkways.",
+  ],
+  phase3g: [
+    "Containers and smelting",
+    "Transfer stacks and process materials.",
+  ],
+  phase3h: [
+    "Item and fluid use",
+    "Use consumables, operate gates, levers and tables, and collect or place water.",
+  ],
+  phase3i: [
+    "Survival and recovery",
+    "Escape water and pits, avoid magma and recover hunger or health.",
+  ],
+  phase3j: [
+    "Local search and pickup",
+    "Locate a dropped item and collect it in an isolated cell.",
+  ],
+  phase3k: [
+    "Entity interaction",
+    "Approach cows and sheep and interact using the supplied equipment.",
+  ],
+  phase3l: [
+    "Vehicle traversal",
+    "Launch a boat, board, dismount and return to land.",
+  ],
   phase3a: [
     "Primitive motor skills",
     "Master movement, camera control and precision across 96 lessons.",
   ],
   phase3b: ["Locomotion", "Navigate routes, obstacles, gaps and water."],
-  phase3c: ["Targeting and mining", "Learn targeting, harvesting and extraction across 48 lessons."],
+  phase3c: [
+    "Targeting and mining",
+    "Learn targeting, harvesting and extraction across 48 lessons.",
+  ],
   phase3d: ["Combat", "Train one PvP generalist across combat scenarios."],
 };
 export const goalNetworks = {
@@ -98,6 +183,8 @@ export type Plan = {
   stages: {
     session: string;
     duel?: boolean;
+    continuous?: boolean;
+    champion?: CombatChampion;
     lastSuccessRate?: number;
     lastWinRate?: number;
     evaluationWinRate?: number;
@@ -105,6 +192,38 @@ export type Plan = {
 };
 
 export type SegmentationJob = {
+  generator?: "inventory" | "recordings";
+  parents?: string[];
+  freeze?: boolean;
+  width?: number;
+  window?: number;
+  size?: number;
+  completed?: number;
+  epoch?: number;
+  epochs?: number;
+  external?: boolean;
+  seed?: number;
+  duplicates?: number;
+  coverage?: Record<string, number>;
+  items?: number;
+  recipes?: number;
+  families?: Record<string, number>;
+  storage?: string;
+  worlds?: number;
+  schemaVersion?: number;
+  rgbWidth?: number;
+  qualification?: {
+    passed: boolean;
+    thresholds: Record<string, number>;
+    metrics: Record<string, number | null>;
+    support?: Record<string, number>;
+    decision_thresholds?: Record<string, number>;
+  };
+  counts?: import("../../../packages/core/src/observation-coverage").ObservationCounts;
+  profile?: string;
+  benchmark?: import("../../../packages/runtime/src/phase-evaluations").Benchmark;
+  testLoss?: number;
+  validated?: boolean;
   stage?: string;
   datasetId?: string;
   error?: string;
@@ -116,9 +235,11 @@ export type SegmentationJob = {
 };
 
 export type Progress = {
+  label?: string;
   status: RunStatus | "ready" | "offline" | "loading" | "unavailable";
   detail: string;
   metric?: { label: string; rate: number; value?: string };
+  lessons?: ReturnType<typeof fraction>;
 };
 
 export function active(status: Progress["status"]) {
@@ -128,9 +249,16 @@ export function active(status: Progress["status"]) {
 export function runStage({ spec }: Run) {
   if (spec.simulation) return undefined;
   if (spec.speedrun) return "phase12";
-  if(spec.curriculum)return spec.curriculum.lesson.startsWith("4")?("phase"+spec.curriculum.lesson.slice(0,2).toLowerCase()) as ComponentId:"phase9";
+  if (spec.curriculum?.fineTuneSelector)
+    return spec.curriculum.lesson.startsWith("4R") ||
+      spec.curriculum.selectorStage === "7B"
+      ? "phase4r"
+      : "phase10";
+  if (spec.curriculum)
+    return spec.curriculum.lesson.startsWith("4") ? "phase4r" : "phase9";
   if (spec.preview) return "phase0";
-  if (spec.skill) return spec.skill.generalist ? networkPhase(spec.skill.network) : undefined;
+  if (spec.skill)
+    return spec.skill.generalist ? networkPhase(spec.skill.network) : undefined;
   switch (spec.stage) {
     case "motor":
       return spec.locomotion ? "phase3b" : "phase3a";
@@ -142,14 +270,15 @@ export function runStage({ spec }: Run) {
 }
 
 export function sessionName({ spec }: Run) {
-  if (spec.skill) return skillSessionName(spec.skill);
+  if (spec.skill) return stageCode(skillSessionName(spec.skill));
   const session =
     spec.locomotion ?? spec.motor ?? spec.interaction ?? spec.combat;
   return spec.combatDuel && session ? `${session} duel` : session;
 }
 
 export function runName(run: Run) {
-  if (run.spec.simulation) return "Simulate · " + (run.spec.simulation.agent?.name ?? "Survival");
+  if (run.spec.simulation)
+    return "Simulate · " + (run.spec.simulation.agent?.name ?? "Survival");
   const id = runStage(run);
   const name =
     id === "phase0"
@@ -171,6 +300,61 @@ function fraction(label: string, count: number, total: number) {
   return { label, rate: count / total, value: `${count} / ${total}` };
 }
 
+export function lessonProgress(
+  id: Skill,
+  generalists: SkillPlan[] | null | undefined,
+  combat: Plan[] | null | undefined,
+) {
+  if (id === "phase3d") {
+    if (!combat) return;
+    const plan = combat.find((p) => active(p.status)) ?? combat[0];
+    const encounters = plan?.stages.filter((s) => !s.duel && !s.continuous);
+    if (!encounters?.length)
+      return { label: "Lessons qualified", rate: 0, value: "" };
+    return fraction(
+      "Lessons qualified",
+      encounters.filter((s) => s.champion).length,
+      encounters.length,
+    );
+  }
+  const network = skillGeneralistIds.find((key) => networkPhase(key) === id);
+  if (!network || !generalists) return;
+  const plans = generalists.filter(
+    (p) =>
+      p.settings.generalist &&
+      p.settings.network === network &&
+      currentCourse(p.settings),
+  );
+  const plan =
+    plans.find((p) => p.status === "running" || p.status === "paused") ??
+    plans[0];
+  // Starting partway through a course or skipping lessons doesn't qualify them.
+  return fraction(
+    "Lessons qualified",
+    plan?.champions.length ?? 0,
+    newCourse(network).steps.length,
+  );
+}
+
+export function evaluationProgress(job: GoalModelJob) {
+  if (job.status !== "running") return;
+  if (job.phase === "Loading decision diagnostics") return "Checking decisions";
+  const split = job.phase?.match(
+    /^Loading evaluation · (train|validation|test|ood_test)$/,
+  )?.[1];
+  if (split) {
+    const names: Record<string, string> = {
+      train: "training data",
+      validation: "validation data",
+      test: "test data",
+      ood_test: "unseen scenarios",
+    };
+    return "Evaluating " + names[split];
+  }
+  if (job.metrics.at(-1)?.epoch === job.parameters.epochs)
+    return "Evaluating decisions";
+}
+
 export function goalProgress(job?: GoalModelJob): Progress {
   if (!job) return { status: "ready", detail: "No model yet" };
   const epoch = job.metrics.at(-1);
@@ -179,7 +363,7 @@ export function goalProgress(job?: GoalModelJob): Progress {
   const total = job.parameters.epochs;
   return {
     status: job.status,
-    detail: `${epochs} / ${total} epochs`,
+    detail: evaluationProgress(job) ?? `${epochs} / ${total} epochs`,
     metric:
       accuracy != null
         ? { label: "Top-1 test accuracy", rate: accuracy }
@@ -277,13 +461,16 @@ export function skillProgress(
   const session = recent && run ? sessionName(run) : undefined;
   return {
     status: run && samePlan && active(run.status) ? run.status : plan.status,
-    detail: plan.status === "running" && (plan.retryRequested || plan.retryAt) && current
-      ? `Retrying ${current.session}`
-      : metric
-        ? [session, `${count} / ${total} steps`].filter(Boolean).join(" · ")
-        : current
-          ? `Step ${current.session}`
-          : "Full run",
+    detail:
+      plan.status === "running" &&
+      (plan.retryRequested || plan.retryAt) &&
+      current
+        ? `Retrying ${current.session}`
+        : metric
+          ? [session, `${count} / ${total} steps`].filter(Boolean).join(" · ")
+          : current
+            ? `Step ${current.session}`
+            : "Full run",
     metric:
       metric ?? (total ? fraction("Full run steps", count, total) : undefined),
   };

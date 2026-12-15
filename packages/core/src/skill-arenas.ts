@@ -19,6 +19,16 @@ export function skillFixture(
   agents: number,
   frozen = false,
 ): SkillFixture {
+  // Mixed practice normally cycles all lessons. Only an explicit corrective
+  // assignment may replace a scored layout, never a held-out or frozen one.
+  if (session.mixed && session.revisionStart !== undefined && session.rehearsal?.length && !frozen) {
+    const sample = skillSample(session, seed, episode, agents, frozen);
+    if (!sample.held && sample.ordinal === session.revisionStart)
+      return skillFixture(
+        { ...session, mixed: false, step: session.rehearsal[0], rehearsal: undefined },
+        seed, episode, agents, frozen,
+      );
+  }
   if(playerStage(session.network)&&(session.skillVersion===2||session.generalist&&session.skillVersion!==1)){
     if(!validLesson(session))throw Error("Invalid player lesson");
     return playerFixture(session,seed,episode,agents,frozen)

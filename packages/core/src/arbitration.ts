@@ -116,9 +116,10 @@ const dot = (a: number[], b: number[]) =>
   a.reduce((n, x, i) => n + x * b[i], 0);
 export function decide(
   o: ArbitrationObservation,
-  model?: ArbitrationModel,
+  model?: ArbitrationModel | import("./skill-selector.js").SelectorModel,
   r = defaults,
 ): ArbitrationDecision {
+  if(model?.version===2)throw Error("Use classifySkill for 12-network models");
   const environmental = o.air <= r.air || o.burning,
     hungry = o.food <= r.hunger,
     danger = environmental || o.threat;

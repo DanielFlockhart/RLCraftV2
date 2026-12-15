@@ -1,6 +1,6 @@
 # Phase 3B locomotion
 
-The main trainer uses one NEAT generalist and 48 lessons. Choose a lesson on **Full Run** to train it alone or qualify from there onwards. Settings provide the default generation limit. An override applies to the selected lesson. The estimate counts training batches before frozen reviews and optional continuous practice.
+The main trainer uses one NEAT generalist and 48 lessons. Select the starting lesson in **Full Run**. Settings and lesson overrides control initial generations. Reviews repeat until you change lessons or stop training. Choose **Start mixed practice** on the last lesson to rotate through the course.
 
 | Module | Seven exercises | Examination |
 | --- | --- | --- |
@@ -15,7 +15,7 @@ Every genome sees two training layouts and one held-out layout per generation. A
 
 ## Reviews and transfer
 
-By default a lesson requires 80% success and an exam requires 85%. A08 through E08 each test seven exercises per frozen panel. F08 tests all 42 exercises per panel. Across its two confirmation panels the candidate also needs at least 75% success in each module. Each promotion checks the previous champion on identical starts. Exams also replay previously qualified module exams, with a default maximum decline of ten percentage points. Mixed practice cycles through the 42 exercises independently for training and held-out trials.
+By default a lesson requires 80% success and an exam requires 85%. A08 through E08 each test seven exercises per frozen panel. F08 tests all 42 exercises per panel. Across its two confirmation panels the candidate also needs at least 75% success in each module. Each promotion checks a rotating earlier champion on identical starts. Exams also replay previously qualified module exams, with a default maximum decline of ten percentage points. Mixed practice cycles through the 42 exercises independently for training and held-out trials.
 
 New Phase 3B runs use `travelVersion: 2`. Previously saved generalist plans retain L0-L10 numbering. Selecting a legacy generalist checkpoint starts a population transfer when training a new lesson. Previous qualifications remain separate. The same generalist trains on terrain, swimming and precision fixtures. Legacy standalone motor populations and histories are distinct from generalist checkpoints.
 

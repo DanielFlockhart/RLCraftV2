@@ -8,7 +8,6 @@ import type {
   SkillSettings,
 } from "../../../packages/core/src/skill-plan";
 import { motorGoals } from "../../../packages/core/src/motor-lessons";
-import { motorTrialPlan } from "../../../packages/core/src/motor";
 import {
   lessonRuns,
   lessonTotals,
@@ -74,7 +73,8 @@ export function SkillLessonCards({
     const isCurrent = plan?.step === n && !plan.mixed;
     const inPlan =
       !!plan &&
-      (last ? last.spec.skill?.planId === plan.id : n >= plan.settings.step);
+      (isCurrent ||
+        (last ? last.spec.skill?.planId === plan.id : n >= plan.settings.step));
     const source = inPlan ? plan : undefined;
     const champion = source?.champions.find((c) => c.step === n);
     const { reviews, evidence: confirmed, delta } = reviewEvidence(source, n);
@@ -88,11 +88,7 @@ export function SkillLessonCards({
         source ? source.threshold : draft.threshold / 100,
         source ? source.settings.examThreshold : draft.examThreshold / 100,
       ) * 100;
-    const rounds = motorTrialPlan(
-      1,
-      options.agents,
-      options.population,
-    ).episodesPerEvolution;
+
     const stats = lessonTotals(
       segments.flatMap((r) => cache[r.id]?.data ?? []),
     );
@@ -103,7 +99,9 @@ export function SkillLessonCards({
       isCurrent &&
       (source.status === "running" || source.status === "paused");
     const status = champion
-      ? "Qualified"
+      ? active && source?.status === "running"
+        ? "Qualified, training"
+        : "Qualified"
       : source && isCurrent
         ? source.status === "running"
           ? source.phase === "train"
@@ -117,6 +115,7 @@ export function SkillLessonCards({
     const limit = options.lessonGenerations?.[n] ?? options.generations;
     const standalone = last && !source;
     const showTotals = last && !pending && !failed;
+    const initial = !standalone && !showTotals;
     return (
       <TrainingCard
         key={n}
@@ -136,22 +135,9 @@ export function SkillLessonCards({
         )}
         <div className="combat-stage-stats">
           <small>
-            {standalone
-              ? stats.points.length
-              : showTotals
-                ? stats.points.length + " / " + limit
-                : "Up to " + limit}{" "}
-            generations
+            {initial ? limit + " initial" : stats.points.length} generations
           </small>
-          {Number.isFinite(rounds) && (
-            <small>
-              {standalone
-                ? stats.batches
-                : (showTotals ? stats.batches + " / " : "") +
-                  rounds * limit}{" "}
-              trial episodes
-            </small>
-          )}
+          {!initial && <small>{stats.batches} trial episodes</small>}
           <small>
             {last?.spec.ticksPerEpisode ?? options.ticksPerEpisode} steps per
             trial
@@ -207,6 +193,7 @@ export function SkillLessonCards({
                 {scores.map((s) => (
                   <small key={s.runId}>
                     <a href={"/?view=training&run=" + s.runId}>
+                      {s.repeat && "Repeat "}
                       {panelNames[s.panel]}
                       {s.testedStep !== undefined
                         ? " · " + steps[s.testedStep]

@@ -2,7 +2,9 @@
 import { TrainingCard,PlanControls, TrainingPanel,PlanHistory,PlanProgress } from "./training-controls";
 import { useState } from "react";
 import type { CombatFullRun, CombatFullRunStage, Run } from "@mlcraft/core";
-import { combatSessions, combatMeleeSessions, combatMeleeContinuationSessions, combatCatalogAfter, combatTrialPlan, COMBAT_CATALOG_MIN_WIN_RATE, DEFAULT_DUEL_GENERATIONS } from "../../../packages/core/src/combat";
+import { RetentionPanel, BatchControl } from "./neat-review-controls";
+import { combatRetention } from "../lib/retention";
+import { combatSessions, combatMeleeSessions, combatMeleeContinuationSessions, combatCatalogAfter, combatTrialPlan, DEFAULT_DUEL_GENERATIONS } from "../../../packages/core/src/combat";
 import { NeatStageFitnessChart } from "./neat-stage-fitness";
 
 type Conditions = Pick<CombatFullRunStage, "ticksPerEpisode"> & { generations: number };
@@ -30,6 +32,7 @@ export function CombatFullRunPanel({
   runs,
   online,
   busy,perform,
+  maxAgents,
   agents,
   population,
   validBatch,
@@ -44,6 +47,7 @@ export function CombatFullRunPanel({
   runs: Run[];
   online: boolean;
   busy:boolean;perform:(path:string,body?:unknown)=>Promise<void>;
+  maxAgents: number;
   agents: number;
   population: number;
   validBatch: boolean;
@@ -149,9 +153,7 @@ export function CombatFullRunPanel({
           )}
         </div>
       )}
-      <p>{(selected ? selected.curriculum === "catalog" : draftCurriculum === "catalog")
-        ? `Mob stages train and retest until the frozen champion wins at least ${Math.round((selected?.catalogMinWinRate ?? COMBAT_CATALOG_MIN_WIN_RATE) * 100)}% of evaluation trials. Duels advance on budget, and mixed combat continues after the final numbered stage.`
-        : "The population transfers after the frozen champion meets the stage win-rate gate. The final mixed phase includes ranged encounters."}</p>
+      <p>Training stays on the current stage, including duels, until you choose Next stage or Previous stage. Reviews record champions and extend training automatically. The final stage runs mixed practice continuously.</p>
       {!selected && draftSource && <p role="status">
         Carry {population} genomes from {draftSource.spec.combat} run {draftSource.id.slice(0, 8)} into {draftSessions[0].id}.
       </p>}
@@ -200,17 +202,14 @@ export function CombatFullRunPanel({
       )}
       {selected && <PlanProgress label="Completed stages" value={selected.stageIndex} total={selected.stages.length}/>}
       {selected?.recovery && <p role="status">{selected.recovery.message} · episode {selected.recovery.episode} · {selected.recovery.runId.slice(0,8)}</p>}
-      {selected?.retention && <details open>
-        <summary>Skill retention · compared with saved champions</summary>
-        <dl className="combat-architecture-stats">
-          {Object.values(selected.retention).map(r => <div key={r.reference.session} title={r.reference.runId}>
-            <dt>{r.reference.session} · review {r.round}</dt>
-            <dd style={{color:r.practice ? "#ffb575" : undefined}}>{(100*r.delta).toFixed(1)} pp
-              {r.repeat !== undefined && ` → ${(100*r.repeat).toFixed(1)} pp`}{r.practice && " · practice queued"}</dd>
-          </div>)}
-        </dl>
-        <small>Two drops above 10 percentage points trigger extra practice during non-duel training.</small>
-      </details>}
+      {selected && currentStage && selected === active && selected.controlsVersion === 2 && (
+        <BatchControl key={selected.id} current={currentStage.agents} pending={selected.pendingAgents}
+          limit={Math.min(maxAgents, currentStage.population ?? Math.max(8, currentStage.agents))}
+          even={selected.stages.slice(selected.stageIndex).some(s => s.duel) ? currentStage.population ?? Math.max(8, currentStage.agents) : undefined}
+          disabled={busy || !online || selected.pendingStageIndex !== undefined}
+          apply={agents => perform("phase3d/full-runs/" + selected.id + "/resize-batches", { agents, defer: true })}/>
+      )}
+      {selected && <RetentionPanel rows={combatRetention(selected)} tolerance={0.1} />}
       {selected?.league && <details>
         <summary>Opponent league · {selected.league.results.length} series</summary>
         <p>Ratings start at 1500. Each series swaps seats and scores draws as half a win.</p>
@@ -229,7 +228,7 @@ export function CombatFullRunPanel({
             onClick={() => perform(`phase3d/full-runs/${selected.id}/previous-stage`, {})}>Previous stage</button>
           <button type="button" disabled={busy || selected.pendingStageIndex !== undefined || selected.stageIndex >= selected.stages.length - 1}
             onClick={() => perform(`phase3d/full-runs/${selected.id}/next-stage`, {})}>Next stage</button>
-          <small>Stage changes use the latest completed NEAT generation; earlier runs stay in the history.</small>
+          <small>Stage changes use the latest completed NEAT generation and preserve earlier runs.</small>
         </div>}
       {selected &&
         ["running", "paused", "failed"].includes(selected.status) && (
@@ -260,15 +259,15 @@ export function CombatFullRunPanel({
           return (
             <TrainingCard key={session.id+"-"+index} code={stage?.continuous?"∞":session.id}
               title={stage?.duel?"Agent duel · "+session.name+" loadout":stage?.continuous?"Mixed combat · ongoing":session.name}
-              status={!selected?"Planned":index<selected.stageIndex?"Complete":index===selected.stageIndex?selected.status:"Pending"}
+              status={!selected?"Planned":index<selected.stageIndex?(stage?.champion?"Qualified":"Previous"):index===selected.stageIndex?selected.status:"Pending"}
               active={!!selected && index===selected.stageIndex && ["running","paused"].includes(selected.status)}
-              qualified={!!selected && index<selected.stageIndex}>
+              qualified={!!stage?.champion}>
               <div className="combat-stage-stats">
                 {stage?.continuous ? (
                   <small>Changing opponents, equipment and arenas until stopped</small>
                 ) : (
                   <small>
-                    {stage?.duel && "Up to "}{generations} generations
+                    Review at {generations} generations
                     {!stage && ` · ${generations * episodesPerEvolution} trial episodes`}
                   </small>
                 )}
@@ -354,7 +353,7 @@ export function CombatFullRunPanel({
         }
       >
         {draftCurriculum === "catalog"
-          ? draftSource ? "Train remaining stages" : "Train all numbered stages"
+          ? draftSource ? "Continue from checkpoint" : "Start combat training"
           : c4Source ? "Continue melee Full Run from C4" : "Start melee Full Run"}
       </button>}
     </TrainingPanel>

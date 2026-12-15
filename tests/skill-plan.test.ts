@@ -6,6 +6,7 @@ import { join } from "node:path";
 import type { Metric, Run } from "@mlcraft/core";
 import {
   createSkillPlan,
+  nextSkillLesson,
   skillTask,
   finishTraining,
   finishPanel,
@@ -71,12 +72,46 @@ test("all networks screen retained candidates on shared starts and confirm indep
       }
       assert.equal(p.champions.length, step + 1);
       assert.equal(p.history.at(-1)?.step, step);
+      assert.equal(p.step, step);
+      if (step < 3) nextSkillLesson(p);
     }
     assert.equal(p.status, "running");
-    assert.equal(p.step, 4);
+    assert.equal(p.step, 3);
   }
 });
-test("adaptive extension respects the budget and a failed screen never qualifies", () => {
+test("every NEAT skill keeps its best qualifier and trains on until Next lesson", () => {
+  for (const network of skillGeneralistIds) {
+    const p = createSkillPlan("plan", { ...settings, network, generations: 1 }, 0.8);
+    for (const [i, rate] of [1, 0.875, 0].entries()) {
+      assert.equal(skillTask(p).generations, 1);
+      finishTraining(p, "train" + i, [0], []);
+      while (p.phase !== "train") {
+        const t = skillTask(p);
+        const trials = t.generations * t.agents;
+        assert.ok(t.panel && t.panel !== "regression" && t.panel !== "reference");
+        finishPanel(p, {
+          runId: "panel",
+          panel: t.panel,
+          slot: 0,
+          trials,
+          wins: Math.floor(rate * trials),
+        });
+      }
+      assert.equal(p.status, "running");
+      assert.equal(p.step, 0);
+      assert.equal(p.champions.length, 1);
+      assert.equal(p.champions[0].runId, "train0");
+      assert.equal(skillTask(p).sourceRunId, "train" + i);
+    }
+    nextSkillLesson(p);
+    assert.equal(p.step, 1);
+    assert.equal(skillTask(p).sourceRunId, "train2");
+    assert.equal(skillTask(p).recall?.runId, "train0");
+    assert.throws(() => nextSkillLesson(p), /training block/);
+  }
+});
+
+test("a failed screen adds a generation without qualifying or advancing", () => {
   const p = createSkillPlan("plan", settings, 0.7);
   finishTraining(p, "train", [0], [0, 0.02, 0.04]);
   assert.equal(skillTask(p).generations, 2);
@@ -97,7 +132,10 @@ test("adaptive extension respects the budget and a failed screen never qualifies
     trials: 8,
     slot: 0,
   });
-  assert.equal(p.status, "unqualified");
+  assert.equal(p.status, "running");
+  assert.equal(skillTask(p).generations, 1);
+  nextSkillLesson(p);
+  assert.equal(p.step, 1);
   assert.equal(p.champions.length, 0);
 });
 test("skill commits recover partial result lines once and reject corrupt bytes", async () => {

@@ -1,6 +1,7 @@
 "use client";
+import {secondaryPhase} from "../../../packages/core/src/training-rotation";
 import {isCurriculum} from "../../../packages/core/src/curriculum";
-import { Suspense, useEffect, useState, useCallback } from "react";
+import { Suspense, useEffect, useState, useRef, useCallback } from "react";
 import Link from "next/link";
 import dynamic from "next/dynamic";
 import { useSearchParams } from "next/navigation";
@@ -20,6 +21,8 @@ import {
 import { Badge, Chart } from "../components/telemetry";
 import { ServerDashboard } from "../components/server-dashboard";
 import { AgentSetupEditor } from "../components/agent-setup";
+import { TrainingServers, useControllerSnapshot } from "../components/training-servers";
+import { combinedSnapshot } from "../lib/training-servers";
 import { Overview } from "../components/overview";
 import { ArenaEditor } from "../components/arenas";
 import { PlaybackSetup, PlaybackControls } from "../components/playback";
@@ -34,7 +37,7 @@ import {
   TrainingStages,
   PlannedTrainingStage,
 } from "../components/training-stages";
-import { trainingStages, type TrainingStageId } from "../lib/training-stages";
+import { trainingDestination, trainingStages, type TrainingStageId } from "../lib/training-stages";
 import { InputEditor, isConnectedAgent } from "../components/inputs";
 import { AgentFleet } from "../components/agent-fleet";
 import { BackendSelector } from "../components/backends";
@@ -44,14 +47,15 @@ import { MinecraftIcon } from "../components/minecraft-icon";
 import { AgentDetails } from "../components/agent-details";
 import { AgentMinimap } from "../components/agent-minimap";
 import { SpeedrunWorkspace } from "../components/speedrun-workspace";
-import {isArbitration} from "../../../packages/core/src/curriculum";
+import {SelectorPretraining} from "../components/selector-pretraining";
+import {SelectorReinforcement} from "../components/selector-reinforcement";
 import {CurriculumWorkspace} from "../components/curriculum-workspace";
-import {PlanningWorkspace} from "../components/planning-workspace";
-import {isGoal,isPerception,isMemory} from "../lib/training-progress";
+import {PlanningWorkspace, WorkspaceNav} from "../components/planning-workspace";
+import {isGoal,isPerception,isWorkspaceStage} from "../lib/training-progress";
 import {PerceptionTraining} from "../components/perception-training";
 import { SegmentationTraining } from "../components/segmentation-training";
 
-import { trainingPhases } from "../lib/training-stages";
+import { originalPhase, trainingGroups, workspaceSection } from "../lib/training-stages";
 import type { Snapshot, RunSpec, Run, StageId } from "@mlcraft/core";
 const Simulate = dynamic(() => import("../components/simulate"), {loading: () => <p>Loading simulations…</p>});
 const DataScience = dynamic(() => import("../components/data-science"), { loading: () => <p>Loading Data Science…</p> });
@@ -78,19 +82,37 @@ function DashboardRoute({ sync }: { sync: (params: URLSearchParams) => void }) {
 }
 
 export default function Dashboard() {
-  const [data, setData] = useState<Snapshot>();
+  const primary = useControllerSnapshot("");
+  const mining = useControllerSnapshot("mining/");
+  const [miningLogs, setMiningLogs] = useState(false);
   const [view, setView] = useState<View>("overview");
-  const [online, setOnline] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [modal, setModal] = useState(false);
   const [selected, setSelected] = useState<string>("");
+  const [workspaceSession, setWorkspaceSession] = useState("");
   const [trainingStage, setTrainingStage] = useState<TrainingStageId>();
+  const [destination, setDestination] = useState<ReturnType<typeof trainingDestination>>();
+  const useMining = (view === "training" && secondaryPhase(trainingStage?.slice(5).toUpperCase() ?? "") && mining.configured !== false)
+    || (view === "server" && miningLogs);
+  const fleetView = ["overview", "agents", "architecture"].includes(view)
+    || (view === "training" && !trainingStage);
+  const data = useMining ? mining.data : fleetView
+    ? combinedSnapshot(primary.data, mining.data) : primary.data;
+  const online = !!data;
+  const serverCount = mining.configured
+    ? [primary.data, mining.data].filter(s => s?.server.status === "running").length
+    : undefined;
   const [trainingFilters, setTrainingFilters] = useState({
     roadmap: false,
     search: "",
+    section: "",
   });
-  const [completedStages, setCompletedStages] = useState<TrainingStageId[]>([]);
+  const [manualStages, setCompletedStages] = useState<TrainingStageId[]>([]);
+  const completedStages: TrainingStageId[] = manualStages.filter(id => id !== "phase10" && id !== "phase4r" && id !== "phase4b");
+  if (primary.data?.phase7aCheckpoint) completedStages.push("phase4b");
+  if (primary.data?.phase7bCheckpoint) completedStages.push("phase4r");
+  if (primary.data?.phase10Checkpoint) completedStages.push("phase10");
   const [minimapOpen, setMinimapOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [previewBackend, setPreviewBackend] = useState<"fabric" | "mineflayer">(
@@ -152,26 +174,19 @@ export default function Dashboard() {
       if (Array.isArray(savedPhases))
         setCompletedStages(
           trainingStages
-            .filter((stage) => savedPhases.includes(stage.phase))
+            .filter((stage) => savedPhases.includes(originalPhase(stage)))
             .map((stage) => stage.id),
         );
     } catch {}
   }, []);
-  const completedPhases = trainingPhases
-    .map((_, phase) => phase)
-    .filter((phase) =>
-      trainingStages
-        .filter((stage) => stage.phase === phase)
-        .every((stage) => completedStages.includes(stage.id)),
-    );
+  const completedPhases = trainingGroups.filter(({ stages }) =>
+    stages.every((stage) => completedStages.includes(stage.id)),
+  );
   function saveCompletedStages(next: TrainingStageId[]) {
     localStorage.setItem("mlcraft-training-stages", JSON.stringify(next));
     return next;
   }
-  function togglePhase(phase: number) {
-    const ids = trainingStages
-      .filter((stage) => stage.phase === phase)
-      .map((stage) => stage.id);
+  function togglePhase(ids: TrainingStageId[]) {
     setCompletedStages((current) =>
       saveCompletedStages(
         ids.every((id) => current.includes(id))
@@ -196,6 +211,7 @@ export default function Dashboard() {
   const [minecraftLogs, setMinecraftLogs] = useState(false);
   const syncRoute = useCallback((params: URLSearchParams) => {
     const requested = params.get("view");
+    setMiningLogs(params.get("server") === "3c");
     if (requested === "simulate" || (requested === "training" && params.get("stage")==="simulate")) {
       setView("simulate");
       setSelected("");
@@ -213,9 +229,9 @@ export default function Dashboard() {
     } else if (requested === "training") {
       setView(params.get("run") ? "overview" : "training");
       setSelected(params.get("run") ?? "");
-      const stage = trainingStages.find(
-        (entry) => entry.id === params.get("stage"),
-      );
+      const next = trainingDestination(params);
+      setDestination(next);
+      const stage = trainingStages.find((entry) => entry.id === next.id);
       setTrainingStage(stage?.id);
     } else {
       const destination = sections.find((section) => section.id === requested);
@@ -239,31 +255,6 @@ export default function Dashboard() {
     tickMs: 100,
     seed: 42,
   });
-  const refresh = useCallback(async (signal?: AbortSignal) => {
-    try {
-      const res = await fetch("/api/control/snapshot", { signal });
-      if (!res.ok) throw new Error((await res.json()).error);
-      setData(await res.json());
-      setOnline(true);
-    } catch (err) {
-      if ((err as Error).name !== "AbortError") setOnline(false);
-    }
-  }, []);
-  useEffect(() => {
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
-    let stopped = false;
-    async function poll() {
-      await refresh(controller.signal);
-      if (!stopped) timer = setTimeout(poll, 2000);
-    }
-    void poll();
-    return () => {
-      stopped = true;
-      controller.abort();
-      clearTimeout(timer);
-    };
-  }, [refresh]);
   useEffect(() => {
     if (!selected) {
       setDetail(undefined);
@@ -304,14 +295,14 @@ export default function Dashboard() {
     setBusy(true);
     setError("");
     try {
-      const res = await fetch(`/api/control/${path}`, {
+      const res = await fetch(`/api/control/${useMining ? "mining/" : ""}${path}`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(body),
       });
       const result = await res.json();
       if (!res.ok) throw new Error(result.error ?? "Request failed");
-      await refresh();
+      await Promise.all([primary.refresh(), mining.refresh()]);
       return result;
     } catch (err) {
       setError((err as Error).message);
@@ -339,7 +330,9 @@ export default function Dashboard() {
     data?.agents.filter((a) =>
       active.includes(runs.find((r) => r.id === a.runId)?.status ?? ""),
     ) ?? [];
-  const liveAgentCount = online ? agents.filter(isConnectedAgent).length : 0;
+  const liveAgentCount = [primary.data, mining.data].reduce((total, snapshot) =>
+    total + (snapshot?.agents.filter(a => isConnectedAgent(a) &&
+      snapshot.runs.some(r => r.id === a.runId && active.includes(r.status))).length ?? 0), 0);
   const focus = selected
     ? detail?.run.id === selected
       ? detail.run
@@ -350,7 +343,30 @@ export default function Dashboard() {
       ? detail.metrics
       : []
     : (data?.metrics.filter((m) => m.runId === focus?.id) ?? []);
+  const previousDraft = useRef<RunSpec | null>(null);
+  function closeRunDialog() {
+    setModal(false);
+    if (previousDraft.current) {
+      setSpec(previousDraft.current);
+      previousDraft.current = null;
+    }
+  }
+  function configureRecording() {
+    previousDraft.current = spec;
+    const rgb = trainingStage==="phase2a" || trainingStage==="phase2b";
+    const inputs=structuredClone(defaultInputs);
+    inputs.record=true;
+    inputs.limits.blockRadius=3;
+    for(const [key,c] of Object.entries(inputs.channels))
+      c.enabled=["self.pose","self.physics","self.vitals","self.inventory","entities.visible","world.blocks"].includes(key) || (rgb && key==="vision.rgb");
+    setSpec({stage:"movement",mode:"minecraft",component:"pipeline",agents:1,episodes:1,ticksPerEpisode:40,tickMs:150,seed:42,backend:rgb?"fabric":"mineflayer",inputs});
+    setModal(true);
+  }
   function newRun(stage?: StageId) {
+    if (!primary.data) {
+      setError("Reconnect the primary controller before starting a new experiment.");
+      return;
+    }
     setSpec((s) => ({ ...s, stage: stage ?? s.stage }));
     setModal(true);
   }
@@ -428,7 +444,7 @@ export default function Dashboard() {
               <span className="sidebar-nav-label">{item.label}</span>
               {item.id === "training" && (
                 <span className="nav-phase-count">
-                  {completedPhases.length}/{trainingPhases.length}
+                  {completedPhases.length}/{trainingGroups.length}
                 </span>
               )}
               {item.id === "agents" && (
@@ -458,7 +474,7 @@ export default function Dashboard() {
             <b>{view==="simulate"?"Simulate":sections.find((section) => section.id === view)?.label}</b>
           </div>
           <div className="top-status">
-            {serverStatus === "running" && (
+            {(serverStatus === "running" || (fleetView && !!serverCount)) && (
               <button
                 className="minimap-open"
                 onClick={() => setMinimapOpen(true)}
@@ -472,6 +488,10 @@ export default function Dashboard() {
           </div>
         </header>
         <div className="content">
+          {mining.configured && (view === "overview" || view === "server" || (view === "training" && !trainingStage)) && (
+            <TrainingServers primary={primary.data} mining={mining.data}
+              selected={view === "server" ? (useMining ? "3c" : "3d") : undefined} />
+          )}
           {view === "progress" && (
             <div className="page-heading">
               <div>
@@ -492,8 +512,8 @@ export default function Dashboard() {
           )}
           {!online && (
             <div className="notice warn">
-              Control service unavailable. Run <code>npm run dev</code> from the
-              MLCraft root. Controls become available when connected.
+              {useMining ? "Secondary training controller unavailable." :
+                "Control service unavailable. Controls become available when connected."}
             </div>
           )}
           {error && (
@@ -519,6 +539,7 @@ export default function Dashboard() {
                   <label className="phase-check">
                     <input
                       type="checkbox"
+                      disabled={trainingStage === "phase10" || selectedTrainingStage?.phase === 7}
                       checked={completedStages.includes(trainingStage)}
                       onChange={() => toggleStage(trainingStage)}
                     />
@@ -526,6 +547,7 @@ export default function Dashboard() {
                   </label>
                 </div>
               )}
+              {selectedTrainingStage && <WorkspaceNav phase={selectedTrainingStage.phase} />}
               {!trainingStage && (
                 <TrainingStages
                   runs={runs}
@@ -534,21 +556,43 @@ export default function Dashboard() {
                   filters={trainingFilters}
                   onFilter={setTrainingFilters}
                   completedStages={completedStages}
-                  completedPhases={completedPhases}
                   onTogglePhase={togglePhase}
                   onToggleStage={toggleStage}
                 />
               )}
+              {trainingStage === "phase10" && <SelectorReinforcement physical={false} online={online} />}
+              {trainingStage === "phase4b" && <SelectorPretraining online={online} />}
               {trainingStage === "phase12" && <SpeedrunWorkspace online={online} runs={runs} />}
-              {(isCurriculum(trainingStage)||isArbitration(trainingStage))&&<CurriculumWorkspace key={trainingStage} stage={trainingStage} online={online} agents={data?.agents??[]} runs={runs}/>}
-              {isMemory(trainingStage) && <PlanningWorkspace stage={trainingStage} runs={runs} agents={data?.agents??[]} online={online}/>}
+              {(isCurriculum(trainingStage) || trainingStage === "phase4r") && (
+                <CurriculumWorkspace
+                  key={[trainingStage, destination?.arena, destination?.configure, destination?.selector].join("/")}
+                  stage={trainingStage}
+                  arena={destination?.arena}
+                  configure={destination?.configure}
+                  selector={destination?.selector}
+                  online={online}
+                  agents={data?.agents ?? []}
+                  runs={runs}
+                />
+              )}
+              {isWorkspaceStage(trainingStage) && (
+                <PlanningWorkspace
+                  key={workspaceSection(trainingStage).name}
+                  stage={trainingStage}
+                  id={workspaceSession}
+                  select={setWorkspaceSession}
+                  runs={runs}
+                  agents={data?.agents ?? []}
+                  online={online}
+                />
+              )}
               {phaseGoalStage && <GoalModels key={trainingStage} stage={trainingStage} online={online} agents={data?.agents ?? []} runs={runs} />}
-              {isPerception(trainingStage) && <PerceptionTraining agents={data?.agents??[]} stage={trainingStage} key={trainingStage} online={online}/> }
+              {isPerception(trainingStage) && <PerceptionTraining configureRecording={configureRecording} agents={data?.agents??[]} stage={trainingStage} key={trainingStage} online={online}/> }
               {trainingStage === "phase2b" && (
                 <SegmentationTraining online={online} />
               )}
-              {trainingStage && selectedTrainingStage?.phase===3 && (
-                <PlayerTraining key={trainingStage} stage={trainingStage} name={selectedTrainingStage.name}
+              {trainingStage && selectedTrainingStage?.phase === 8 && (
+                <PlayerTraining key={trainingStage + String(useMining)} mining={useMining} stage={trainingStage} name={selectedTrainingStage.name}
                    runs={runs} metrics={data?.metrics??[]} online={online} act={act} maxAgents={data?.capacity.maxAgents??64}
                    agents={data?.agents??[]}/>
               )}
@@ -658,6 +702,8 @@ export default function Dashboard() {
           )}
           {view === "overview" && (
             <Overview
+              serverCount={serverCount}
+              mining={mining.data}
               data={data}
               selected={selected}
               setSelected={setSelected}
@@ -684,7 +730,7 @@ export default function Dashboard() {
                     </div>
                     <Link
                       className="secondary"
-                      href={`/?view=server&run=${focus.id}`}
+                      href={`/?view=server&run=${focus.id}${mining.configured && secondaryPhase(focus.spec.skill?.network.slice(0,2) ?? "") ? "&server=3c" : ""}`}
                     >
                       View logs <ArrowUpRight size={14} />
                     </Link>
@@ -841,6 +887,7 @@ export default function Dashboard() {
           )}
           {view === "agents" && (
             <AgentFleet
+              serverCount={serverCount}
               agents={agents}
               data={data}
               online={online}
@@ -851,6 +898,8 @@ export default function Dashboard() {
           )}
           {view === "server" && (
             <ServerDashboard
+              key={String(useMining)}
+              mining={useMining}
               data={data}
               online={online}
               busy={busy}
@@ -892,7 +941,7 @@ export default function Dashboard() {
         <div
           className="modal-backdrop"
           onClick={(e) => {
-            if (e.target === e.currentTarget && !busy) setModal(false);
+            if (e.target === e.currentTarget && !busy) closeRunDialog();
           }}
         >
           <section
@@ -901,7 +950,7 @@ export default function Dashboard() {
             aria-modal="true"
             aria-labelledby="run-title"
             onKeyDown={(e) => {
-              if (e.key === "Escape" && !busy) setModal(false);
+              if (e.key === "Escape" && !busy) closeRunDialog();
             }}
           >
             <div className="panel-heading">
@@ -909,7 +958,7 @@ export default function Dashboard() {
                 <div className="eyebrow">NEW EXPERIMENT</div>
                 <h2 id="run-title">Configure a training run</h2>
               </div>
-              <button aria-label="Close dialog" onClick={() => setModal(false)}>
+              <button aria-label="Close dialog" onClick={() => closeRunDialog()}>
                 <X size={20} />
               </button>
             </div>
@@ -918,7 +967,7 @@ export default function Dashboard() {
                 e.preventDefault();
                 const result = await act("runs", spec);
                 if (result) {
-                  setModal(false);
+                  closeRunDialog();
                   setSelected(result.id);
                   setView("overview");
                 }
@@ -1115,7 +1164,7 @@ export default function Dashboard() {
                 <button
                   type="button"
                   className="secondary"
-                  onClick={() => setModal(false)}
+                  onClick={() => closeRunDialog()}
                 >
                   Cancel
                 </button>
@@ -1132,7 +1181,7 @@ export default function Dashboard() {
         <AgentMinimap
           runs={runs}
           agents={
-            online && serverStatus === "running"
+            online && (serverStatus === "running" || (fleetView && !!serverCount))
               ? agents.filter(
                   (agent) =>
                     runs.find((run) => run.id === agent.runId)?.spec.mode ===

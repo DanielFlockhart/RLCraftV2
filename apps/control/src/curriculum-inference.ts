@@ -1,17 +1,59 @@
+import {
+  landmarks,
+  type SelectorContext,
+} from "../../../packages/core/src/skill-selector.js";
 import { arenaCellOrigin } from "../../../packages/core/src/arenas.js";
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { join } from "node:path";
+import { readFileSync } from "node:fs";
 import { config, root } from "./config.js";
-import type { AgentState, Observation } from "@mlcraft/core";
+import type { AgentInputFrame, AgentState, Observation } from "@mlcraft/core";
 import { emptyMemory, observeMemory, coord } from "./spatial-memory.js";
 import { features, generatePlans } from "./planner.js";
 import { progressionInput } from "./goal-validation.js";
 import type { Assignment, Op } from "../../../packages/core/src/curriculum.js";
 import type { SkillFixture } from "../../../packages/core/src/phase3.js";
 
+// One window per episode and agent. Retain observations between infrequent
+// routing decisions, without carrying a stale frame into the next sequence.
+export function observationWindow(size = 3) {
+  if (![1, 3, 8, 16, 32].includes(size))
+    throw Error("Unsupported observation window");
+  let frames: AgentInputFrame[] = [];
+  return (frame: AgentInputFrame) => {
+    const last = frames.at(-1);
+    if (last && frame.tick === last.tick && frame.at === last.at) return frames;
+    if (
+      last &&
+      (frame.tick <= last.tick ||
+        frame.at <= last.at ||
+        frame.at - last.at > 1000)
+    )
+      frames = [];
+    frames = [...frames, frame].slice(-size);
+    return frames;
+  };
+}
+
 export function frozenInference(job: Assignment) {
   const sources = job.composition.sources;
+  const perceptionConfig = sources.perception
+    ? JSON.parse(
+        readFileSync(
+          join(
+            config.artifactDir,
+            "perception",
+            sources.perception,
+            "output",
+            "config.json",
+          ),
+          "utf8",
+        ),
+      )
+    : undefined;
+  const historySize =
+    perceptionConfig?.stage === "2g" ? (perceptionConfig.window ?? 3) : 1;
   const child = ["goal", "perception", "memory"].some((k) => sources[k])
     ? spawn(
         config.PYTHON_PATH,
@@ -25,6 +67,9 @@ export function frozenInference(job: Assignment) {
       )
     : undefined;
   type Prediction = {
+    goals?: Record<string, number>;
+    memory?: number[];
+    perception?: number[];
     recommendation?: string;
     forecast?: { success: number; risk?: number; seconds: number };
     channels?: string[];
@@ -68,7 +113,10 @@ export function frozenInference(job: Assignment) {
         "curriculum",
         "instrumented",
       );
-      return async (raw: Observation, op: Op, f: SkillFixture) => {
+      const window = observationWindow(historySize);
+      const rememberFrame = (raw: Observation) =>
+        sources.perception && raw.inputs ? window(raw.inputs) : undefined;
+      const inspect = async (raw: Observation, op: Op, f: SkillFixture) => {
         const frame = raw.inputs;
         if (!frame) throw Error("Missing curriculum observation");
         observeMemory(m, frame, agent, episode, []);
@@ -105,17 +153,6 @@ export function frozenInference(job: Assignment) {
             recalled = f.targets.map((_, i) => ({ ...point, y: point.y + i }));
         }
         const item = f.output || f.item || "waypoint";
-        const skill =
-          (
-            {
-              "3C.3": "MINE",
-              "3E.1": "CRAFT",
-              "3G.2": "SMELT",
-              "3I.2": "USE",
-              "3G.1": "RETRIEVE",
-              "3C.1": "AIM",
-            } as Record<string, string>
-          )[f.session.network] ?? "TRAVEL";
         const objective =
           (
             {
@@ -132,7 +169,8 @@ export function frozenInference(job: Assignment) {
         );
         const vector = features(m, {
           item,
-          skill,
+          // Forecast the planner proposal without disclosing the fixture label.
+          skill: plan?.steps[0]?.skill ?? "EXPLORE",
           quantity: f.quantity,
           target: source?.id,
         });
@@ -155,7 +193,7 @@ export function frozenInference(job: Assignment) {
           const example = progressionInput(frame, agent, objective, m.goal, []);
           const payload = JSON.stringify({
             example,
-            frame: sources.perception ? frame : undefined,
+            frames: rememberFrame(raw),
             candidate: {
               features: vector,
               item,
@@ -169,9 +207,34 @@ export function frozenInference(job: Assignment) {
             child.stdin.write(payload + "\n");
           });
         }
+        const remembered: NonNullable<SelectorContext["remembered"]> = {};
+        if (p)
+          for (const l of m.map.locations) {
+            const kind = landmarks.find((k) => k === l.kind);
+            if (!kind || l.depleted || l.dimension !== m.map.dimension)
+              continue;
+            remembered[kind] = Math.min(
+              remembered[kind] ?? Infinity,
+              Math.hypot(l.x - p.x, l.y - p.y, l.z - p.z),
+            );
+          }
+        const recentPlans = m.history.slice(-8);
         m.history.push(vector);
         return {
           ...prediction,
+          planForecast: plan?.steps[0]?.prediction,
+          remembered,
+          recentPlans,
+          // These two starts share one goal. Inventory determines whether the
+          // agent first needs to acquire wood or is ready to craft.
+          selectorObjective: ["9A.3", "4R.1"].includes(job.lesson)
+            ? "planks"
+            : undefined,
+          localMap: p ? map : undefined,
+          distance:
+            p && source
+              ? Math.hypot(source.x - p.x, source.y - p.y, source.z - p.z)
+              : undefined,
           recall,
           recalled,
           position: p,
@@ -186,6 +249,7 @@ export function frozenInference(job: Assignment) {
           prediction: prediction.forecast?.success,
         };
       };
+      return Object.assign(inspect, { rememberFrame });
     },
   };
 }

@@ -189,6 +189,8 @@ export interface SkillSession {
   motorVersion?: 1 | 2;
   rehearsal?: number[];
   revisionStart?:number;
+  rebatch?: boolean;
+  diagnostics?: boolean;
   travelVersion?: 1 | 2;
   generalist?: boolean;
   mixed?: boolean;

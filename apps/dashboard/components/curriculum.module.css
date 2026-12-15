@@ -215,3 +215,29 @@
     padding-inline: 8px;
   }
 }
+
+.course {
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+.course summary {
+  color: var(--accent);
+  cursor: pointer;
+}
+.course > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  padding: 10px 0;
+  font-size: 13px;
+}
+.course small {
+  display: block;
+  margin-top: 3px;
+}
+.course span {
+  color: var(--soft);
+  font-size: 12px;
+}

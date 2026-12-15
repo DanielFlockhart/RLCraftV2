@@ -27,6 +27,12 @@ export class LocalProcessExecutor implements RunExecutor {
           DATA_DIR: config.dataDir,
           ARTIFACT_DIR: config.artifactDir,
           SERVER_DIR: this.simulationDir ?? config.serverDir,
+          // The controller may own an isolated arena on a dynamically allocated
+          // port. Its worker must use the same endpoint as the managed server.
+          MC_HOST: config.MC_HOST,
+          MC_BIND_HOST: config.MC_BIND_HOST,
+          MC_PORT: String(config.MC_PORT),
+          MC_AUTH: config.MC_AUTH,
           ...(this.simulationDir
             ? {
                 MC_HOST: "127.0.0.1",

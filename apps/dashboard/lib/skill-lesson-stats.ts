@@ -140,7 +140,7 @@ export function lessonRuns(
   if (!latest) return [];
   if (
     plan &&
-    step >= plan.settings.step &&
+    (step >= plan.settings.step || step === plan.step || selected.length > 0) &&
     (plan.status === "running" ||
       plan.status === "paused" ||
       latest.spec.skill?.planId === plan.id)

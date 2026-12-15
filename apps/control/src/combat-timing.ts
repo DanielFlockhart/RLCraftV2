@@ -14,7 +14,7 @@ export function parseCombatArenaSnapshot(payload: string): CombatArenaSnapshot {
 
 type TimingSample = Exclude<keyof CombatTrialTiming, "mode" | "protocol" | "decisions" | "simulationTicks" | "lateSteps">;
 
-function distribution(values: number[]): CombatTimingDistribution {
+export function distribution(values: number[]): CombatTimingDistribution {
   const sorted = [...values].sort((a, b) => a - b);
   return {
     count: sorted.length,

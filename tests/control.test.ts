@@ -1000,7 +1000,7 @@ test("the full catalog admits all 72 entries including the final mixed stage", a
     assert.equal(spec.combatFullRunStage,index);
   }
 });
-test("ordered combat retries a failed evaluation, respects a saved 70% gate, and enters ongoing mixed combat", async () => {
+test("ordered combat retries failures and advances past qualified stages and duels only on request", async () => {
   const planId = "00000000-0000-4000-8000-000000000181";
   const mobId = "00000000-0000-4000-8000-000000000182";
   const evaluationId = "00000000-0000-4000-8000-000000000183";
@@ -1020,14 +1020,14 @@ test("ordered combat retries a failed evaluation, respects a saved 70% gate, and
   for (const id of [mobId,continuedId,duelId]) {
     const dir = join(process.env.ARTIFACT_DIR!,id);
     await mkdir(dir,{recursive:true});
-    await writeFile(join(dir,"checkpoint.json"),JSON.stringify({resumeState:{hasChampion:true,diversity:{finalistSlots:[0]}}}));
+    await writeFile(join(dir,"checkpoint.json"),JSON.stringify({kind:"neat-rl", generation:1, population:Array(8).fill({}), resumeState:{hasChampion:true,diversity:{finalistSlots:[0]}}}));
   }
   const stage = { session: "C1", agents: 4, population: 8, episodes: 6, ticksPerEpisode: 120, tickMs: 100, seed: 42 } as const;
   store.saveCombatFullRun({
     id: planId, curriculum: "catalog", catalogMinWinRate: 0.7, status: "running", stageIndex: 0, createdAt, updatedAt: createdAt,
     stages: [
       { ...stage, runIds: [mobId], startEpisode: 0, evaluationRunId: evaluationId },
-      { ...stage, duel: true, runIds: [duelId], startEpisode: 12 },
+      { ...stage, duel: true, runIds: [] },
     ],
   });
   async function saveEvaluation(id:string, source:string, round:number,
@@ -1065,6 +1065,15 @@ test("ordered combat retries a failed evaluation, respects a saved 70% gate, and
   assert.equal(retry.status, "running");
   assert.equal(retry.stageIndex, 0);
   assert.ok(retry.retryAt! > Date.now());
+  const resize = (agents: number) =>
+    post(`/phase3d/full-runs/${planId}/resize-batches`, { agents, defer: true });
+  assert.equal((await resize(3)).statusCode, 400);
+  const pending = await resize(2);
+  assert.equal(pending.statusCode, 200, pending.body);
+  assert.equal(pending.json().pendingAgents, 2);
+  assert.equal(pending.json().stages[0].agents, 4);
+  assert.equal(store.getRun(mobId)?.spec.agents, 4);
+  assert.equal((await resize(4)).json().pendingAgents, undefined);
   const evaluation = store.getRun(evaluationId)!;
   store.saveRun({ ...evaluation, status: "completed" });
   store.saveCombatFullRun({ ...retry, retryAt: Date.now() - 1 });
@@ -1086,6 +1095,19 @@ test("ordered combat retries a failed evaluation, respects a saved 70% gate, and
   await saveEvaluation("00000000-0000-4000-8000-000000000193",continuedId,3,"repeatReference",13);
   await saveEvaluation("00000000-0000-4000-8000-000000000194",duelId,3,"repeatRegression",9);
   await saveEvaluation("00000000-0000-4000-8000-000000000195",duelId,3,"league",4);
+  const qualified = await waitForPlan((p) => p.stages[0].episodes === 18);
+  assert.equal(qualified.stageIndex, 0);
+  assert.equal(qualified.stages[0].champion?.runId, continuedId);
+  const next = () => post(`/phase3d/full-runs/${planId}/next-stage`);
+  assert.equal((await next()).statusCode, 200);
+  const duel = await waitForPlan((p) => p.stageIndex === 1);
+  duel.stages[1].startEpisode = 12;
+  duel.stages[1].runIds.push(duelId);
+  duel.navigationSourceRunId = undefined;
+  store.saveCombatFullRun(duel);
+  const reviewed = await waitForPlan((p) => p.stages[1].episodes === 12);
+  assert.equal(reviewed.stageIndex, 1);
+  assert.equal((await next()).statusCode, 200);
   const mixed = await waitForPlan((plan) => plan.stageIndex === 2);
   assert.equal(mixed.retention?.C1?.practice,true);
   assert.equal(mixed.league?.results[0].change,8);

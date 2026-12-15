@@ -26,6 +26,8 @@ export function selectedEnvironment(
         }
       : {}),
     ...(environment.createSurvivalPolicy ? {createSurvivalPolicy: environment.createSurvivalPolicy.bind(environment)} : {}),
+    ...(environment.interrupt ? { interrupt: environment.interrupt.bind(environment) } : {}),
+    ...(environment.survival ? { survival: environment.survival.bind(environment) } : {}),
     ...(environment.createSkillTrial ? {createSkillTrial: environment.createSkillTrial.bind(environment)} : {}),
     ...(environment.executeSkill
       ? { executeSkill: (request: Parameters<NonNullable<Environment["executeSkill"]>>[0]) => environment.executeSkill!(request) }

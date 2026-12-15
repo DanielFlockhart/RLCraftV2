@@ -38,7 +38,14 @@ public final class AgentClient implements ClientModInitializer {
     private boolean configured, digging, respawnRequested, soundMuted;
     private float unmutedMasterVolume;
     private long lastAction, lastCapture, frameSequence, inputSequence;
-    private JsonObject latestFrame;
+    private JsonObject latestFrame, latestMask;
+    private boolean selected(String id) {
+        return profile.has("channels") && profile.getAsJsonObject("channels").has(id)
+            && profile.getAsJsonObject("channels").getAsJsonObject(id).get("enabled").getAsBoolean();
+    }
+    public boolean collectingLabels() {
+        return configured && profile.has("record") && profile.get("record").getAsBoolean() && selected("vision.rgb");
+    }
     private final ProgressTracker progress = new ProgressTracker();
     private final Map<String, JsonObject> cached = new HashMap<>();
     private JsonObject profile = new JsonObject();
@@ -75,7 +82,7 @@ public final class AgentClient implements ClientModInitializer {
                                 try { result.complete(handle(request.get("method").getAsString(), request.getAsJsonObject("params"))); }
                                 catch (Throwable error) { result.completeExceptionally(error); }
                             });
-                            reply.add("result", result.get(10, TimeUnit.SECONDS));
+                            reply.add("result", result.get("boot".equals(request.get("method").getAsString()) ? 60 : 10, TimeUnit.SECONDS));
                         } catch (Exception error) { reply.addProperty("error", Objects.toString(error.getCause() != null ? error.getCause().getMessage() : error.getMessage(), "Client RPC failed")); }
                         writer.write(GSON.toJson(reply)); writer.write('\n'); writer.flush();
                     }
@@ -194,7 +201,7 @@ public final class AgentClient implements ClientModInitializer {
     private void configure(MinecraftClient c) {
         c.options.pauseOnLostFocus = false; c.options.enableVsync = false;
         c.options.maxFps = Math.max(20, integer("fps", 10)); c.options.viewDistance = integer("viewDistance", 4);
-        c.options.hudHidden = !bool("showHud", true); c.options.fov = 90;
+        c.options.hudHidden = collectingLabels() || !bool("showHud", true); c.options.fov = 90;
         c.options.chatVisibility = ChatVisibility.HIDDEN;
         c.getTutorialManager().setStep(TutorialStep.NONE);
         unmutedMasterVolume = c.options.getSoundVolume(SoundCategory.MASTER);
@@ -251,6 +258,7 @@ public final class AgentClient implements ClientModInitializer {
             JsonObject frame = new JsonObject(); frame.addProperty("kind", "rgb"); frame.addProperty("encoding", "rgb8");
             frame.addProperty("sequence", ++frameSequence); frame.addProperty("capturedAt", now); frame.addProperty("width", width); frame.addProperty("height", height);
             frame.addProperty("data", Base64.getEncoder().encodeToString(rgb)); latestFrame = frame; renderError = "";
+            latestMask = collectingLabels() ? SceneLabels.mask(c,frameSequence,now) : null;
         } catch (Exception error) { latestFrame = null; renderError = Objects.toString(error.getMessage(), "Framebuffer capture failed"); }
     }
     private JsonObject sample(JsonElement data, String source, long now) {
@@ -276,6 +284,8 @@ public final class AgentClient implements ClientModInitializer {
         JsonObject experience = new JsonObject(); experience.addProperty("level", c.player.experienceLevel); experience.addProperty("progress", c.player.experienceProgress); experience.addProperty("points", c.player.totalExperience); values.add("self.experience", experience);
         JsonObject controlState=new JsonObject();for(String key:List.of("forward","back","left","right","jump","sprint","sneak"))controlState.addProperty(key,pressed(key));values.add("self.controls",controlState);
         if (latestFrame != null && now - latestFrame.get("capturedAt").getAsLong() <= 2000) { JsonObject frame = new JsonObject(); frame.add("frame", latestFrame.deepCopy()); values.add("vision.rgb", frame); }
+        if (selected("world.blocks")) values.add("world.blocks",SceneLabels.blocks(c,Math.min(3,profile.getAsJsonObject("limits").get("blockRadius").getAsInt())));
+        if (selected("entities.visible")) values.add("entities.visible",SceneLabels.entities(c,profile.getAsJsonObject("limits").get("entities").getAsInt()));
         JsonObject frame = new JsonObject(), channels = new JsonObject();
         for (Map.Entry<String, JsonElement> entry : profile.getAsJsonObject("channels").entrySet()) {
             JsonObject selection = entry.getValue().getAsJsonObject(); if (!selection.get("enabled").getAsBoolean()) continue;
@@ -288,7 +298,13 @@ public final class AgentClient implements ClientModInitializer {
         }
         frame.addProperty("schemaVersion", 1); frame.addProperty("at", now); frame.addProperty("tick", tick); frame.addProperty("sequence", ++inputSequence); frame.add("channels", channels);
         JsonObject diagnostics = new JsonObject(); diagnostics.addProperty("droppedEvents", 0); diagnostics.addProperty("droppedBytes", 0); diagnostics.addProperty("eventBytes", 0); frame.add("diagnostics", diagnostics); observation.add("inputs", frame);
-        JsonObject reply = new JsonObject(); reply.add("observation", observation); reply.add("progress", progress.drain()); return reply;
+        JsonObject reply = new JsonObject(); reply.add("observation", observation); reply.add("progress", progress.drain());
+        if(latestMask!=null && channels.has("vision.rgb")){
+            JsonObject sample=channels.getAsJsonObject("vision.rgb");
+            if(sample.has("data") && sample.getAsJsonObject("data").getAsJsonObject("frame").get("sequence").getAsLong()==latestMask.get("sequence").getAsLong())
+                reply.add("annotation",latestMask.deepCopy());
+        }
+        return reply;
     }
     public static JsonObject vector(double x, double y, double z) { JsonObject v = new JsonObject(); v.addProperty("x", x); v.addProperty("y", y); v.addProperty("z", z); return v; }
     private static JsonElement item(ItemStack stack,int slot) {if(stack.isEmpty())return JsonNull.INSTANCE;JsonObject item=new JsonObject();item.addProperty("slot",slot);item.addProperty("name",Registry.ITEM.getId(stack.getItem()).getPath());item.addProperty("count",stack.getCount());item.addProperty("damage",stack.getDamage());if(stack.hasNbt())item.addProperty("nbt",stack.getNbt().toString());return item;}

@@ -1546,6 +1546,12 @@ td small {
   margin-right: 16px;
   color: #a8e4bb;
 }
+@media (max-width: 560px) {
+  .topbar .avatar, .topbar .breadcrumbs > svg { display: none; }
+  .topbar .breadcrumbs { font-size: 0; gap: 0; }
+  .topbar .breadcrumbs b { font-size: 11px; }
+  .topbar .minimap-open { margin-right: 5px; }
+}
 .planned-stage {
   padding: 24px;
 }

@@ -23,6 +23,20 @@ export function motorTrialPlan(episode: number, agents: number, population = Mat
   };
 }
 
+// A batch change is a change of episode numbering, never a transfer.
+// Restrict it to a generation boundary so no scored genome is replayed.
+export function skillRebatchEpisode(checkpoint: {
+  episode: number; generation: number; agents: number; population: unknown[];
+}, agents: number, population: number) {
+  if (!Number.isSafeInteger(agents) || agents < 1 || agents > population ||
+      !Number.isSafeInteger(checkpoint.agents) || checkpoint.agents < 1 ||
+      checkpoint.agents > population || checkpoint.population?.length !== population ||
+      !Number.isSafeInteger(checkpoint.generation) || checkpoint.generation < 1 ||
+      checkpoint.episode !== checkpoint.generation * motorTrialPlan(1, checkpoint.agents, population).episodesPerEvolution)
+    throw Error("Batch changes require a complete generation and the same population");
+  return checkpoint.generation * motorTrialPlan(1, agents, population).episodesPerEvolution;
+}
+
 // Population assignment and the worker must agree on every batch boundary.
 export function playerTrialPlan(spec:import("./index.js").RunSpec,episode:number) {
   return motorTrialPlan(episode,spec.agents,spec.stage==="pvp"?spec.combatPopulation:spec.skill?.population);

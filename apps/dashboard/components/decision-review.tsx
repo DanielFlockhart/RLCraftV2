@@ -1,4 +1,5 @@
 "use client";
+import { stageCode } from "../lib/training-stages";
 import { useEffect, useState } from "react";
 import type {
   AgentState,
@@ -368,7 +369,7 @@ export function DecisionReview({
                 <option value="">No comparison</option>
                 {models.map((m) => (
                   <option key={m.id} value={m.id}>
-                    {m.stageId} · {m.id.slice(0, 8)}{" "}
+                    {stageCode(m.stageId ?? "phase1a")} · {m.id.slice(0, 8)}{" "}
                     {job.parentId === m.id ? "(parent)" : ""}
                   </option>
                 ))}

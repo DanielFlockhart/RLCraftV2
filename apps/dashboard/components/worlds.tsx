@@ -47,10 +47,12 @@ const defaults: WorldSettings = {
   },
 };
 export function TrainingWorlds({
+  mining,
   online,
   serverStatus,
   act,
 }: {
+  mining?: boolean;
   online: boolean;
   serverStatus?: string;
   act: (path: string, body?: unknown) => Promise<unknown>;
@@ -65,7 +67,7 @@ export function TrainingWorlds({
   const [message, setMessage] = useState("");
   const refresh = useCallback(async (signal?: AbortSignal) => {
     try {
-      const response = await fetch("/api/control/worlds", { signal });
+      const response = await fetch(mining ? "/api/control/mining/worlds" : "/api/control/worlds", { signal });
       const body = await response.json();
       if (!response.ok)
         throw new Error(body.error ?? "World controls unavailable");
@@ -75,7 +77,7 @@ export function TrainingWorlds({
       if ((error as Error).name !== "AbortError")
         setError((error as Error).message);
     }
-  }, []);
+  }, [mining]);
   useEffect(() => {
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;

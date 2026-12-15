@@ -25,6 +25,7 @@ export type SavedSkill = Pick<
 };
 
 type Props = {
+  mining?: boolean;
   stage: string;
   name: string;
   runs: Run[];
@@ -62,7 +63,7 @@ function GeneralTraining(props: Props) {
   } = useTrainingWorkspace<SkillPlan, SavedSkill[]>(
     online,
     act,
-    "phase3/skills",
+    props.mining ? "mining/phase3/skills" : "phase3/skills",
     "history/" + network,
   );
   const records = (rows ?? []).filter(

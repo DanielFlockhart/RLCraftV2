@@ -111,7 +111,8 @@ export interface CombatFullRunStage {
   ticksPerEpisode: number;
   tickMs: number;
   seed: number;
-  /** Frozen champion win rate required for automatic advancement. */
+  objective?: RunSpec["combatObjective"];
+  /** Frozen champion win rate required for qualification. */
   minWinRate?: number;
   maxAttempts?: number;
   runIds: string[];
@@ -124,6 +125,8 @@ export interface CombatFullRunStage {
   lastWinRate?: number;
 }
 export interface CombatFullRun {
+  pendingAgents?: number;
+  controlsVersion?: 2;
   retention?: Partial<Record<CombatSession, {
     round: number; delta: number; repeat?: number; practice: boolean; reference: CombatChampion;
   }>>;
@@ -637,6 +640,7 @@ export interface Metric {
     partialClears?: number;
   };
   interaction?: {
+    timing?: SkillTrialTiming;
     player?:Pick<import("./player-fixtures.js").PlayerTask,"lesson"|"seed"|"partition"|"branch">;
     motorSkills?: Record<string,number>;
     travel?: Record<string,number>;
@@ -677,6 +681,9 @@ export interface ServerState {
   rulesReady?: boolean;
 }
 export interface Snapshot {
+  phase7aCheckpoint?: string;
+  phase7bCheckpoint?: string;
+  phase10Checkpoint?: string;
   archive?: ArchiveState;
   runs: Run[];
   agents: AgentState[];
@@ -852,6 +859,19 @@ export type CombatArenaSnapshot = {
   serverTick?: number;
 };
 export type CombatTimingDistribution = { count: number; p50: number; p95: number; max: number };
+export interface SkillTrialTiming {
+  mode: "wall-clock";
+  decisions: number;
+  elapsedMs: number;
+  setupMs: number;
+  simulationTicks?: number;
+  lateSteps: number;
+  observationMs?: CombatTimingDistribution;
+  inferenceMs?: CombatTimingDistribution;
+  actionApplyMs?: CombatTimingDistribution;
+  stepMs?: CombatTimingDistribution;
+  dispatchSpreadMs?: CombatTimingDistribution;
+}
 export interface CombatTrialTiming {
   mode: "server-tick";
   protocol?: "stream" | "console";
@@ -935,6 +955,8 @@ export interface TerrainFrame {
   heights: number[];
 }
 export interface Environment {
+  interrupt?(): void;
+  survival?(): {air:number;burning:boolean};
   createSurvivalPolicy?(agent: import("./simulation.js").SimulationSource, root: string): Policy;
   terrain?(layer: TerrainLayer): Promise<TerrainFrame | undefined>;
   /** Execute a requested Phase 3C skill through normal client controls. */

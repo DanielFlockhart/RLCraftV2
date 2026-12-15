@@ -313,6 +313,7 @@ export function CombatTraining({
   );
   const fullRun = (
     <CombatFullRunPanel
+      maxAgents={maxAgents}
       runs={runs}
       online={online}
       busy={busy} perform={perform}
@@ -349,7 +350,7 @@ export function CombatTraining({
             </select>
           </label>
           {!retryFullRun && <label>
-            <span>Additional trials</span>
+            <span>Trials before the next review</span>
             <input
               type="number"
               min={1}
@@ -369,7 +370,7 @@ export function CombatTraining({
             perform("phase3d/resume", { runId: resume.id, additionalEpisodes })
           }
         >
-          {retryFullRun ? `Resume Full Run at ${resume?.spec.combat}` : "Continue full population"}
+          {retryFullRun ? `Resume Full Run at ${resume?.spec.combat}` : "Continue training until stopped"}
         </button>
         {retryFullRun && <p>This stage has no checkpoint yet. The Full Run will retry it from the previous completed stage's full population.</p>}
       </TrainingPanel>

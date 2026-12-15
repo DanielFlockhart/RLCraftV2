@@ -14,6 +14,7 @@ import {
 } from "../packages/core/src/arbitration.js";
 import {
   arbitrationLessons,
+  skillScenarios,
   lessons,
   type Assignment,
 } from "../packages/core/src/curriculum.js";
@@ -80,7 +81,7 @@ function assignment(lesson: string): Assignment {
       created: 0,
       id: randomUUID(),
       sources: Object.fromEntries(
-        [...arbitrationLessons, ...lessons]
+        [...arbitrationLessons, ...lessons, ...skillScenarios]
           .flatMap((l) => l.networks)
           .map((k) => [k, randomUUID()]),
       ),
@@ -118,6 +119,55 @@ test("All arbitration fixtures support managed Mineflayer setups and disjoint he
     });
   }
 });
+test("all physical 7B scenarios have valid managed arenas and cover all 12 skill networks", () => {
+  assert.equal(new Set(skillScenarios.map((l) => l.id)).size, 45);
+  assert.equal(
+    new Set(skillScenarios.flatMap((l) => l.networks.map((n) => n.slice(0, 2))))
+      .size,
+    12,
+  );
+  for (const l of skillScenarios) {
+    const job = {
+      ...assignment(l.id),
+      heldOut: false,
+      difficulty: 2,
+      fineTuneSelector: true,
+    };
+    const scenario = buildScenario(job, 42, 1, 1);
+    const { curriculumDimension, ...arena } = scenario.arena;
+    assert.equal(
+      new Set(scenario.setup.items.map((i) => i.slot)).size,
+      scenario.setup.items.length,
+      l.name,
+    );
+    runSchema.parse({
+      stage: "skill",
+      component: "evaluation",
+      skill: curriculumSession(scenario.steps[0].fixture.session),
+      arena,
+      setup: scenario.setup,
+      mode: "minecraft",
+      backend: "mineflayer",
+      agents: 1,
+      ticksPerEpisode: 300,
+      tickMs: 100,
+    });
+    if (l.id === "4R.1")
+      assert.ok(
+        scenario.setup.items.some((i) => i.item === "minecraft:oak_log"),
+      );
+    if (l.id === "9A.3")
+      assert.ok(
+        !scenario.setup.items.some((i) => i.item === "minecraft:oak_log"),
+      );
+    if (l.id === "4R.5") assert.equal(arena.blueprint.entities[0].type, "cow");
+    if (l.id === "4R.9")
+      assert.ok(
+        arena.blueprint.regions.some((r) => r.block === "minecraft:water"),
+      );
+  }
+});
+
 test("Live loop preserves partial gathering through a nested hunger and fire event", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "arbitration-"));
   t.after(() => rm(dir, { recursive: true, force: true }));

@@ -22,8 +22,10 @@ import {
 import { MotorNeat } from "../packages/agents/src/motor-neat.js";
 import {
   createSkillPlan,
+  nextSkillLesson,
   finishTraining,
   finishPanel,
+  resumeSkillReview,
   skillTask,
 } from "../apps/control/src/skill-plan.js";
 import minecraftData from "minecraft-data";
@@ -86,7 +88,7 @@ test("all stage generalists have stable I/O, reproducible batches and valid aren
   }
 });
 test("one generalist completes all 48 reviews and enters mixed training", () => {
-  const p = createSkillPlan("p", { ...settings, continueMixed: true }, 0.8);
+  const p = createSkillPlan("p", settings, 0.8);
   for (let i = 0; i < 48; i++) {
     assert.equal(p.step, i);
     finishTraining(p, "run" + i, [0], [0]);
@@ -101,6 +103,8 @@ test("one generalist completes all 48 reviews and enters mixed training", () => 
         wins: 2 * t.generations,
       });
     }
+    assert.equal(p.step, i);
+    nextSkillLesson(p);
   }
   assert.ok(p.mixed);
   assert.equal(p.champions.length, 48);
@@ -191,6 +195,56 @@ test("local search hides unseen coordinates and extraction needs verified breaks
   assert.equal(client.listenerCount("block_change"), 0);
 });
 
+test("3C retests every extra generation without losing evidence or reusing screens", () => {
+  const p = createSkillPlan("p", { ...settings, generations: 3 }, 0.8);
+  finishTraining(p, "original", [0], []);
+  const seed = skillTask(p).panelSeed;
+  finishPanel(p, {
+    runId: "miss",
+    panel: "screen",
+    slot: 0,
+    wins: 6,
+    trials: 8,
+  });
+  assert.equal(p.status, "running");
+  assert.equal(p.phase, "train");
+  // Simulate a saved plan from the previous controller.
+  p.status = "unqualified";
+  p.settings.continueMixed = false;
+  p.phase = "screen";
+  p.scores = p.history[0].scores;
+  resumeSkillReview(p);
+  assert.equal(p.status, "paused");
+  p.status = "running";
+  for (let i = 0; i < 4; i++) {
+    assert.equal(skillTask(p).sourceRunId, i ? "extra" + (i - 1) : "original");
+    assert.equal(skillTask(p).generations, 1);
+    finishTraining(p, "extra" + i, [0], [0, 1, 1]);
+    assert.equal(p.phase, "screen");
+    assert.notEqual(skillTask(p).panelSeed, seed);
+    do {
+      const t = skillTask(p);
+      const trials = t.agents * t.generations;
+      finishPanel(p, {
+        runId: "test",
+        panel: t.panel!,
+        slot: 0,
+        trials,
+        wins: i === 3 ? trials : 0,
+      });
+    } while (skillTask(p).evaluate && p.status === "running");
+    assert.equal(p.status, "running");
+    assert.equal(p.trained, 4 + i);
+    assert.equal(p.step, 0);
+  }
+  nextSkillLesson(p);
+  assert.equal(p.step, 1);
+  assert.equal(p.history.length, 5);
+  assert.equal(p.history[0].scores[0].wins, 6);
+  assert.equal(p.champions[0].runId, "extra3");
+  assert.equal(skillTask(p).generations, 3);
+});
+
 test("examinations and prior lesson retention both gate promotion", () => {
   const exam = createSkillPlan("exam", { ...settings, step: 15 }, 0.8);
   finishTraining(exam, "candidate", [0], []);
@@ -203,10 +257,13 @@ test("examinations and prior lesson retention both gate promotion", () => {
   });
   for (const panel of ["confirmA", "confirmB"] as const)
     finishPanel(exam, { slot: 0, panel, runId: panel, wins: 13, trials: 16 });
-  assert.equal(exam.status, "unqualified");
+  assert.equal(exam.status, "running");
+  assert.equal(exam.step, 15);
+  assert.equal(skillTask(exam).generations, 1);
   assert.equal(exam.champions.length, 0);
   const retention = createSkillPlan("retention", settings, 0.8);
   for (let step = 0; step < 2; step++) {
+    if (step) nextSkillLesson(retention);
     finishTraining(retention, "candidate" + step, [0], []);
     while (retention.phase !== "train" && retention.status === "running") {
       const task = skillTask(retention);
@@ -220,6 +277,8 @@ test("examinations and prior lesson retention both gate promotion", () => {
       });
     }
   }
-  assert.equal(retention.status, "unqualified");
+  assert.equal(retention.status, "running");
+  assert.equal(retention.step, 1);
+  assert.equal(skillTask(retention).recall?.runId, "candidate0");
   assert.equal(retention.champions.length, 1);
 });

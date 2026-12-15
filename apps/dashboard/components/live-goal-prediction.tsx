@@ -176,7 +176,7 @@ export function LiveGoalPrediction({
         <div>
           <h2>Live goal prediction</h2>
           <p>
-            Phase 1A model ·{" "}
+            Phase 2A model ·{" "}
             {fullProgression ? "full progression" : "obtain an iron pickaxe"} ·
             this agent's current inventory
           </p>
@@ -246,7 +246,7 @@ export function LiveGoalPrediction({
       )}
       {!models.length && (
         <p>
-          No completed Phase 1A model is available.{" "}
+          No completed Phase 2A model is available.{" "}
           <Link href="/?view=training&stage=phase1a">Train a goal model</Link>{" "}
           to see predictions.
         </p>
@@ -275,7 +275,7 @@ export function LiveGoalPrediction({
             {!fullProgression && live.omitted > 0 && (
               <p className="world-help">
                 {live.omitted} inventory stack{live.omitted === 1 ? "" : "s"}{" "}
-                shown but outside the Phase 1A model's item vocabulary.
+                shown but outside the Phase 2A model's item vocabulary.
               </p>
             )}
             <details>

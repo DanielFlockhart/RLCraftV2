@@ -1,4 +1,5 @@
 "use client";
+import { SkillTimingPanel } from "./neat-review-controls";
 import { useState, useEffect } from "react";
 import type { Run, Metric } from "@mlcraft/core";
 import { travelCode } from "../../../packages/core/src/travel-lessons";
@@ -173,11 +174,18 @@ export function Performance({
       if (typeof v === "number") sums[n] = (sums[n] ?? 0) + v;
     breakdown.set(key, sums);
   }
+  const timed = rows.findLast((m) => m.interaction?.timing);
   const ratio = (a: number, b: number, k = 1) =>
     b ? ((k * a) / b).toFixed(1) : "-";
   return (
     <>
       {fitness}
+      {timed?.interaction?.timing && (
+        <SkillTimingPanel
+          timing={timed.interaction.timing}
+          episode={timed.episode}
+        />
+      )}
       {playerRows.size > 0 && (
         <div style={{ overflowX: "auto" }}>
           <table>

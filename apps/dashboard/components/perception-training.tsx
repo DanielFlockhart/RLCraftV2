@@ -1,5 +1,7 @@
 "use client";
 
+import { observationCoverage } from "../../../packages/core/src/observation-coverage";
+import { stageCode } from "../lib/training-stages";
 import type { AgentState } from "@mlcraft/core";
 import { useEffect, useState } from "react";
 import {
@@ -9,7 +11,14 @@ import {
 } from "../lib/training-progress";
 import styles from "./perception.module.css";
 
-type Recording = { id: string; world: string; backend: string; stage: string };
+type Recording = {
+  frames?: number;
+  channels?: string[];
+  id: string;
+  world: string;
+  backend: string;
+  stage: string;
+};
 const api = "/api/control/perception";
 const artifact = (id: string, file: string) =>
   api + "/" + id + "/artifacts/" + file;
@@ -41,6 +50,14 @@ export function PerceptionRecords({ jobs }: { jobs: Job[] }) {
         profile: string;
         trainable?: number;
         frozen?: number;
+        comparison?: {
+          reference: string;
+          metric: string;
+          targets: number;
+          model: number | null;
+          baseline: number | null;
+          passed: boolean;
+        };
         loss?: number;
         examples?: number;
         channels: Record<string, Record<string, number>>;
@@ -65,6 +82,7 @@ export function PerceptionRecords({ jobs }: { jobs: Job[] }) {
           profile: config.profile,
           trainable: config.trainable,
           frozen: config.frozen,
+          comparison: metrics?.comparison,
           loss: metrics?.loss,
           examples: metrics?.examples,
           channels: config.channels ?? config.counts,
@@ -90,15 +108,23 @@ export function PerceptionRecords({ jobs }: { jobs: Job[] }) {
         <details
           key={j.id}
           onToggle={(e) => {
-            if (e.currentTarget.open) void inspect(j);
+            if (e.currentTarget.open && !j.external) void inspect(j);
           }}
         >
           <summary>
-            {j.stage?.toUpperCase() ?? "Dataset"} · {j.id.slice(0, 8)} ·{" "}
+            {j.stage ? stageCode(j.stage) : "Dataset"} · {j.id.slice(0, 8)} ·{" "}
             {j.status} · {new Date(j.createdAt).toLocaleString()}
           </summary>
           {j.error && <p role="alert">{j.error}</p>}
-          {j.status === "completed" && j.kind === "model" && (
+          {j.external && (
+            <p>
+              Local batch ·{" "}
+              <a href="/?view=datasets#phase-one">
+                Inspect results and coverage
+              </a>
+            </p>
+          )}
+          {!j.external && j.status === "completed" && j.kind === "model" && (
             <p>
               <a href={artifact(j.id, "checkpoint.pt")}>Checkpoint</a> ·{" "}
               <a href={artifact(j.id, "history.jsonl")}>Epoch history</a>
@@ -107,6 +133,18 @@ export function PerceptionRecords({ jobs }: { jobs: Job[] }) {
           {stats[j.id] && (
             <>
               <p>Profile · {stats[j.id].profile}</p>
+              {stats[j.id].comparison &&
+                (() => {
+                  const c = stats[j.id].comparison!;
+                  return (
+                    <p>
+                      {c.passed ? "Validated" : "Baseline not beaten"} ·{" "}
+                      {c.metric} {c.model?.toFixed(5) ?? "unavailable"} ·{" "}
+                      {c.reference} {c.baseline?.toFixed(5) ?? "unavailable"} ·{" "}
+                      {c.targets.toLocaleString()} held-out values
+                    </p>
+                  );
+                })()}
               {stats[j.id].loss !== undefined && (
                 <p>
                   Test loss <strong>{stats[j.id].loss?.toFixed(5)}</strong> on{" "}
@@ -145,14 +183,18 @@ export function PerceptionTraining({
   stage,
   online,
   agents,
+  configureRecording,
 }: {
   stage: ComponentId;
   online: boolean;
   agents: AgentState[];
+  configureRecording: () => void;
 }) {
   const [agentId, setAgentId] = useState("");
   const [modelId, setModelId] = useState("");
   const [result, setResult] = useState<{
+    estimates?: Record<string, number>;
+    presence?: Record<string, { threshold: number; detected: boolean }>;
     features: number[];
     channels: string[];
     missing: string[];
@@ -160,20 +202,41 @@ export function PerceptionTraining({
     at: number;
   }>();
   const [jobs, setJobs] = useState<Job[]>([]);
+  const [capture, setCapture] = useState(false);
+  const [recording, setRecording] = useState(false);
+  const [notice, setNotice] = useState("");
   const [sources, setSources] = useState<Recording[]>([]);
   const [runs, setRuns] = useState<string[]>([]);
-  const [profile, setProfile] = useState("structured");
+  const [profile, setProfile] = useState(
+    stage === "phase2c" ? "instrumented" : "structured",
+  );
   const [dataset, setDataset] = useState("");
   const [parents, setParents] = useState<string[]>([]);
   const [freeze, setFreeze] = useState(false);
   const [epochs, setEpochs] = useState(5);
+  const [limit, setLimit] = useState(500);
+  const [width, setWidth] = useState(32);
+  const [windowSize, setWindowSize] = useState(3);
+  const fusion = stage === "phase2d" || stage === "phase2g";
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [name, description] = components[stage];
   const datasets = jobs.filter(
-    (j) => j.kind === "dataset" && j.status === "completed",
+    (j) =>
+      j.kind === "dataset" &&
+      j.status === "completed" &&
+      (j.generator !== "inventory" || stage === "phase2f"),
   );
-  const datasetId = dataset || datasets[0]?.id;
+  const datasetId =
+    dataset ||
+    datasets.find((j) => observationCoverage(stage.slice(5), j.counts).ready)
+      ?.id ||
+    datasets[0]?.id;
+  const selected = datasets.find((j) => j.id === datasetId);
+  const coverage = observationCoverage(stage.slice(5), selected?.counts);
+  const selectedWorlds = new Set(
+    sources.filter((s) => runs.includes(s.id)).map((s) => s.world),
+  ).size;
   const models = jobs.filter(
     (j) => j.stage === stage.slice(5) && j.status === "completed",
   );
@@ -199,14 +262,42 @@ export function PerceptionTraining({
     }
   }
   const active = jobs.find((j) => j.status === "running");
-  const blocked = !online || busy || !!active;
+  const blocked = !online || busy || recording || !!active;
+  async function collect() {
+    if (!agent) return;
+    setRecording(true);
+    setError("");
+    setNotice("");
+    try {
+      const sample: Recording = await request("/recordings", {
+        runId: agent.runId,
+        username: agent.username,
+      });
+      setSources((prev) => [sample, ...prev.filter((s) => s.id !== sample.id)]);
+      setRuns((prev) => [...new Set([...prev, sample.id])]);
+      setNotice(
+        "Saved " +
+          sample.frames +
+          " frames in world " +
+          sample.world.slice(0, 8) +
+          ".",
+      );
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setRecording(false);
+    }
+  }
   useEffect(() => {
     if (!online) return;
     let live = true;
     async function poll() {
       try {
         const data = await request("");
-        if (live) setJobs(data.jobs);
+        if (live) {
+          setJobs(data.jobs);
+          setCapture(!!data.capture);
+        }
       } catch (e) {
         if (live) setError(String(e));
       }
@@ -242,7 +333,7 @@ export function PerceptionTraining({
   return (
     <div className={styles.lab}>
       <section className="panel">
-        <small>RECORDED OBSERVATIONS · {stage.slice(5).toUpperCase()}</small>
+        <small>RECORDED OBSERVATIONS · {stageCode(stage)}</small>
         <h2>{name}</h2>
         <p>{description}</p>
         {stage === "phase2b" && (
@@ -257,8 +348,17 @@ export function PerceptionTraining({
         {stage === "phase2g" && (
           <p>Requires episode IDs and consecutive frames within one second.</p>
         )}
+        <a href="/?view=datasets#phase-one">
+          Phase 1 datasets and training progress ?
+        </a>
+        {selected?.external && (
+          <p>
+            Batch generated locally. Training controls become available after
+            the controller reloads its datasets.
+          </p>
+        )}
         {error && <p role="alert">{error}</p>}
-        {active && (
+        {active && !active.external && (
           <button
             disabled={busy}
             onClick={() => submit("/" + active.id + "/cancel", {})}
@@ -266,6 +366,55 @@ export function PerceptionTraining({
             Cancel running {active.kind}
           </button>
         )}
+      </section>
+      <section id="observations" className="panel">
+        <small>OBSERVATION COLLECTION</small>
+        <h3>Set up a recording run</h3>
+        <p>
+          Review a short Minecraft run with recording enabled. Use different
+          world generations for training, validation and testing. A new seed
+          alone does not change the world generation.
+        </p>
+        <button
+          disabled={!online || busy || recording}
+          onClick={configureRecording}
+        >
+          Configure recording run
+        </button>
+        <h3>Sample an active agent</h3>
+        <p>
+          Collect up to 20 observations from one agent in a single episode. A
+          sample includes enabled player, entity, block, RGB and audio channels.
+          Each recording stops at 32 MiB. Evaluation runs are excluded.
+        </p>
+        {capture ? (
+          <>
+            <label>
+              Active agent
+              <select
+                value={agent?.id ?? ""}
+                onChange={(e) => setAgentId(e.target.value)}
+              >
+                {!ready.length && <option value="">No active agent</option>}
+                {ready.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.username} · {a.runId.slice(0, 8)}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <button disabled={!agent || blocked} onClick={() => void collect()}>
+              {recording ? "Recording…" : "Record sample"}
+            </button>
+          </>
+        ) : (
+          <p role="status">
+            {online
+              ? "Restart the controller to enable short recordings. Existing datasets remain available."
+              : "Connect the controller to collect observations."}
+          </p>
+        )}
+        {notice && <p role="status">{notice}</p>}
       </section>
       <div className={styles.grid}>
         <section className="panel">
@@ -276,16 +425,24 @@ export function PerceptionTraining({
               value={profile}
               onChange={(e) => setProfile(e.target.value)}
             >
-              <option value="structured">Player-observable structured</option>
-              <option value="human">Human-like · RGB and audio</option>
+              <option disabled={stage === "phase2c"} value="structured">
+                Player-observable structured
+              </option>
+              <option
+                disabled={["phase2c", "phase2e", "phase2f"].includes(stage)}
+                value="human"
+              >
+                Human-like · RGB and audio
+              </option>
               <option value="instrumented">
                 Instrumented · includes loaded blocks
               </option>
             </select>
           </label>
           <p>
-            Choose at least three world generations. Up to 500 frames per split.
-            Only recorded policy inputs are available.
+            Choose at least three world generations. Only the first selected
+            examples up to the limit in each split are imported. Only recorded
+            policy inputs are available.
           </p>
           <div className={styles.sources}>
             {sources.map((s) => (
@@ -296,7 +453,12 @@ export function PerceptionTraining({
                   onChange={() => setRuns(toggle(runs, s.id))}
                 />
                 {s.stage} · {s.backend} · {s.id.slice(0, 8)} · world{" "}
-                {s.world.slice(0, 8)}
+                <span>
+                  {s.world.slice(0, 8)}
+                  {s.frames
+                    ? " · " + s.frames + " frames · " + s.channels?.join(", ")
+                    : ""}
+                </span>
               </label>
             ))}
             {!sources.length && (
@@ -306,9 +468,30 @@ export function PerceptionTraining({
               </p>
             )}
           </div>
+          <p role="status">
+            {selectedWorlds} distinct world generations selected · 3 required.
+            The importer checks usable inputs in the training, validation and
+            test splits.
+          </p>
+          <label>
+            Frame limit per split
+            <input
+              type="number"
+              min={1}
+              max={2000000}
+              value={limit}
+              onChange={(e) => setLimit(Number(e.target.value))}
+            />
+          </label>
           <button
-            disabled={blocked || runs.length < 3}
-            onClick={() => submit("/datasets", { runs, profile })}
+            disabled={
+              blocked ||
+              selectedWorlds < 3 ||
+              runs.length > 2000 ||
+              limit < 1 ||
+              limit > 2000000
+            }
+            onClick={() => submit("/datasets", { runs, profile, limit })}
           >
             Prepare dataset
           </button>
@@ -333,6 +516,14 @@ export function PerceptionTraining({
               ))}
             </select>
           </label>
+          {selected?.counts && (
+            <p role="status">
+              {coverage.channel} · {coverage.splits[0]} training ·{" "}
+              {coverage.splits[1]} validation · {coverage.splits[2]} test
+              {!coverage.ready &&
+                " · Missing compatible examples. Choose another dataset or collect the required channels."}
+            </p>
+          )}
           <label>
             Epochs
             <input
@@ -343,6 +534,44 @@ export function PerceptionTraining({
               onChange={(e) => setEpochs(Number(e.target.value))}
             />
           </label>
+          <p>
+            Validated means the checkpoint beat a constant baseline on held-out
+            worlds. This measures prediction quality. Gameplay still needs a
+            separate test.
+          </p>
+          {fusion && (
+            <label>
+              Fusion width
+              <select
+                value={width}
+                onChange={(e) => {
+                  setWidth(Number(e.target.value));
+                  setParents([]);
+                }}
+              >
+                {[32, 64, 128, 256].map((n) => (
+                  <option key={n} value={n}>
+                    {n} hidden features
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          {stage === "phase2g" && (
+            <label>
+              Recent observations
+              <select
+                value={windowSize}
+                onChange={(e) => setWindowSize(Number(e.target.value))}
+              >
+                {[3, 8, 16, 32].map((n) => (
+                  <option key={n} value={n}>
+                    Up to {n} frames
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
           <h4>Reuse trained encoders</h4>
           <div className={styles.sources}>
             {jobs
@@ -350,7 +579,15 @@ export function PerceptionTraining({
                 (j) =>
                   j.kind === "model" &&
                   j.status === "completed" &&
-                  j.datasetId === datasetId,
+                  !j.external &&
+                  selected?.generator !== "inventory" &&
+                  (j.datasetId === datasetId ||
+                    ((fusion || stage === "phase2f") &&
+                      j.stage === "2f" &&
+                      jobs.some(
+                        (d) =>
+                          d.id === j.datasetId && d.generator === "inventory",
+                      ))),
               )
               .map((j) => (
                 <label key={j.id}>
@@ -359,7 +596,7 @@ export function PerceptionTraining({
                     checked={parents.includes(j.id)}
                     onChange={() => setParents(toggle(parents, j.id))}
                   />
-                  {j.stage?.toUpperCase()} · {j.id.slice(0, 8)}
+                  {j.stage && stageCode(j.stage)} · {j.id.slice(0, 8)}
                 </label>
               ))}
             <label>
@@ -372,7 +609,13 @@ export function PerceptionTraining({
             </label>
           </div>
           <button
-            disabled={blocked || !datasetId || !epochs}
+            disabled={
+              blocked ||
+              !!selected?.external ||
+              !datasetId ||
+              !epochs ||
+              (!!selected?.counts && !coverage.ready)
+            }
             onClick={() =>
               submit("/models", {
                 datasetId,
@@ -380,10 +623,12 @@ export function PerceptionTraining({
                 epochs,
                 parents,
                 freeze,
+                width: fusion ? width : 32,
+                window: stage === "phase2g" ? windowSize : 3,
               })
             }
           >
-            Train {stage.slice(5).toUpperCase()}
+            Train {stageCode(stage)}
           </button>
           <PerceptionRecords
             jobs={jobs.filter((j) => j.stage === stage.slice(5))}
@@ -435,7 +680,7 @@ export function PerceptionTraining({
           </label>
         </div>
         <button
-          disabled={!online || busy || !model || !agent}
+          disabled={!online || busy || !model || model.external || !agent}
           onClick={() => void predict()}
         >
           Sample agent
@@ -447,6 +692,29 @@ export function PerceptionTraining({
               {result.channels.join(", ")} · Missing{" "}
               {result.missing.join(", ") || "none"}
             </p>
+            {result.estimates && Object.keys(result.estimates).length > 0 && (
+              <details open>
+                <summary>Context estimates · raw model scores</summary>
+                <pre>
+                  {Object.entries(result.estimates)
+                    .map(([k, v]) => {
+                      const label = result.presence?.[k];
+                      return (
+                        k +
+                        " " +
+                        v.toFixed(3) +
+                        (label
+                          ? " · " +
+                            (label.detected ? "Present" : "Absent") +
+                            " at " +
+                            label.threshold.toFixed(2)
+                          : "")
+                      );
+                    })
+                    .join("\n")}
+                </pre>
+              </details>
+            )}
             <details open>
               <summary>
                 Feature vector · {result.features.length} values

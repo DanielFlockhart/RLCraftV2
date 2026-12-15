@@ -27,11 +27,16 @@ export function metricText(metric: NonNullable<Progress["metric"]>) {
 export function Status({ progress }: { progress: Progress }) {
   const { status, detail } = progress;
   return (
-    <span className={styles.status} data-status={status}>
+    <span
+      className={styles.status}
+      data-status={status}
+      data-evidence={progress.label}
+    >
       {status === "completed" ? <CheckCircle2 size={13} /> : <i />}
-      {status === "running" && detail === "Dataset import"
-        ? "Importing"
-        : statusLabels[status]}
+      {progress.label ??
+        (status === "running" && detail === "Dataset import"
+          ? "Importing"
+          : statusLabels[status])}
     </span>
   );
 }

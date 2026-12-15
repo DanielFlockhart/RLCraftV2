@@ -18,7 +18,7 @@ Open **http://127.0.0.1:3000**. The control service listens at **127.0.0.1:4100*
 
 For a production dashboard build: `npm run build`, then `npm start`. Scripts work on Windows, Linux and macOS. Set `DASHBOARD_PORT` and `CONTROL_PORT` in `.env` if needed.
 
-See [Phase 4 skill arbitration](docs/arbitration.md) for generalist readiness, practice, selector training and interruption tests.
+See [Phase 7 skill arbitration](docs/arbitration.md) for supervised pre-training in 7A, physical Minecraft scenarios in 7B and mandatory selector updates in Phase 10.
 
 Use [Simulate](docs/simulate.md) to play full Minecraft survival runs with saved agents or a randomly initialized agent. Its dedicated local server lets training continue during simulations.
 
@@ -73,7 +73,7 @@ To watch through an agent's camera, use `/spectate <agent-username>`. Use `/spec
 
 ## Run stages and components
 
-See [Memory and planning](docs/memory-planning.md) for Phase 5–8 observation, prediction, training and preview controls.
+See [Goals & Planning and Memory](docs/memory-planning.md) for predictions and plans in phases 3–4 and spatial mapping and recall in phases 5–6.
 
 See [Phase 1 and 2 training](docs/goal-perception.md) for goal comparisons, recorded perception datasets, encoder reuse and live inspection.
 

@@ -129,7 +129,7 @@ export function SegmentationTraining({ online }: { online: boolean }) {
           </div>
           <div>
             <span className="segmentation-kicker">
-              PHASE 2B0 · SUPERVISED LEARNING
+              PHASE 1B · SUPERVISED LEARNING
             </span>
             <h3>Mob segmentation</h3>
             <p>

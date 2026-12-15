@@ -1,0 +1,129 @@
+.flow,
+.preview {
+  container-type: inline-size;
+  min-width: 0;
+  color: #dcebe1;
+  font-size: 13px;
+}
+.flow {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr auto 1fr;
+  align-items: center;
+  gap: 14px;
+  margin-block: 14px;
+}
+.flow > div {
+  display: grid;
+  gap: 5px;
+  padding: 12px 14px;
+  border-radius: 8px;
+  border: 1px solid #385043;
+  background: #112018;
+  align-content: center;
+  height: 100%;
+}
+.flow small {
+  color: #9bc8af;
+  text-transform: uppercase;
+  font-weight: 600;
+  letter-spacing: 1px;
+  font-size: 10px;
+}
+.flow span,
+.preview p {
+  color: #b5c9bd;
+  font-size: 12px;
+}
+.flow svg {
+  color: #cab184;
+}
+.flow > div:nth-of-type(2) {
+  background: #28241d;
+  border-color: #534934;
+}
+.flow > div:nth-of-type(2) small,
+.flow > div:nth-of-type(3) small {
+  color: #f0c181;
+}
+.codes {
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  gap: 4px;
+}
+.codes b {
+  padding: 3px 2px;
+  text-align: center;
+  font:
+    12px Consolas,
+    monospace;
+  background: #29372d;
+  color: #f1dcc0;
+  border-radius: 4px;
+}
+.preview {
+  display: grid;
+  gap: 14px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.tools,
+.tools h3 {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.tools h3 {
+  margin-right: auto;
+}
+.tools select {
+  min-width: 0;
+  max-width: 100%;
+  border-radius: 6px;
+  border: 1px solid #395746;
+  color: #ddede4;
+  background: #12221b;
+  padding: 8px;
+}
+.scores {
+  display: grid;
+  gap: 10px 20px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 255px), 1fr));
+}
+.scores > div {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 5px;
+  color: #b2c8bc;
+}
+.scores progress {
+  width: 100%;
+  grid-column: 1/-1;
+  height: 6px;
+  accent-color: #b09a74;
+}
+.scores [data-winner="true"] {
+  color: #93e9b6;
+}
+.scores [data-winner="true"] progress {
+  accent-color: #93e9b6;
+}
+@container (max-width:760px) {
+  .flow {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 5px;
+  }
+  .flow svg {
+    transform: rotate(90deg);
+    justify-self: center;
+  }
+}
+@media (max-width: 970px) {
+  .flow {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 5px;
+  }
+  .flow svg {
+    transform: rotate(90deg);
+    justify-self: center;
+  }
+}

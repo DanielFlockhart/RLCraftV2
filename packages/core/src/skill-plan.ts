@@ -24,6 +24,7 @@ export type SkillScore = {
   exercises?: Record<number, { wins: number; trials: number }>;
   modules?: { wins: number; trials: number }[];
   testedStep?: number;
+  repeat?: boolean;
   runId: string;
   slot: number;
   panel: SkillPanel;
@@ -46,6 +47,22 @@ export type SkillPlan = {
   step: number;
   segment: number;
   trained: number;
+  /** Requested by the operator, applied between workers. */
+  nextRequested?: boolean;
+  previousRequested?: boolean;
+  pendingAgents?: number;
+  /** A controller advertises new controls without changing persisted plans. */
+  controlsVersion?: 2;
+  retention?: Record<number, {
+    round: number;
+    delta: number;
+    repeat?: number;
+    practice: boolean;
+    exercise?: number;
+    reference: string;
+    challenger: string;
+  }>;
+  repeatCheck?: boolean;
   adaptivePractice?: boolean;
   revision?: number;
   retentionStep?: number;
@@ -59,5 +76,7 @@ export type SkillPlan = {
   selected?: number;
   phase: "train" | SkillPanel;
   error?: string;
+  retryAt?: number;
+  retryRequested?: boolean;
   history: { step: number; source: string; scores: SkillScore[] }[];
 };

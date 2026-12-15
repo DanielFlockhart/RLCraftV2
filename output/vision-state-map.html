@@ -1,0 +1,131 @@
+<div id="vps-proposal" class="viz-dotted-background">
+  <section class="phase" aria-label="Vision, perception and state proposal">
+    <header><i data-lucide="scan-eye" aria-hidden="true"></i><h2>Vision, perception &amp; state</h2><span>Phase 1</span></header>
+    <div class="counts"><span>8 trainers</span><span>0 trained</span><span>0 in use</span></div>
+    <div class="sources"><div><b>Observation capture</b><small>0 of 3 world generations recorded</small></div><div class="live"><span>2 skill runs</span><small>Recording off</small></div></div>
+    <div class="label">What the agent observes</div>
+    <div class="cols">
+      <div class="lane">
+        <h3><i data-lucide="camera" aria-hidden="true"></i>First-person vision</h3>
+        <button type="button" data-phase="1A"><b>1A</b><span>RGB features<small>Needs images</small></span></button>
+        <button type="button" data-phase="1B"><b>1B</b><span>Scene labels<small>Needs masks or import</small></span></button>
+      </div>
+      <div class="lane">
+        <h3><i data-lucide="blocks" aria-hidden="true"></i>Surroundings</h3>
+        <button type="button" data-phase="1C"><b>1C</b><span>Local terrain<small>Needs block data</small></span></button>
+        <button type="button" data-phase="1D"><b>1D</b><span>Visible entities<small>Needs recordings</small></span></button>
+      </div>
+      <div class="lane">
+        <h3><i data-lucide="backpack" aria-hidden="true"></i>Player</h3>
+        <button type="button" data-phase="1E"><b>1E</b><span>Inventory<small>Needs recordings</small></span></button>
+        <div class="raw"><span>Health, hunger &amp; pose<small>Direct inputs by run</small></span></div>
+      </div>
+    </div>
+    <div class="separator"><span></span>Available channels · optional encoder reuse<span></span></div>
+    <div class="pair">
+      <button type="button" data-phase="1H"><b>1H</b><span>Fused observation<small>Current frame · needs data</small></span></button>
+      <button type="button" data-phase="1F"><b>1F</b><span>Temporal perception<small>Recent frames · needs sequences</small></span></button>
+    </div>
+    <div class="label">Separate training path</div>
+    <div class="parallel">
+      <span>Progression examples</span><i data-lucide="arrow-right" aria-hidden="true"></i>
+      <button type="button" data-phase="1G"><b>1G</b><span>State for goals<small>Dataset available</small></span></button>
+      <i data-lucide="arrow-right" aria-hidden="true"></i><span>Goals</span>
+    </div>
+    <div class="detail" aria-live="polite">
+      <h3 id="vps-selected"></h3>
+      <dl><dt>Input</dt><dd></dd><dt>Output</dt><dd></dd><dt>Next check</dt><dd></dd></dl>
+    </div>
+  </section>
+</div>
+<style>
+#vps-proposal{container-type:inline-size;padding:10px;font:14px/1.4 system-ui,sans-serif}
+#vps-proposal .phase{--bg:light-dark(#f6f9f6,#101e18);--tile:light-dark(#fff,#162820);--ink:light-dark(#132c20,#e1eee7);--sub:light-dark(#446152,#acc2b5);--edge:light-dark(#cbdad1,#334c40);--mint:light-dark(#146543,#93e9b6);--wash:light-dark(#e3f3e9,#183529);--amber:light-dark(#86551c,#efca8d);--space:12px;display:grid;gap:var(--space);background:var(--bg);color:var(--ink);border:1px solid var(--edge);border-radius:14px;padding:16px}
+#vps-proposal *{box-sizing:border-box;min-width:0}
+#vps-proposal header,#vps-proposal h3,#vps-proposal .counts,#vps-proposal .sources,#vps-proposal .separator,#vps-proposal .parallel{display:flex;align-items:center;gap:8px}
+#vps-proposal h2,#vps-proposal h3,#vps-proposal dl,#vps-proposal dd{margin:0}
+#vps-proposal header{color:var(--mint)}
+#vps-proposal h2{font:600 17px/1.25 system-ui}
+#vps-proposal header span{margin-left:auto;white-space:nowrap;font:12px monospace}
+#vps-proposal h3{font:600 13px/1.35 system-ui}
+#vps-proposal svg{width:17px;height:17px;flex-shrink:0}
+#vps-proposal .counts{flex-wrap:wrap;color:var(--sub);font-size:13px;gap:7px 15px}
+#vps-proposal .counts span+span{border-left:1px solid var(--edge);padding-left:14px}
+#vps-proposal .sources{justify-content:space-between;flex-wrap:wrap;border-block:1px solid var(--edge);padding:10px 0;font-size:13px}
+#vps-proposal .live{text-align:right}
+#vps-proposal .live small{color:var(--amber)}
+#vps-proposal .label{color:var(--sub);font-size:11px;letter-spacing:1.1px;text-transform:uppercase;font-weight:600;margin-top:3px}
+#vps-proposal .cols,#vps-proposal .pair,#vps-proposal .lane{display:grid;gap:9px}
+#vps-proposal .cols{grid-template-columns:repeat(3,minmax(0,1fr))}
+#vps-proposal .pair{grid-template-columns:repeat(2,minmax(0,1fr))}
+#vps-proposal .lane{grid-template-rows:auto 1fr 1fr}
+#vps-proposal button,#vps-proposal .raw{display:flex;align-items:center;gap:8px;padding:10px 9px;text-align:left;background:var(--tile);color:var(--ink);border:1px solid var(--edge);border-radius:8px;font:500 13px/1.3 system-ui;min-height:60px}
+#vps-proposal button{cursor:pointer}
+#vps-proposal button:hover,#vps-proposal button[aria-pressed=true]{border-color:var(--mint);background:var(--wash)}
+#vps-proposal button b{color:var(--mint);font:600 13px monospace;flex-shrink:0}
+#vps-proposal small{display:block;color:var(--sub);font:400 12px/1.35 system-ui;margin-top:3px}
+#vps-proposal .raw{background:var(--bg);border-style:dashed}
+#vps-proposal .separator,#vps-proposal .parallel{font-size:12px;color:var(--sub);justify-content:center;text-align:center}
+#vps-proposal .separator span{height:1px;background:var(--edge);flex:1}
+#vps-proposal .parallel button{flex:1}
+#vps-proposal .parallel small{color:var(--mint)}
+#vps-proposal .detail{border-top:1px solid var(--edge);padding-top:12px}
+#vps-proposal .detail h3{color:var(--mint)}
+#vps-proposal dl{display:grid;grid-template-columns:auto 1fr;gap:4px 16px;font-size:13px;margin-top:8px}
+#vps-proposal dt{color:var(--sub)}
+@container(max-width:565px){
+  #vps-proposal .phase{padding:12px}
+  #vps-proposal .cols{grid-template-columns:1fr}
+  #vps-proposal .lane{grid-template-columns:1fr 1fr;grid-template-rows:auto 1fr}
+  #vps-proposal .lane h3{grid-column:1/-1}
+  #vps-proposal .parallel{flex-direction:column;gap:4px}
+  #vps-proposal .parallel button{width:100%}
+  #vps-proposal .parallel svg{transform:rotate(90deg)}
+  #vps-proposal .lane button,#vps-proposal .pair button{display:grid;gap:4px;align-content:start}
+}
+@container(max-width:360px){
+  #vps-proposal .counts{gap:6px}
+  #vps-proposal .counts span+span{padding-left:6px}
+  #vps-proposal .live{text-align:left}
+  #vps-proposal header span{display:none}
+  #vps-proposal .pair{grid-template-columns:1fr}
+}
+</style>
+<script>
+(()=>{
+ const root=document.getElementById("vps-proposal");
+ const info={
+ "1A":["Visual encoder","First-person RGB at 64 × 48","32 features trained to reconstruct a 4 × 3 colour summary","Recognise resources across lighting and viewpoints."],
+ "1B":["Semantic perception","Aligned image masks or the separate mob dataset","Five local scene classes or a separate mob mask","Check mask alignment. Both mob imports were cancelled."],
+ "1C":["Spatial encoder","Pose and instrumented block shapes","32 features for occupancy in a 7 × 7 × 7 grid","Test support and reachable terrain. Loaded blocks can be hidden from view."],
+ "1D":["Entity attention","Up to 16 visible entities with positions and sizes","32 features for density and farthest distance","Distinguish the nearest relevant entity and its movement."],
+ "1E":["Inventory embeddings","Item IDs, stack counts and slots","32 features trained to reconstruct quantities","Give every item a unique ID and test recipe readiness."],
+ "1F":["Temporal perception","Up to three observations from one episode","32 features predicting the next observation","Pass consecutive frames to curriculum inference. It currently sends one."],
+ "1G":["State for goals","Structured state, inventory and progression examples","Internal representation trained to predict goals","Compare with the 2A baseline on the same held-out decisions."],
+ "1H":["Multimodal fusion","Available RGB, geometry, entities, inventory, vitals and audio","32 features combining the available channels","Compare task success with and without these features on unseen worlds."]
+ };
+ const buttons=Array.from(root.querySelectorAll("button[data-phase]"));
+ function select(code){
+  if(!Object.hasOwn(info,code))code="1H";
+  const item=info[code];
+  buttons.forEach(b=>b.setAttribute("aria-pressed",String(b.dataset.phase===code)));
+  root.querySelector("#vps-selected").textContent=code+" · "+item[0];
+  root.querySelectorAll("dd").forEach((d,i)=>d.textContent=item[i+1]);
+ }
+ select(window.openai?.widgetState?.privateContent?.selected);
+ window.addEventListener("openai:set_globals",e=>{const s=e.detail?.globals?.widgetState;if(s)select(s.privateContent?.selected)});
+ buttons.forEach(b=>b.addEventListener("click",()=>{
+  const selected=b.dataset.phase;select(selected);
+  window.openai?.setWidgetState?.({modelContent:{phase:selected},privateContent:{selected}})?.catch(()=>{});
+ }));
+ const phase=root.querySelector(".phase");
+ const prefs={spacing:12,statuses:true};
+ function render(){phase.style.setProperty("--space",prefs.spacing+"px");phase.querySelectorAll("button small").forEach(x=>x.style.display=prefs.statuses?"block":"none")}
+ render();
+ if(globalThis.Tweak){
+  const tweak=new Tweak({container:phase,onChange:render});
+  tweak.addToggle(prefs,"statuses",{label:"Stage status labels"});
+  tweak.addSlider(prefs,"spacing",{label:"Row spacing",min:8,max:20,unit:"px"});
+ }
+})();
+</script>

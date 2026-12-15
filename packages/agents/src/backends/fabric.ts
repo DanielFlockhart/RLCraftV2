@@ -22,6 +22,7 @@ import {
   type ProgressEvidence,
 } from "@mlcraft/core";
 import type { BackendContext } from "./contract.js";
+import { pairAnnotation } from "../scene-annotations.js";
 import { parseBackendObservation } from "./observation.js";
 import {
   fabricRoot,
@@ -159,6 +160,7 @@ export class FabricEnvironment implements Environment {
     const ready = resolve(session, "ready.json");
     const args = [
       "-Xms256M",
+      "-XX:ActiveProcessorCount=3",
       process.env.FABRIC_CLIENT_MEMORY ?? "-Xmx1G",
       `-Djava.library.path=${resolve(directory, manifest.natives)}`,
       "-Dlog4j2.formatMsgNoLookups=true",
@@ -284,9 +286,10 @@ export class FabricEnvironment implements Environment {
         inputs: this.context.inputs,
         render,
       });
+      const joinDeadline = Date.now()+90000;
       let readyPlayer = false;
       while (!readyPlayer) {
-        if (Date.now() > deadline)
+        if (Date.now() > joinDeadline)
           throw new Error("Fabric player connection timed out");
         const status = await this.rpc("status", {});
         readyPlayer = !!status.connected;
@@ -351,7 +354,7 @@ export class FabricEnvironment implements Environment {
         no(error);
         this.fail(error);
         this.socket?.destroy();
-      }, 10000);
+      }, method==="boot"?65000:10000);
       this.pending.set(id, { yes, no, timer });
       this.socket!.write(
         JSON.stringify({ protocol: 1, id, token: this.token, method, params }) +
@@ -369,6 +372,7 @@ export class FabricEnvironment implements Environment {
     const rgb = observation.inputs!.channels["vision.rgb"];
     if (rgb?.status === "ready") {
       const frame = parseRgbFrame((rgb.data as any)?.frame);
+      if(frame && this.context.inputs.record) pairAnnotation(observation.inputs!,frame.sequence,value.annotation);
       if (!frame)
         observation.inputs!.channels["vision.rgb"] = {
           status: "unavailable",

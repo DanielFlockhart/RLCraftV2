@@ -30,6 +30,7 @@ import {
 } from "../packages/core/src/arenas.js";
 import {
   createSkillPlan,
+  nextSkillLesson,
   finishTraining,
   finishPanel,
   skillTask,
@@ -55,7 +56,7 @@ test("96 motor fixtures share a stage schema and remain deterministic across par
   assert.equal(lessons("3B.1").length, 48);
   assert.equal(validLesson({ ...settings, step: 96 }), false);
   assert.equal(validLesson({ ...settings, motorVersion: 1, step: 9 }), false);
-  assert.equal(stageSchema("3A.1", 2).outputs.length, 9);
+  assert.equal(stageSchema("3A.1", 2).outputs.length, 43);
   assert.deepEqual(stageSchema("3A.1", 2), stageSchema("3A.2", 2));
   assert.ok(!stageSchema("3B.1").inputs.includes("desired_speed"));
   for (let step = 0; step < 96; step++) {
@@ -241,9 +242,12 @@ test("frozen review and retention survive persistence and enforce a module floor
           modules,
         });
       }
+      assert.equal(p.step, step);
+      if (p.champions.at(-1)?.step === step) nextSkillLesson(p);
     }
     assert.equal(!!p.mixed, !weak);
-    assert.equal(p.status, weak ? "unqualified" : "running");
+    assert.equal(p.status, "running");
+    if (weak) assert.equal(skillTask(p).generations, 1);
     assert.equal(
       p.history[83].scores.filter((s) => s.panel === "regression").length,
       7,

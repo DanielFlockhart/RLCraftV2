@@ -1,3 +1,4 @@
+import { neatActions, actionIndex, type NeatAction } from "../../core/src/neat-actions.js";
 import {NeatPolicy,NeatTrainer} from "./neat-runtime.js";
 import type {
   Action,
@@ -174,26 +175,8 @@ const inputNames = [
   ...combatMotionInputs,
   ...combatTrackingInputs,
 ];
-const outputNames = [
-  "forward",
-  "back",
-  "left",
-  "right",
-  "jump",
-  "sprint",
-  "yaw_delta",
-  "pitch_delta",
-  "sneak",
-  "attack",
-  "block",
-  "use",
-  "hotbar_next",
-  "hotbar_previous",
-  "consume_main",
-  "consume_offhand",
-];
 
-const upgradeCheckpoint = (checkpoint: unknown) => upgradeNeatSchema(checkpoint, inputNames, outputNames);
+const upgradeCheckpoint = (checkpoint: unknown) => upgradeNeatSchema(checkpoint, inputNames, neatActions);
 const number = (value: unknown) =>
   typeof value === "number" && Number.isFinite(value) ? value : 0;
 
@@ -415,7 +398,7 @@ export class CombatNeat extends NeatPopulation<CombatBehavior> {
     if (this.random() < 0.5) return g;
     // Leave most connections free. Reduce competing random signals on the
     // seeded controls so that a small angular error still changes direction.
-    const links: [string, string, number][] = [
+    const links: [string, NeatAction, number][] = [
       ["opponent_yaw_error","yaw_delta",3.8], ["opponent_pitch_error","pitch_delta",3.5],
       ["opponent_yaw_velocity","yaw_delta",0.12], ["opponent_pitch_velocity","pitch_delta",0.12],
       ["opponent_yaw_acceleration","yaw_delta",0.03], ["opponent_pitch_acceleration","pitch_delta",0.03],
@@ -425,7 +408,7 @@ export class CombatNeat extends NeatPopulation<CombatBehavior> {
       ["crosshair_on_target","attack",0.6], ["attack_ready","attack",0.4],
       ["target_within_reach","attack",0.5], ["bias","attack",-0.94],
     ];
-    const output = (name: string) => inputNames.length + 1 + outputNames.indexOf(name);
+    const output = (name: NeatAction) => inputNames.length + 1 + actionIndex[name];
     const seeded = new Set(links.map(([, name]) => output(name)));
     for (const e of g.connections) if (seeded.has(e.to)) e.weight *= 0.04;
     for (const [sensor, control, weight] of links) {
@@ -448,7 +431,7 @@ export class CombatNeat extends NeatPopulation<CombatBehavior> {
     super(
       spec,
       inputNames.length,
-      outputNames.length,
+      neatActions.length,
       combatBehaviorNiche,
       spec.component === "pipeline" && spec.combat === "C5" && !spec.combatDuel && !spec.continuous
         ? 0.15
@@ -479,7 +462,7 @@ export class CombatNeat extends NeatPopulation<CombatBehavior> {
       const saved = checkpoint.resumeState;
       if (!saved) {
         if (spec.combatRebatch) throw new Error("Changing combat batch size requires a resumable checkpoint");
-        this.restoreLegacyPopulation(checkpoint, spec.combat, inputNames, outputNames);
+        this.restoreLegacyPopulation(checkpoint, spec.combat, inputNames, neatActions);
         return;
       }
       if (
@@ -487,11 +470,11 @@ export class CombatNeat extends NeatPopulation<CombatBehavior> {
         checkpoint.seed !== spec.seed ||
         (!spec.combatTransfer && !spec.combatRebatch && checkpoint.agents !== spec.agents)
       ) throw new Error("Combat checkpoint cannot restore the complete NEAT state");
-      this.restorePopulation(checkpoint, inputNames, outputNames, !!spec.combatTransfer);
+      this.restorePopulation(checkpoint, inputNames, neatActions, !!spec.combatTransfer);
       if (spec.combatRecall) {
         const {runId, slot} = spec.combatRecall;
         const prior = upgradeCheckpoint(JSON.parse(readFileSync(resolve(root, runId, "checkpoint.json"), "utf8")));
-        this.restoreTeacher(prior, slot, inputNames, outputNames);
+        this.restoreTeacher(prior, slot, inputNames, neatActions);
       }
       if (spec.combatRebatch) this.episode = combatRebatchEpisode(
         checkpoint.episode, checkpoint.generation, checkpoint.agents, spec.agents, this.trial(1).population, spec.combatDuel || spec.continuous,
@@ -517,7 +500,7 @@ export class CombatNeat extends NeatPopulation<CombatBehavior> {
           ),
         ),
       );
-      this.loadCandidate(checkpoint, spec.combatCandidate, inputNames, outputNames);
+      this.loadCandidate(checkpoint, spec.combatCandidate, inputNames, neatActions);
       if (spec.combatOpponent) {
         const other = new CombatNeat({...spec, combatOpponent:undefined,
           combatSource:spec.combatOpponent.runId, combatCandidate:spec.combatOpponent.slot}, root);
@@ -563,14 +546,14 @@ export class CombatNeat extends NeatPopulation<CombatBehavior> {
   act(index: number, observation: PolicyObservation): Action {
     const output = this.activate(index, observation.tick, inputNames, () => combatFeatures(observation, this.motion.get(index)));
     if (!output) return {};
-    const sneak = output[8] > 0.5 && output[8] > output[5];
+    const sneak = output[actionIndex.sneak] > 0.5 && output[actionIndex.sneak] > output[actionIndex.sprint];
     const controls = {
-      forward: output[0] > 0,
-      back: output[1] > 0 && output[0] <= 0,
-      left: output[2] > 0 && output[3] <= 0,
-      right: output[3] > 0 && output[2] <= 0,
-      jump: output[4] > 0,
-      sprint: output[5] > 0 && !sneak,
+      forward: output[actionIndex.forward] > 0,
+      back: output[actionIndex.back] > 0 && output[actionIndex.forward] <= 0,
+      left: output[actionIndex.left] > 0 && output[actionIndex.right] <= 0,
+      right: output[actionIndex.right] > 0 && output[actionIndex.left] <= 0,
+      jump: output[actionIndex.jump] > 0,
+      sprint: output[actionIndex.sprint] > 0 && !sneak,
       sneak,
     };
     const pose = observation.inputs.channels["self.pose"]?.data as
@@ -580,30 +563,30 @@ export class CombatNeat extends NeatPopulation<CombatBehavior> {
     );
     const cues = observation.combat?.cues;
     const slot = cues?.selectedSlot;
-    const press = Math.max(output[12], output[13]) > 0.5 && output[12] !== output[13];
+    const press = Math.max(output[actionIndex.hotbar_next], output[actionIndex.hotbar_previous]) > 0.5 && output[actionIndex.hotbar_next] !== output[actionIndex.hotbar_previous];
     const previous = this.switches.get(index);
     const hotbarSlot = press && !previous?.held && !previous?.remaining
-      ? usefulSlot(cues, output[12] > output[13] ? 1 : -1) : undefined;
+      ? usefulSlot(cues, output[actionIndex.hotbar_next] > output[actionIndex.hotbar_previous] ? 1 : -1) : undefined;
     const switchSlot = hotbarSlot !== undefined;
     this.switches.set(index, { held: press, remaining: switchSlot ? 6 : Math.max(0, (previous?.remaining ?? 0) - 1) });
-    const useOffhand = !switchSlot && output[15] > 0.5 && cues?.offhandConsumable;
-    const useMain = !switchSlot && output[14] > 0.5 && slot !== undefined && cues?.hotbar[slot]?.consumable;
-    const consume = useOffhand && (!useMain || output[15] > output[14]) ? "off" : useMain ? "main" : undefined;
-    const use = !switchSlot && !consume && output[11] > 0.2 &&
+    const useOffhand = !switchSlot && output[actionIndex.consume_offhand] > 0.5 && cues?.offhandConsumable;
+    const useMain = !switchSlot && output[actionIndex.consume_main] > 0.5 && slot !== undefined && cues?.hotbar[slot]?.consumable;
+    const consume = useOffhand && (!useMain || output[actionIndex.consume_offhand] > output[actionIndex.consume_main]) ? "off" : useMain ? "main" : undefined;
+    const use = !switchSlot && !consume && output[actionIndex.use] > 0.2 &&
       ["bow", "crossbow", "trident"].includes(observation.combat?.weapon ?? "");
-    const block = !switchSlot && !consume && output[10] > 0.2 && !!observation.combat?.shield &&
-      (!use || output[10] >= output[11]);
+    const block = !switchSlot && !consume && output[actionIndex.block] > 0.2 && !!observation.combat?.shield &&
+      (!use || output[actionIndex.block] >= output[actionIndex.use]);
     return {
       controls,
-      attack: !switchSlot && !consume && output[9] > 0.2 && !sneak && !bowLike && !block && !use,
+      attack: !switchSlot && !consume && output[actionIndex.attack] > 0.2 && !sneak && !bowLike && !block && !use,
       block,
       use: use && !block,
       ...(hotbarSlot !== undefined ? { hotbarSlot } : {}),
       ...(consume ? { consume } : {}),
       look: {
-        yaw: number(pose?.yaw) + output[6] * 0.25,
+        yaw: number(pose?.yaw) + output[actionIndex.yaw_delta] * 0.25,
         pitch: clamp(
-          number(pose?.pitch) + output[7] * 0.12,
+          number(pose?.pitch) + output[actionIndex.pitch_delta] * 0.12,
           -Math.PI / 2,
           Math.PI / 2,
         ),
@@ -627,7 +610,7 @@ export class CombatNeat extends NeatPopulation<CombatBehavior> {
       resumeRunId: this.spec.combatResume,
       ...state,
       inputs: inputNames,
-      outputs: outputNames,
+      outputs: neatActions,
       resumeState: {
         ...state.resumeState,
         duelPopulationPairingFrom: this.spec.combatDuel ? this.duelPopulationPairingFrom : undefined,
@@ -643,7 +626,7 @@ export class CombatNeat extends NeatPopulation<CombatBehavior> {
       candidate !== undefined
         ? this.genomes[candidate]
         : (this.champion ?? this.genomes[0]);
-    const { hyperparameters, ...topology } = this.inspectTopology(genome, inputNames, outputNames);
+    const { hyperparameters, ...topology } = this.inspectTopology(genome, inputNames, neatActions);
     return {
       implementation:
         role === "policy" ? "CombatNeatPolicy" : "CombatNeatEvolution",

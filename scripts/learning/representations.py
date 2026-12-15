@@ -1,14 +1,30 @@
 """Reusable progression and perception embeddings."""
 import hashlib
+import json
+from pathlib import Path
 import torch
 from torch import nn
 
 
-def item_id(name):
-    return 1 + int.from_bytes(hashlib.sha256(name.removeprefix("minecraft:").encode()).digest()[:2], "big") % 4096
+# Keep embedding widths and the original hash mapping for existing artifacts.
+ITEM_VERSION = "registry-1.18.1-v1"
+LEGACY_ITEMS = "hash-4096"
+_registry = json.loads((Path(__file__).resolve().parents[2] / "docs/player-outputs/items.json").read_text(encoding="utf8"))
+ITEMS = {r["identifier"].removeprefix("minecraft:"): r["registryId"] + 1 for r in _registry["items"]}
+if len(set(ITEMS.values())) != len(_registry["items"]) or not all(0 < i < 2048 for i in ITEMS.values()):
+    raise ValueError("Invalid item registry")
 
 
-def inventory_tokens(slots):
+def item_id(name, version=ITEM_VERSION):
+    name = name.removeprefix("minecraft:")
+    if version == LEGACY_ITEMS:
+        return 1 + int.from_bytes(hashlib.sha256(name.encode()).digest()[:2], "big") % 4096
+    if version != ITEM_VERSION:
+        raise ValueError("Unsupported inventory encoding")
+    return ITEMS.get(name, 4096)  # zero is padding
+
+
+def inventory_tokens(slots, version=ITEM_VERSION):
     tokens = [[0, 0., 0.] for _ in range(46)]
     for index, slot in enumerate(slots):
         if not slot:
@@ -18,7 +34,7 @@ def inventory_tokens(slots):
         name = item.get("name") if isinstance(item, dict) else item
         count = item.get("count", 1) if isinstance(item, dict) else slot.get("count", 1)
         if name and 0 <= i < len(tokens):
-            tokens[i] = [item_id(name), count / 64, (i + 1) / 46]
+            tokens[i] = [item_id(name, version), count / 64, (i + 1) / 46]
     return tokens
 
 
@@ -69,7 +85,13 @@ class ProgressionNetwork(nn.Module):
                 if ingredient in encoder.item_indexes:
                     features[i, len(actions)+2+encoder.item_indexes[ingredient]] = count / 64
         self.register_buffer("graph", features)
-        self.register_buffer("ids", torch.tensor([item_id(g.split(":")[-1]) for g in goals]))
+        # Non-item goals retain independent identities in the frozen teacher order.
+        ids = [item_id(g.split(":")[-1], encoder.item_version) for g in goals]
+        if encoder.item_version == ITEM_VERSION:
+            if len(goals) > 2048:
+                raise ValueError("Goal catalogue exceeds reserved embedding space")
+            ids = [2048 + i if token == 4096 else token for i, token in enumerate(ids)]
+        self.register_buffer("ids", torch.tensor(ids))
         self.goal = nn.Linear(features.size(1) + 16, 32)
         self.query = nn.Linear(width, 32)
         if self.mode == "candidate":

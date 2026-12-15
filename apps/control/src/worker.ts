@@ -1,5 +1,9 @@
+import {sceneAnnotation} from "../../../packages/agents/src/scene-annotations.js";
+import {recordableEpisode} from "./observation-collection.js";
+import {exploration,routeSkill} from "./skill-router.js";
+import { SkillTiming, sampleServerTick } from "./skill-timing.js";
 import {trainingEpisodes,episodeCheckpoint,neatMetrics} from "./training-episodes.js";
-import {curriculumSession} from "../../../packages/core/src/phase3.js";
+import {curriculumSession,phaseGeneralist} from "../../../packages/core/src/phase3.js";
 import {savedSession} from "../../../packages/core/src/skill-course.js";
 import { eligibleAttempt, recordSplit, speedrunReward, type SpeedrunClock } from "../../../packages/core/src/speedrun.js";
 import { publishPhase3Checkpoint } from "./phase3-checkpoint.js";
@@ -206,19 +210,20 @@ const policyObservation = (
 let forceEndGeneration = false;
 let playbackJournal: Promise<void> = Promise.resolve();
 let inputJournal: Promise<void> = Promise.resolve();
+let recordedBytes = 0;
 async function recordInputs(
   username: string,
   phase: string,
   frame: AgentInputFrame | undefined,
   episode: number,
 ) {
-  if (!spec.inputs?.record || !frame) return;
-  inputJournal = inputJournal.then(() =>
-    appendFile(
-      resolve(dir, "inputs.jsonl"),
-      JSON.stringify({ username, phase, episode, frame }) + "\n",
-    ),
-  );
+  if (!spec.inputs?.record || !frame || !recordableEpisode(spec,episode)) return;
+  const boundedRecording=spec.stage==="skill" || !!spec.curriculum;
+  const limit=64*1024*1024;
+  if(boundedRecording && recordedBytes>=limit)return;
+  const line=JSON.stringify({ username, phase, episode, frame, annotation:phase==="before"?sceneAnnotation(frame):undefined }) + "\n";
+  if(boundedRecording && (recordedBytes+=Buffer.byteLength(line))>limit)return;
+  inputJournal = inputJournal.then(() => appendFile(resolve(dir, "inputs.jsonl"),line));
   await inputJournal;
 }
 const send = (m: WorkerMessage) => {
@@ -289,6 +294,7 @@ function requestArena(username?: string, arena?: NonNullable<RunSpec["arena"]>) 
   });
 }
 let pilotBusy = false;
+let parkAfterEpisode = false;
 let paused = spec.startPaused ?? false,
   stopping = false;
 process.on(
@@ -463,6 +469,7 @@ process.on(
         });
       }
     }
+    if (m.type === "park") parkAfterEpisode = true;
     if (m.type === "pause") {
       paused = true;
       delete playback.manual;
@@ -638,14 +645,14 @@ async function respawnMember(member: (typeof members)[number], index: number) {
     message: `${member.state.username} respawned.`,
   });
 }
-const bounded = async <T>(promise: Promise<T>, ms = 30000): Promise<T> => {
+const bounded = async <T>(promise: Promise<T>, ms = 30000, component = "Component"): Promise<T> => {
   let timeout: ReturnType<typeof setTimeout>;
   try {
     return await Promise.race([
       promise,
       new Promise<never>((_, reject) => {
         timeout = setTimeout(
-          () => reject(new Error(`Component exceeded ${ms}ms deadline`)),
+          () => reject(new Error(`${component} exceeded ${ms}ms deadline`)),
           ms,
         );
       }),
@@ -700,19 +707,25 @@ async function runSkillTrial(
   index: number,
   fixture: ReturnType<typeof skillFixture>,
   episode: number,
+  diagnostics?: SkillTiming,
+  shared?: {decisionState:import("@mlcraft/core").PolicyObservation["decisionState"];rememberFrame:(raw:import("@mlcraft/core").Observation)=>void},
 ) {
   const { env, state, policy } = member;
   let inferenceMs=0;
+  let observationMs = 0;
   const started = Date.now();
   const trial = await bounded(env.createSkillTrial!(fixture, index), 15000);
   let actions = 0,
     failures = 0;
   const observe = async () => {
+    const start = diagnostics ? performance.now() : 0;
     const raw = await bounded(Promise.resolve(env.observe(state.ticks)), 5000);
+    shared?.rememberFrame(raw);
     const skill = trial.inspect();
+    if (diagnostics) observationMs = performance.now() - start;
     return {
       raw,
-      observation: { ...policyObservation(raw, skill.target), skill },
+      observation: { ...policyObservation(raw, skill.target), decisionState:shared?.decisionState, skill },
     };
   };
   try {
@@ -722,12 +735,19 @@ async function runSkillTrial(
     for (let tick = 1; tick <= spec.ticksPerEpisode && !stopping; tick++) {
       timingTick = tick;
       const { observation } = current;
+      if(spec.inputs?.record) await recordInputs(state.username,"before",current.raw.inputs,episode);
       const inferenceStart=performance.now();
       const action = await bounded(policy.act(observation), 5000);
-      inferenceMs+=performance.now()-inferenceStart;
-      await bounded(trial.apply(action), 15000);
+      const sent = performance.now();
+      inferenceMs += sent - inferenceStart;
+      // Breaking an oak log by hand can take 15 s when started off the
+      // ground. Leave time for the server to acknowledge the block update.
+      const deadline = spec.curriculum && action.operation === "dig" ? 30000 : 15000;
+      await bounded(trial.apply(action), deadline, `Skill action ${action.operation ?? "move"} at tick ${tick}`);
+      const applied = diagnostics ? performance.now() : 0;
       actions++;
       await sleep(spec.tickMs);
+      diagnostics?.record(tick, observationMs, inferenceStart, sent, applied, performance.now());
       state.ticks++;
       current = await observe();
       const after = current.observation.skill;
@@ -986,7 +1006,7 @@ async function main() {
       reportAgents();
       await bounded(
         env.connect(),
-        backend.descriptor.id === "fabric" ? 120000 : 30000,
+        backend.descriptor.id === "fabric" ? 200000 : 30000,
       );
       state.status = "resetting";
       await updateObservation(member);
@@ -1054,33 +1074,41 @@ async function main() {
         reportTiming();
         const outcomes = await Promise.all(
           members.map(async (member, index) => {
-            if(scenario.events)return runArbitrated({job,scenario,episode,index,member,spec,dir,child:run.id,selector,policy:getPolicy,status:requestCombatStatus,observe:policyObservation,report:reportAgents,stop:()=>stopping,inspect:inference!.episode(member.state,episode,index)})
+            if(scenario.events)return runArbitrated({job,scenario,episode,index,member,spec,dir,child:run.id,selector,policy:getPolicy,status:requestCombatStatus,observe:policyObservation,record:spec.inputs?.record?raw=>recordInputs(member.state.username,"before",raw.inputs,episode):undefined,report:reportAgents,stop:()=>stopping,inspect:inference!.episode(member.state,episode,index)})
             const start = Date.now(),
               trace: DecisionTrace[] = [];
             const inspect = inference!.episode(member.state, episode, index);
+            const sample = job.fineTuneSelector && !job.heldOut ? exploration(scenario.seed,index) : undefined;
             for (const { op, fixture } of scenario.steps) {
               if (stopping) return;
               const skill = fixture.session;
-              member.policy=await getPolicy(skill,index)
               const observation = await bounded(
                 Promise.resolve(member.env.observe(member.state.ticks)),
               );
+              const context = await bounded(inspect(observation, op, fixture),60000);
+              const survival=member.env.survival?.();
+              const {decisionState,...routing}=routeSkill(selector?.version===2?selector:undefined,
+                job.composition.sources,op,observation,context,{
+                  air:survival?.air??20,burning:survival?.burning??!!observation.combat?.selfOnFire,
+                  threat:!!observation.combat?.targets.some(t=>t.sight?.visible),progress:0,
+                },skill.network,sample?.());
+              const selected=routing.selection?.selected;
+              // A trial supplies task-specific inputs and verification. Never feed
+              // the wrong observation layout to a frozen NEAT policy.
+              const mismatch=!!routing.selection && selected!==phaseGeneralist(skill.network);
+              if(!mismatch)member.policy=await getPolicy(selected?{...skill,source:job.composition.sources[selected]}:skill,index);
               member.state.curriculum = {
                 episode,
                 lesson: job.lesson,
-                network: skill.network,
+                network: selected??skill.network,
                 objective: operations[op][2],
                 completed: trace.length,
                 total: scenario.steps.length,
                 status: "Running",
               };
               reportAgents();
-              const context = await bounded(
-                inspect(observation, op, fixture),
-                60000,
-              );
               const row =
-                context.recall && !context.recalled
+                mismatch || (context.recall && !context.recalled)
                   ? undefined
                   : await runSkillTrial(
                       member,
@@ -1088,15 +1116,16 @@ async function main() {
                       context.recalled
                         ? { ...fixture, targets: context.recalled }
                         : fixture,
-                      episode,
+                      episode,undefined,{decisionState,rememberFrame:inspect.rememberFrame},
                     );
               const ok =
                 row?.result.status === "SUCCESS" &&
                 verifyDelta(op, fixture, row.before!, row.after!);
               const decision: DecisionTrace = {
                 ...context,
+                ...routing,
                 skill: op,
-                network: skill.network,
+                network: selected??skill.network,
                 goal: operations[op][2],
                 target: row?.target,
                 before: row?.before ?? observation.inventory,
@@ -1114,7 +1143,7 @@ async function main() {
                     : row.result.status,
                 reason: ok
                   ? undefined
-                  : !row
+                  : mismatch ? "Selected network incompatible with task" : !row
                     ? "Missing remembered target"
                     : (row.lastError ??
                       row.result.reason ??
@@ -1272,6 +1301,7 @@ async function main() {
           "Selected backend does not expose Phase 3C player controls and target feedback",
         );
       for await (const { episode, trial, heldOut } of episodes(async () => {
+        if (parkAfterEpisode && timingEpisode > 0) paused = true;
         if (paused) {
           send({ type: "paused" });
           while (paused && !stopping) await sleep(100);
@@ -1282,6 +1312,7 @@ async function main() {
         timingTick = 0;
         timingPhase = "preparing";
         reportTiming();
+        const setupStart = spec.skill.diagnostics ? performance.now() : 0;
         const fixture = skillFixture(
           savedSession(spec.skill),
           spec.seed,
@@ -1317,12 +1348,17 @@ async function main() {
         timingPhase = "training";
         reportTiming();
         const trialStart = performance.now();
-        const results = await Promise.all(
+        const diagnostics: SkillTiming | undefined = spec.skill.diagnostics
+          ? new SkillTiming(trialStart - setupStart, spec.tickMs, Math.max(1, Math.ceil(activeMembers.length * spec.ticksPerEpisode / 8192)))
+          : undefined;
+        const firstTick = diagnostics && sampleServerTick(requestCombatStatus);
+        const results: Awaited<ReturnType<typeof runSkillTrial>>[] = await Promise.all(
           activeMembers.map(({ member, index }) =>
-            runSkillTrial(member, index, fixture, episode),
+            runSkillTrial(member, index, fixture, episode, diagnostics),
           ),
         );
         const elapsedMs = Math.max(1, performance.now() - trialStart);
+        const lastTick = diagnostics && sampleServerTick(requestCombatStatus);
         const decisions = results.reduce(
           (sum, row) => sum + row.result.metrics.actions,
           0,
@@ -1373,6 +1409,7 @@ async function main() {
             }
           }
         const outcome = {
+          timing: diagnostics?.summary(elapsedMs, await firstTick, await lastTick),
           ...(fixture?.motorTask
             ? {
                 motorSkills: {
@@ -1548,6 +1585,7 @@ async function main() {
       tickCount = 0;
     }
     for await (const {episode,firstEpisode,trial:combatTrial,heldOut:combatHeldOut,retry,retrying} of episodes(async first=>{
+      if (!first && parkAfterEpisode) paused = true;
       if(!first)await hold();
     })) {
       const rehearsal = combatRehearsal(spec,episode);

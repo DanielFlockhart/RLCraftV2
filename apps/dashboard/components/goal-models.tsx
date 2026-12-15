@@ -1,5 +1,6 @@
 "use client";
-import { goalNetworks } from "../lib/training-progress";
+import { stageCode } from "../lib/training-stages";
+import { goalNetworks, evaluationProgress } from "../lib/training-progress";
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import {
@@ -75,7 +76,7 @@ export function GoalModels({
   runs?: Run[];
 }) {
   const multi = stage !== "phase1a";
-  const code = stage.slice(5).toUpperCase();
+  const code = stageCode(stage);
   const [snapshot, setData] = useState<GoalModelSnapshot>();
   const data = snapshot && {
     ...snapshot,
@@ -254,7 +255,7 @@ export function GoalModels({
         {legacyService && (
           <p className="notice" role="status">
             The control service is running an earlier version. Restart it
-            between runs to enable Phase 1E, decision reviews and live
+            between runs to enable Phase 2D, decision reviews and live
             validation.
           </p>
         )}
@@ -565,7 +566,7 @@ export function GoalModels({
                   <td>
                     <span className={`badge ${job.status}`}>{job.status}</span>
                   </td>
-                  <td>{job.phase ?? "—"}</td>
+                  <td>{evaluationProgress(job) ?? job.phase ?? "—"}</td>
                   <td>
                     {percentage(
                       job.evaluation?.splits.validation.top1 ??
@@ -702,7 +703,11 @@ export function GoalModels({
                               {value.ambiguous_rows ?? "—"})
                             </td>
                             <td>{percentage(value.raw_ece ?? null)}</td>
-                            <td>{percentage(value.prerequisite_error_rate ?? null)}</td>
+                            <td>
+                              {percentage(
+                                value.prerequisite_error_rate ?? null,
+                              )}
+                            </td>
                           </tr>
                         ),
                       )}
@@ -716,7 +721,8 @@ export function GoalModels({
                   independently. Raw top 1 measures the network before legality
                   filtering; a single valid candidate can make masked accuracy
                   high even before learning. Prerequisite error measures masked
-                  disagreements when the teacher requests acquisition, retrieval or preparation.
+                  disagreements when the teacher requests acquisition, retrieval
+                  or preparation.
                 </p>
                 <details>
                   <summary>Compare models on this dataset</summary>

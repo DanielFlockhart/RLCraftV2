@@ -1,3 +1,4 @@
+import { neatSchemaMigration } from "./neat-schema.js";
 import type { Action, ModelInspection, PolicyObservation, RunSpec } from "@mlcraft/core";
 import {
   MOTOR_TRIALS_PER_EVOLUTION,
@@ -52,34 +53,10 @@ export type SpeciesLineage = {
 };
 type SpeciesGroup = SpeciesLineage & { members: Genome[]; offspring: number };
 
-export function upgradeNeatSchema(checkpoint: any, inputs: string[], outputs: string[]) {
-  const priorInputs = checkpoint.inputs;
-  const priorOutputs = checkpoint.outputs;
-  if (JSON.stringify(priorInputs) === JSON.stringify(inputs) &&
-      JSON.stringify(priorOutputs) === JSON.stringify(outputs)) return checkpoint;
-  if (!Array.isArray(priorInputs) || !Array.isArray(priorOutputs) ||
-      priorInputs.some((name) => !inputs.includes(name)) ||
-      priorOutputs.some((name) => !outputs.includes(name)) ||
-      new Set(priorInputs).size !== priorInputs.length ||
-      new Set(priorOutputs).size !== priorOutputs.length) return checkpoint;
-
-  const firstOldHidden = priorInputs.length + 1 + priorOutputs.length;
-  const shift = inputs.length + outputs.length + 1 - firstOldHidden;
-  const mapId = (id: number) => {
-    if (id < priorInputs.length) return inputs.indexOf(priorInputs[id]);
-    if (id === priorInputs.length) return inputs.length;
-    if (id < firstOldHidden) return inputs.length + 1 + outputs.indexOf(priorOutputs[id - priorInputs.length - 1]);
-    return id + shift;
-  };
-  const addedNodes = [
-    ...inputs.flatMap((name, id) => priorInputs.includes(name) ? [] : [{ id, depth: 0 }]),
-    ...outputs.flatMap((name, index) => priorOutputs.includes(name) ? [] : [{ id: inputs.length + 1 + index, depth: 1 }]),
-  ];
-  const remap = (genome: Genome) => ({
-    ...genome,
-    nodes: [...genome.nodes.map((node) => ({ ...node, id: mapId(node.id) })), ...addedNodes],
-    connections: genome.connections.map((edge) => ({ ...edge, from: mapId(edge.from), to: mapId(edge.to) })),
-  });
+export function upgradeNeatSchema(checkpoint: any, inputs: readonly string[], outputs: readonly string[]) {
+  const migration = neatSchemaMigration(checkpoint.inputs, checkpoint.outputs, inputs, outputs);
+  if (!migration) return checkpoint;
+  const { mapId, remap } = migration;
   const saved = checkpoint.resumeState;
   return {
     ...checkpoint,
@@ -294,7 +271,9 @@ export abstract class NeatPopulation<Behavior> {
       const start = Math.floor(this.random() * direct.length);
       let connection = direct[start];
       // Ensure enough edges remain to seed every requested node.
-      pathLength = Math.max(pathLength, remaining - (direct.length - 1) * maxDepth);
+      // Repeated midpoints approach depth 1. Beyond 53 splits the next
+      // midpoint rounds to the output itself, making the genome unrestorable.
+      pathLength = Math.min(53, Math.max(pathLength, remaining - (direct.length - 1) * maxDepth));
       direct[start] = direct[direct.length - 1];
       direct.pop();
       // Splitting the edge into the output extends this path by one hidden level.

@@ -34,6 +34,7 @@ export class Store {
       CREATE INDEX IF NOT EXISTS runs_by_status ON runs(status);
       CREATE INDEX IF NOT EXISTS timed_attempts ON runs(id) WHERE json_extract(body,'$.timing.speedrun') IS NOT NULL;
       CREATE TABLE IF NOT EXISTS skill_plans(id TEXT PRIMARY KEY, status TEXT NOT NULL, body TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS training_rotation(name TEXT PRIMARY KEY, body TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS motor_full_runs(id TEXT PRIMARY KEY, status TEXT NOT NULL, body TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS motor_terrain_runs(id TEXT PRIMARY KEY, status TEXT NOT NULL, body TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS combat_full_runs(id TEXT PRIMARY KEY, status TEXT NOT NULL, body TEXT NOT NULL);
@@ -61,6 +62,13 @@ export class Store {
     this.simulations = new SimulationStore(this.db);
     this.archive = new ArchiveQueue(this.db);
     this.archive.configure();
+  }
+  rotation<T>(name: "slot" | "schedule"): T | undefined {
+    const row = this.db.prepare("SELECT body FROM training_rotation WHERE name=?").get(name);
+    return row ? JSON.parse(String(row.body)) : undefined;
+  }
+  saveRotation(name: "slot" | "schedule", state: unknown) {
+    this.db.prepare("INSERT OR REPLACE INTO training_rotation VALUES(?,?)").run(name, JSON.stringify(state));
   }
   saveSkillPlan(
     plan: import("../../../packages/core/src/skill-plan.js").SkillPlan,

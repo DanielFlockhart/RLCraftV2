@@ -2,9 +2,17 @@
 
 Each phase from 3A through 3L trains one generalist. Use the six training tabs to launch a Full Run, review Performance, inspect Architectures, continue Checkpoints, run a frozen Evaluation or change Settings. Each phase has an independent population. The 3D generalist uses the [PvP curriculum](combat-evolution.md) and its existing checkpoints.
 
-Outside combat, use the first network ID in the phase as its stable identifier. The API defaults to `generalist: true`. Other task IDs identify exercises within a phase. 3A uses the [96-lesson motor curriculum](phase3a-motor.md) and 3B uses the [48-lesson locomotion curriculum](locomotion-training.md). 3E through 3L each have [48 player lessons](player-lessons.md), including six examinations. The input and output names stay fixed within a phase.
+Outside combat, use the first network ID in the phase as its stable identifier. The API defaults to `generalist: true`. Other task IDs identify exercises within a phase. 3A uses the [96-lesson motor curriculum](phase3a-motor.md) and 3B uses the [48-lesson locomotion curriculum](locomotion-training.md). 3E through 3L each have [48 player lessons](player-lessons.md), including six examinations. Inputs stay fixed within a phase. All 12 phases use the same ordered set of [43 NEAT action nodes](../packages/core/src/neat-actions.ts).
 
-Full Run starts at the selected lesson. The default generalist gates are 80% for lessons and 85% for examinations. The paired previous-lesson check allows a decline of 10 percentage points by default. Set `continueMixed` on a run starting at lesson zero to continue after all lessons qualify. Scored scenarios and held-out scenarios then cycle through the curriculum independently. Pause or cancel to stop mixed practice.
+Full Run starts at the selected lesson. The default generalist gates are 80% for lessons and 85% for examinations. Training stays on the selected lesson after a review, including when a candidate qualifies. **Previous lesson** and **Next lesson** move the population after the current segment finishes. Skipping a lesson does not qualify it. At the final lesson, **Start mixed practice** switches to ongoing practice. **Previous lesson** returns to the final lesson. Pause or cancel to stop training.
+
+## Retention and controls
+
+The retention table compares a frozen candidate with a saved champion using the same layouts. Non-combat reviews rotate through earlier qualifications, even when the current lesson fails its screen. A decline of more than ten percentage points by default triggers a second comparison on new layouts. A confirmed decline queues extra scored practice with the saved champion available for recall. A later successful comparison clears the flag. The first failed comparison still blocks qualification for that review. Confirmed weak skills get priority, with every fourth review reserved for rotation. Cumulative exams also check the previous qualified lesson and earlier module exams before qualification. Mixed practice checks retention every three generations when champions are available.
+
+Use **Agents per batch** to schedule a change or cancel the pending request. The current worker and any review keep their original batch size. A new training block can apply the requested size after a complete generation. Population size and generation count stay fixed. Episode numbers can change because they count batches. Duel batches must be even and divide the population.
+
+**Performance** shows the latest timed batch, including setup, observation, inference, action application, dispatch spread and late wake-ups. Server tick counts require plugin support. Older workers have no timing samples. Older controllers can show saved retention evidence and will expose new actions after their next normal restart.
 
 ## Shared training components
 
@@ -14,7 +22,7 @@ The [workspace hook](../apps/dashboard/components/use-training-workspace.ts) loa
 
 The [Full Run controller](../apps/control/src/full-run.ts) coordinates polling, persistence, pause, resume, cancellation and shutdown. Each phase supplies its own plan format, progression rules and response to failure. The [episode loop](../apps/control/src/training-episodes.ts) and learner use the same population batch calculation. They preserve episode numbering across resumes and retry the same batch after an invalid setup. The [commit journal](../apps/control/src/combat-commit.ts) protects the checkpoint and trial logs together. Its existing file name stays unchanged for compatibility. [Recovery](../apps/control/src/recovery.ts) checks plan ownership before attaching a replacement worker.
 
-The [practice scheduler](../packages/core/src/skill-sampling.ts) excludes held-out and frozen trials. In new lesson plans, two of every ten scored layouts rotate through earlier practical lessons and one prioritises a weak exercise. A failed review can prioritise its weakest recorded exercise when training resumes. Mixed practice uses its own cycle. Existing plans keep their previous schedules. Combat can revisit a weak encounter on the second scored layout every fourth generation, outside duels.
+The [practice scheduler](../packages/core/src/skill-sampling.ts) excludes held-out and frozen trials. In new lesson plans, two of every ten scored layouts rotate through earlier practical lessons and one prioritises a weak exercise. A failed review can prioritise its weakest recorded exercise when training resumes. Mixed practice uses its own cycle with targeted corrections on scored layouts. Existing workers finish with their saved settings. Combat can revisit a weak encounter on the second scored layout every fourth generation, outside duels.
 
 The [registry](../packages/agents/src/registry.ts) associates each run with its own population. The [policy and trainer](../packages/agents/src/neat-runtime.ts) share assignment, reward accounting, episode completion and inspection. The [NEAT population](../packages/agents/src/neat-learning.ts) handles evolution, resume, transfer, recall, frozen candidates and legacy population recovery. Phase implementations supply inputs, actions, behaviour measurements and checkpoint metadata.
 
@@ -32,13 +40,27 @@ The controller varies layouts, materials and hotbar contents by scenario. Batche
 
 The tool replacement lesson requires an updated ViewerGuard plugin for initial item durability. Install the plugin and restart the managed services during a maintenance window. Preserve any paused training checkpoints.
 
-## Full Run outside combat
+## Breadth-first training
 
-Select a starting lesson and optionally a saved checkpoint from the same phase. Generations sets the budget per lesson. Use the plan controls to pause, resume or cancel. A paused lesson plan reserves Minecraft until resumed or cancelled.
+Open **Architecture → Player skills → Run Breadth-First Training**. The controller cycles through 3A to 3L and repeats, even with the dashboard closed. With both local servers configured, the default is 60 minutes each for 3A and 3B together, then 3C and 3D, and so on. Select one parallel phase to train sequentially. Duration and parallelism changes apply at the next switch.
 
-The controller trains up to three generations initially and extends by up to two while the last two generations average at least two percentage points more training successes than the preceding one. It screens up to three distinct retained population slots on the same four frozen scenarios. The top slot must meet the gate to reach two independent eight-scenario panels. Module and comprehensive exams in 3A, 3B and 3E through 3L use one scenario per covered exercise on each panel. Pooled success on the confirmation panels determines promotion, subject to any module and retention gates. Failure allows further training within budget and ends as unqualified when exhausted. Success transfers the population and recalls the selected genome with fresh scores. After the first promotion, paired evaluations compare the new and previous winners on the previous lesson. The dashboard shows the change in percentage points. Promotion requires passing the retention gate.
+Each timer counts running workers, including evaluation. World changes, queue time and gaps between workers do not use the budget. At the limit, the controller finishes the current episode or evaluation panel, checks the saved population with the learner, and releases the worker. The next group waits for both servers. **Pause** saves the remaining time. **Resume** continues that group. **Next pair** ends the current turn early. **Stop** releases the servers for manual use and keeps the plans for a future start.
 
-The API accepts the session fields below except evaluate at POST `/phase3/skills/full-runs`, plus an optional threshold from 0.01 to 1. GET on the same path lists plans, panel scores, checkpoint IDs and qualified population slots. POST to `/phase3/skills/full-runs/:id/:action` with pause, resume or cancel. A qualifying slot can differ from the training champion. Keep its original checkpoint. The manual frozen champion button still evaluates the training champion.
+During rotation, qualified lessons advance automatically. Combat also advances after completed duel reviews. Unqualified lessons resume on their next turn and final mixed practice continues across loops. Manual controls for changing training are locked while the rotation owns a server.
+
+The primary controller stores the schedule in SQLite. With the local secondary controller on port 4101, phases 3A, 3C, 3E, 3G, 3I and 3K stay on that server. Keep both data directories and their run artifacts together when backing up. Each server saves an additional plan and checkpoint copy under `rotation/<phase>/<timestamp>` in its data directory. A failed verification blocks the switch. Check the displayed error and restore the matching checkpoint before continuing.
+
+## Manual Full Run outside combat
+
+Select a starting lesson and optionally a saved checkpoint from the same phase. Generations sets the initial budget per lesson. Use the plan controls to pause, resume or cancel. A paused lesson plan reserves Minecraft until resumed or cancelled.
+
+A Full Run stays on the selected lesson after a pass or a failure. The generation count controls the initial training schedule. Once the budget is exhausted, each review is followed by another generation and a fresh review. A passing result saves the best qualified champion for that lesson. Only an explicit lesson change moves the population. A skipped lesson remains unqualified. The controller finishes the active training or evaluation block before switching. At the final lesson, the same action starts mixed practice. The legacy `continueMixed` setting no longer triggers a transition.
+
+Use Resume to continue an older plan marked `unqualified`. The controller retries interrupted workers after 30 seconds, resuming from committed progress when available. Frozen evaluations repeat with the same seed. Pause and cancel still take priority.
+
+The controller trains up to three generations initially and extends by up to two while the last two generations average at least two percentage points more training successes than the preceding one. It screens up to three distinct retained population slots on the same four frozen scenarios. The top slot must meet the gate to reach two independent eight-scenario panels. Module and comprehensive exams in 3A, 3B and 3E through 3L use one scenario per covered exercise on each panel. Pooled success on the confirmation panels determines promotion, subject to any module and retention gates. When switching lessons, the controller transfers the population and recalls the previously qualified genome when available. After the first promotion, paired evaluations compare the candidate against a saved winner on that winner's lesson. The dashboard shows the change in percentage points. Promotion requires passing the retention gate.
+
+The API accepts the session fields below except evaluate at POST `/phase3/skills/full-runs`, plus an optional threshold from 0.01 to 1. GET on the same path lists plans, panel scores, checkpoint IDs and qualified population slots. POST to `/phase3/skills/full-runs/:id/:action` with `pause`, `resume`, `cancel` or `next-lesson`. A qualifying slot can differ from the training champion. Keep its original checkpoint. The manual frozen champion button still evaluates the training champion.
 
 The plan and segment number survive controller restarts. Training commits cover the checkpoint, episode, trial metrics, skill outcomes and completed generation summary. Recovery checks the digest and repairs partial log writes before continuing. Legacy checkpoints remain readable. Interrupted evaluations restart with the same panel settings when retried.
 
@@ -66,7 +88,7 @@ The controller refuses to prepare worlds while another Minecraft worker or activ
 
 ## What the networks learn
 
-The [task catalogue](../packages/core/src/phase3.ts) keeps task IDs stable for existing observations, scenario fixtures and saved models. 3E through 3L use the [expanded player catalogue](../packages/core/src/player-lessons.ts). The [arena builder](../packages/core/src/skill-arenas.ts) creates separate survival cells, target positions, equipment, containers and mobs. The 11 non-combat generalists run in the interaction world. They use the shared NEAT engine with task-specific action outputs, relative target and pose features, local depth and feedback about the current interaction. Movement and camera commands can be combined with one inventory or interaction operation. Mineflayer carries out operations such as crafting a specified recipe or transferring a quantity. These lessons teach operation choice and timing. They do not train individual GUI mouse clicks, recipe discovery or long-range planning.
+The [task catalogue](../packages/core/src/phase3.ts) keeps task IDs stable for existing observations, scenario fixtures and saved models. 3E through 3L use the [expanded player catalogue](../packages/core/src/player-lessons.ts). The [arena builder](../packages/core/src/skill-arenas.ts) creates separate survival cells, target positions, equipment, containers and mobs. The 11 non-combat generalists run in the interaction world. They use the shared NEAT engine with shared action outputs, relative target and pose features, local depth and feedback about the current interaction. Movement and camera commands can be combined with one inventory or interaction operation. Mineflayer carries out operations such as crafting a specified recipe or transferring a quantity. These lessons teach operation choice and timing. They do not train individual GUI mouse clicks, recipe discovery or long-range planning.
 
 ### Phase 3D combat
 
@@ -76,7 +98,7 @@ The [shared NEAT engine](../packages/agents/src/neat-learning.ts) applies the co
 
 ## Player skill audit
 
-All 12 phase models use NEAT v3. The 11 non-combat networks receive 27 motor features and 18 skill features plus stage-specific observations. Their output heads combine camera control, optional movement and the operations listed below. Success is counted from game feedback. The 3D model uses the combat observation and action schema. Two scored scenarios drive selection and a third measures held-out performance. Adaptive reproduction uses only recent generations of the same network and lesson. Behavioural diversity includes alignment, operation use and changes, task progress, damage, recovery, water and mount state.
+All 12 phase models use NEAT v3. The 11 non-combat networks receive 27 motor features and 18 skill features plus stage-specific observations. The 3D model receives combat observations. Each lesson executes only the actions its rules allow. Success is counted from game feedback. Two scored scenarios drive selection and a third measures held-out performance. Adaptive reproduction uses only recent generations of the same network and lesson. Behavioural diversity includes alignment, operation use and changes, task progress, damage, recovery, water and mount state.
 
 | Stage | Skills | Current success evidence or boundary |
 | --- | --- | --- |
@@ -98,6 +120,8 @@ All 12 phase models use NEAT v3. The 11 non-combat networks receive 27 motor fea
 Future extensions include villager trading, farming, portals, dimensional traversal, riding land animals and equipment enhancement. These are proposals. Route planning and strategic selection belong to the existing planning and arbitration layers.
 
 ## Evidence and limits
+
+Older checkpoints load by action name. Newly added outputs start disconnected and can acquire connections during evolution. The architecture viewer shows all 43 actions, including disconnected ones. Loading or viewing a checkpoint leaves the original file unchanged.
 
 Each non-combat run saves its population, partial generation, innovations, diversity history and random state in `checkpoint.json`. The worker writes trial metrics to `interaction-trials.jsonl`, outcomes and inventory changes to `skill-results.jsonl`, and generation summaries to `evolution.jsonl`. Combat runs retain the combat artifact format. A completed session indicates that the configured trials finished. Evaluate a frozen checkpoint before relying on its behaviour.
 

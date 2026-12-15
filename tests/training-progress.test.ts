@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { GoalModelJob, Metric, Run } from "@mlcraft/core";
+import type { SkillPlan } from "../packages/core/src/skill-plan.js";
 import {
   goalProgress,
+  lessonProgress,
   runStage,
   segmentationProgress,
   sessionName,
   skillProgress,
+  skills,
   stepScore,
   type Plan,
 } from "../apps/dashboard/lib/training-progress.js";
@@ -31,6 +34,56 @@ const plan: Plan = {
   updatedAt: "2026-01-01",
   stages: [{ session: "C4", lastWinRate: 0.7 }, { session: "C5" }],
 };
+
+test("each skill starts at zero only when its history is available", () => {
+  for (const id of skills) {
+    assert.equal(lessonProgress(id, [], [])?.rate, 0);
+    assert.equal(lessonProgress(id, null, null), undefined);
+  }
+});
+
+test("lesson completion counts qualifications across the whole current course", () => {
+  const mining = {
+    settings: { network: "3C.1", generalist: true, step: 8 },
+    status: "running",
+    step: 12,
+    champions: [{ step: 8 }, { step: 11 }],
+  } as SkillPlan;
+  const earlier = { ...mining, status: "cancelled" as const, champions: [] };
+  const archived = {
+    ...mining,
+    settings: {
+      ...mining.settings,
+      network: "3A.1" as const,
+      motorVersion: 1 as const,
+    },
+  };
+  const history = [earlier, mining, archived];
+  assert.deepEqual(lessonProgress("phase3c", history, []), {
+    label: "Lessons qualified",
+    rate: 2 / 48,
+    value: "2 / 48",
+  });
+  assert.equal(lessonProgress("phase3a", history, [])?.value, "0 / 96");
+});
+
+test("combat counts qualified encounters, excluding duels and mixed practice", () => {
+  const combatPlan: Plan = {
+    ...plan,
+    stageIndex: 3,
+    stages: [
+      { session: "C4", champion: { session: "C4", runId: "winner" } },
+      { session: "C4", duel: true },
+      { session: "C5", lastWinRate: 1 },
+      { session: "C5", continuous: true },
+    ],
+  };
+  assert.deepEqual(lessonProgress("phase3d", [], [combatPlan]), {
+    label: "Lessons qualified",
+    rate: 0.5,
+    value: "1 / 2",
+  });
+});
 
 test("route preview, locomotion, motor and combat runs to the corresponding trainer", () => {
   const motor = { spec: { stage: "motor", motor: "M7" } } as Run;
@@ -66,7 +119,11 @@ test("weight recent outcomes by trial count and separate performance from run an
 });
 
 test("combat retries use the shared progress detail and keep the last score", () => {
-  const progress = skillProgress(undefined, { ...plan, retryRequested: true }, []);
+  const progress = skillProgress(
+    undefined,
+    { ...plan, retryRequested: true },
+    [],
+  );
   assert.equal(progress.detail, "Retrying C5");
   assert.equal(progress.metric?.rate, 0.7);
 });
@@ -114,6 +171,24 @@ test("zero scores are real results, and imports are distinct from trained models
   assert.equal(
     goalProgress({ ...goal, evaluation: undefined }).metric?.rate,
     0.8,
+  );
+  assert.equal(
+    goalProgress({
+      ...goal,
+      status: "running",
+      phase: "Loading evaluation · ood_test",
+      evaluation: undefined,
+    }).detail,
+    "Evaluating unseen scenarios",
+  );
+  assert.equal(
+    goalProgress({
+      ...goal,
+      status: "running",
+      phase: "Loading decision diagnostics",
+      evaluation: undefined,
+    }).detail,
+    "Checking decisions",
   );
   const job = {
     kind: "dataset",

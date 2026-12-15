@@ -18,6 +18,7 @@ import { Badge, format } from "./telemetry";
 import { TrainingWorlds } from "./worlds";
 
 type Props = {
+  mining?: boolean;
   data?: Snapshot;
   online: boolean;
   busy: boolean;
@@ -35,12 +36,15 @@ const tabs = [
 
 function selectScope(scope: string) {
   const params = new URLSearchParams({ view: "server" });
+  if (new URLSearchParams(window.location.search).get("server") === "3c")
+    params.set("server", "3c");
   if (scope === "minecraft") params.set("source", scope);
   else if (scope !== "all") params.set("run", scope);
   window.history.replaceState(null, "", "/?" + params);
 }
 
 export function ServerDashboard({
+  mining,
   data,
   online,
   busy,
@@ -123,6 +127,7 @@ export function ServerDashboard({
       </div>
       <div hidden={tab !== "worlds"}>
         <TrainingWorlds
+          mining={mining}
           online={online}
           serverStatus={server?.status}
           act={act}

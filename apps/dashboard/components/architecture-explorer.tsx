@@ -1,8 +1,9 @@
 "use client";
 import {currentCourse,newCourse} from "../../../packages/core/src/skill-course";
 
-import {isArbitration,arbitrationStages,isCurriculum,curriculum} from "../../../packages/core/src/curriculum";
-import { isGoal, isPerception,isMemory } from "../lib/training-progress";
+import {SelectorFlow,SelectorPreview} from "./skill-selector";
+import {isArbitration,isCurriculum,curriculum} from "../../../packages/core/src/curriculum";
+import { isGoal, isPerception,isWorkspaceStage } from "../lib/training-progress";
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import type {
@@ -12,7 +13,7 @@ import type {
   ModelInspection,
   Run,
 } from "@mlcraft/core";
-import { trainingStages, type TrainingStageId } from "../lib/training-stages";
+import { stageCode, trainingStages, type TrainingStageId } from "../lib/training-stages";
 import {
   active,
   isTrainer,
@@ -24,12 +25,15 @@ import {
 } from "../lib/training-progress";
 import { EncoderDiagram } from "./decision-review";
 import { PerceptionRecords } from "./perception-training";
+import { observationCoverage } from "../../../packages/core/src/observation-coverage";
 
+import { neatActions } from "../../../packages/core/src/neat-actions";
 import { generalistIds, networkPhase } from "../../../packages/core/src/phase3";
 import { CombatArchitectures } from "./combat-architecture";
 import { CombatLineage } from "./combat-lineage";
 import { useCombatLineage } from "./use-combat-lineage";
 import type { CombatHistory } from "../lib/combat-training-state";
+import { memoryFlow, memorySources } from "../lib/memory-flow";
 import { ArchitectureMap } from "./architecture-map";
 import { useTrainingProgress } from "./use-training-history";
 import { Status, metricText } from "./training-indicators";
@@ -39,13 +43,13 @@ import styles from "./architecture-map.module.css";
 const networkPath: Record<string, string[]> = {
   phase1a: ["Inventory + context", "MLP", "Goals + blocked"],
   phase1b: [
-    "Slots + state + optional 2D/2G features",
+    "Slots + state + optional 1H/1F features",
     "Item embeddings · 16",
     "Inventory · 32",
     "State encoder",
     "Goals + blocked",
   ],
-  phase1c: ["1B state design", "Goal graph · 32", "Dot product", "Goal scores"],
+  phase1c: ["1G state design", "Goal graph · 32", "Dot product", "Goal scores"],
   phase1d: [
     "Partial observations",
     "Known flags + slot embeddings",
@@ -58,24 +62,24 @@ const networkPath: Record<string, string[]> = {
     "Shared scorer · 16",
     "Score per goal",
   ],
-  phase2a: ["RGB · 64 × 48", "Residual CNN", "32 features", "RGB · 4 × 3"],
-  phase2b: ["RGB · 64 × 48", "Residual CNN", "Pixel logits", "5 classes"],
-  phase2c: ["Known + occupied · 7³", "3D CNN · 8", "32 features", "343 cells"],
+  phase2a: ["RGB · 64, 128 or 256 px wide", "Residual CNN", "32 features", "Colour, contrast & scene labels"],
+  phase2b: ["First-person RGB", "Residual CNN", "64 × 48 mask", "13 classes"],
+  phase2c: ["Known + occupied + hazards · 7³", "3D CNN · 8", "32 features", "Occupancy & footing"],
   phase2d: [
-    "2A + 2C + 2E + 2F",
+    "1A + 1B + 1C + 1D + 1E",
     "Audio + vitals",
-    "198 values incl. masks",
+    "230 values incl. channel availability",
     "32 features",
-    "431 targets",
+    "431 base + 23 context targets",
   ],
   phase2e: [
-    "16 × 6 entities",
+    "16 × 15 entity features",
     "4 attention heads",
     "32 features",
-    "Density + distance",
+    "Relevance, distance, movement & type",
   ],
-  phase2f: ["46 slot tokens", "16 item features", "32 features", "Slot counts"],
-  phase2g: ["1–3 fused frames", "GRU · 32", "431 next-frame targets"],
+  phase2f: ["46 slot tokens", "16 item features", "32 features", "Counts, tools & ingredients"],
+  phase2g: ["3, 8, 16 or 32 frames", "Local motion if available", "GRU · 32 to 256", "32 features", "Next observation + context"],
 };
 
 type GoalConfig = {
@@ -103,18 +107,19 @@ type ExplorerProps = {
 
 export function ArchitectureExplorer({ runs, metrics, online }: ExplorerProps) {
   const { history, progressFor } = useTrainingProgress(online, runs, metrics);
-  const [stageId, setStageId] = useState<TrainingStageId>();
+  const [path, setPath] = useState<TrainingStageId[]>([]);
+  const stageId = path.at(-1);
   const lineage = useCombatLineage(runs, online && stageId === "phase3d");
   const retry = history.plans.phase3d?.find(p => p.status === "running" && (p.retryRequested || p.retryAt));
   const combatHistory = {...lineage, retrying: retry?.stages[retry.stageIndex]?.session};
   return (
     <>
       <ArchitectureMap
+        collectionStatus={online ? history.collectionStatus : undefined}
+        recordedWorlds={online && history.recordings ? new Set(history.recordings.map(r=>r.world)).size : undefined}
+        recordingRuns={online ? runs.filter(r=>r.status==="running" && r.spec.inputs?.record).length : undefined}
         progressFor={progressFor}
-        onInspect={setStageId}
-        previewLive={
-          online && runs.some((run) => run.spec.preview && active(run.status))
-        }
+        onInspect={(id) => setPath([id])}
       />
       {stageId && (
         <ComponentDetails
@@ -126,7 +131,9 @@ export function ArchitectureExplorer({ runs, metrics, online }: ExplorerProps) {
           combatHistory={combatHistory}
           history={history}
           progress={stageId === "phase3d" && combatHistory.retrying ? undefined : isTrainer(stageId) ? progressFor(stageId) : undefined}
-          onClose={() => setStageId(undefined)}
+          onClose={() => setPath([])}
+          onInspect={(id) => setPath((steps) => [...steps, id])}
+          onBack={path.length > 1 ? () => setPath((steps) => steps.slice(0, -1)) : undefined}
         />
       )}
     </>
@@ -177,12 +184,16 @@ function ComponentDetails({
   history,
   progress,
   onClose,
+  onInspect,
+  onBack,
 }: ExplorerProps & {
   combatHistory: CombatHistory;
   stageId: TrainingStageId;
   history: ReturnType<typeof useTrainingProgress>["history"];
   progress?: Progress;
   onClose: () => void;
+  onInspect: (id: TrainingStageId) => void;
+  onBack?: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
@@ -203,6 +214,17 @@ function ComponentDetails({
   }>();
 
   const stage = trainingStages.find((item) => item.id === stageId)!;
+  const flow = memoryFlow(stageId);
+  const sources = memorySources(stageId);
+  const showSharedJobs = isWorkspaceStage(stageId) && flow?.mode !== "Automatic";
+  function stageLink(id: TrainingStageId) {
+    const target = trainingStages.find((item) => item.id === id)!;
+    return (
+      <button key={id} onClick={() => onInspect(id)}>
+        <b>{target.code}</b> {target.name}
+      </button>
+    );
+  }
   const jobs = (history.goals ?? []).filter(
     (j) => (j.stageId ?? "phase1a") === stageId,
   );
@@ -211,7 +233,7 @@ function ComponentDetails({
       ? (history.segmentation?.filter((job) => job.kind === "model") ?? [])
       : [];
   const plans =
-    isTrainer(stageId) && stageId !== "phase12" && !isGoal(stageId) && !isPerception(stageId) && !isMemory(stageId) && !isCurriculum(stageId)&&!isArbitration(stageId)
+    isTrainer(stageId) && stageId !== "phase12" && stageId !== "phase10" && stageId !== "phase4r" && !isGoal(stageId) && !isPerception(stageId) && !isWorkspaceStage(stageId) && !isCurriculum(stageId)&&!isArbitration(stageId)
       ? history.plans[stageId]
       : undefined;
   const plan = plans?.find((plan) => active(plan.status)) ?? plans?.[0];
@@ -341,8 +363,21 @@ function ComponentDetails({
 
   const perception =
     history.perception?.filter((j) => j.stage === stageId.slice(5)) ?? [];
-  const recordCount =
-    (isMemory(stageId)?history.planning?.jobs.length??0:0)+perception.length + jobs.length + motorRuns.length + segments.length;
+  const coverage = isPerception(stageId)
+    ? (history.perception ?? [])
+        .filter(j => j.kind === "dataset" && j.status === "completed" && (j.generator!=="inventory" || stageId==="phase2f"))
+        .map(j => ({ id: j.id, profile: j.profile, known: !!j.counts, ...observationCoverage(stageId.slice(5), j.counts) }))
+    : [];
+  const consumers = stage.phase === 1 ? runs.filter(run => {
+    const sources = run.spec.curriculum?.composition.sources;
+    if (run.status !== "running" || !sources) return false;
+    return isPerception(stageId)
+      ? perception.some(j => j.id === sources.perception)
+      : jobs.some(j => j.id === sources.goal);
+  }) : [];
+  const classifiers=(history.selectors??[]).filter(m=>m.method==="reinforce"?stageId===(m.stage==="7B"?"phase4r":"phase10"):stageId==="phase4b");
+  const recordCount = classifiers.length +
+    (showSharedJobs ? history.planning?.jobs.length ?? 0 : 0) + perception.length + jobs.length + motorRuns.length + segments.length;
   return (
     <dialog
       ref={dialog}
@@ -355,6 +390,7 @@ function ComponentDetails({
     >
       <div className="arch-page">
         <header className={styles.dialogHeader}>
+          {onBack && <button className="secondary" onClick={onBack}>← Back</button>}
           <div>
             <span className="arch-kicker">PHASE {stage.code}</span>
             <h2 id="architecture-detail-title">
@@ -364,6 +400,8 @@ function ComponentDetails({
           <Link className="primary" href={`/?view=training&stage=${stage.id}`}>
             {stage.id === "phase0"
               ? "Open preview"
+              : flow?.mode === "Automatic"
+                ? "Open memory"
               : progress
                 ? "Open training"
                 : "View plan"}{" "}
@@ -390,15 +428,21 @@ function ComponentDetails({
             <div className="arch-contracts">
               <div>
                 <small>Inputs</small>
-                <p>{stage.inputs}</p>
+                <p>{flow?.inputs ?? stage.inputs}</p>
               </div>
               <div>
                 <small>Outputs</small>
-                <p>{stage.outputs}</p>
+                {stage.phase === 8 && (
+                  <details>
+                    <summary>{neatActions.length} shared NEAT action nodes</summary>
+                    <p>{neatActions.join(", ")}</p>
+                  </details>
+                )}
+                <p>{flow?.outputs ?? stage.outputs}</p>
               </div>
               <div>
                 <small>Evaluation</small>
-                <p>{stage.evaluation}</p>
+                <p>{flow?.evaluation ?? stage.evaluation}</p>
               </div>
             </div>
             {stageId === "phase3d" && (
@@ -408,7 +452,7 @@ function ComponentDetails({
                 {archiveError && <p role="status">{archiveError}</p>}
               </>
             )}
-            {stage.phase === 3 && stageId !== "phase3d" && (
+            {stage.phase === 8 && stageId !== "phase3d" && (
               <>
                 <h4>Generalist training</h4>
                 <p>Each stage evolves its own independent NEAT population. Two scenarios drive evolution and a third measures held-out performance.</p>
@@ -423,12 +467,48 @@ function ComponentDetails({
                 ))}
               </>
             )}
-            {(isCurriculum(stageId)||isArbitration(stageId))&&[...arbitrationStages,...curriculum].filter(s=>stageId==="phase9"||stageId===s.id).map(s=><section key={s.id}><h4>{s.code} · {s.name}</h4>{s.lessons.map(l=><p key={l.id}>{l.id} · {l.objective} · {l.blocked??l.networks.join(" → ")}</p>)}</section>)}
-            {isMemory(stageId)&&<>
-              <h4>Memory and planning flow</h4>
-              <div className="arch-network">{["5 · Local voxels → 64","6 · GRU + 8 retrieved memories → 128","7 · 2 × 256 prediction backbone","8 · Search + 2 × 128 ranking"].map((label,i)=><div key={label} style={{fontWeight:i+5===stage.phase?750:400}}>{label}</div>)}</div>
-              <p>Deterministic planning works without a checkpoint. Select a model in the workspace to compare predictions. Live control is opt-in for preview agents.</p>
-            </>}
+            {stage.phase===7&&<SelectorFlow/>}
+            {isCurriculum(stageId)&&curriculum.filter(s=>stageId==="phase9"||stageId===s.id).map(s=><section key={s.id}><h4>{stageCode(s.code)} · {s.name}</h4>{s.lessons.map(l=><p key={l.id}>{stageCode(l.id)} · {l.objective} · {l.blocked??l.networks.map(stageCode).join(" → ")}</p>)}</section>)}
+            {(flow || sources.length > 0) && (
+              <div className={styles.memoryTrace}>
+                {sources.length > 0 && (
+                  <>
+                    <h4>Memory inputs</h4>
+                    <div>{sources.map(({ id }) => stageLink(id))}</div>
+                  </>
+                )}
+                {flow && (
+                  <>
+                    <h4>Where the results go</h4>
+                    {flow.uses.map(({ result, targets }) => (
+                      <div key={result}>
+                        <span>{result} →</span>
+                        {targets.map(stageLink)}
+                      </div>
+                    ))}
+                    <p>{flow.note}</p>
+                    <strong>
+                      {flow.mode === "Automatic"
+                        ? "Automatic · No training required"
+                        : flow.mode === "Optional model"
+                          ? "Works without a checkpoint · Optional shared training"
+                          : "Trained with the shared memory model"}
+                    </strong>
+                  </>
+                )}
+              </div>
+            )}
+            {isWorkspaceStage(stageId) && !flow && (
+                <>
+                  <h4>Goals &amp; Planning flow</h4>
+                  <div className="arch-network">
+                    <div>2 · Goal selection</div>
+                    <div style={{fontWeight: stage.phase === 3 ? 750 : 400}}>3 · Outcome prediction · 2 × 256</div>
+                    <div style={{fontWeight: stage.phase === 4 ? 750 : 400}}>4 · Search + ranking · 2 × 128</div>
+                  </div>
+                  <p>Planning works without a checkpoint. Select the shared model to compare predictions. The optional mining pilot runs in Mineflayer previews.</p>
+                </>
+            )}
             {stageId === "phase1e" && <EncoderDiagram />}
             {networkPath[stageId] && (
               <>
@@ -452,30 +532,52 @@ function ComponentDetails({
                 </p>
               </>
             )}
+            {online && stage.phase === 1 && (
+              <>
+                {!!coverage.length && (
+                  <details>
+                    <summary>Recorded datasets · {coverage.filter(d => d.ready).length} of {coverage.length} compatible</summary>
+                    {coverage.map(d => (
+                      <p key={d.id}>
+                        {d.id.slice(0, 8)} · {d.profile} · {d.channel} · {d.known
+                          ? d.splits.map((n, i) => n.toLocaleString() + " " + ["train", "validation", "test"][i]).join(" / ")
+                          : "Coverage unavailable"}
+                      </p>
+                    ))}
+                  </details>
+                )}
+                {consumers.map(r => (
+                  <p key={r.id}>In use by curriculum run {r.id.slice(0, 8)}</p>
+                ))}
+              </>
+            )}
             {online && plan && <PlanSteps plan={plan} />}
           </section>
-          {progress && (
+          {progress && flow?.mode !== "Automatic" && (
             <section className="panel arch-models">
               <div className="arch-section-heading">
-                <h3>Models and runs</h3>
+                <h3>{showSharedJobs ? "Shared model and dataset jobs" : "Models and runs"}</h3>
                 <strong>
                   {recordCount} {recordCount === 1 ? "record" : "records"}
                 </strong>
               </div>
               {!online ? (
                 <p>Connect the control service to load current records.</p>
-              ) : progress.status === "unavailable" ? (
+              ) : progress.status === "unavailable" && !progress.label ? (
                 <p role="status">Model history unavailable.</p>
               ) : progress.status === "loading" ? (
                 <p>Loading records…</p>
               ) : !recordCount ? (
                 <p>
-                  {plan
+                  {stage.phase === 1
+                    ? "No model runs recorded for this phase."
+                    : plan
                     ? "Full run history is available above. No matching runs in the latest snapshot."
                     : "No matching models or recent runs."}
                 </p>
               ) : null}
-              {isMemory(stageId) && history.planning?.jobs.map(j=><p key={j.id}>{j.kind} · {j.id.slice(0,8)} · {j.status}</p>)}
+              {classifiers.map(m=><div key={m.id}><p>{m.method==="reinforce"?"RL candidate":"Supervised selector"} {m.id.slice(0,8)} · {m.status} · {m.samples??0} decisions · {m.method==="reinforce"?"Mean reward "+(m.meanReward?.toFixed(2)??"—"):(m.practiceRows??0)+" from practice"}</p>{m.status==="completed"&&<SelectorPreview model={m}/>}</div>)}
+              {showSharedJobs && history.planning?.jobs.map(j=><p key={j.id}>{j.kind} · {j.id.slice(0,8)} · {j.status}</p>)}
               {isPerception(stageId) && <PerceptionRecords jobs={perception} />}
               {segments.map((job) => (
                 <p key={job.id}>
@@ -663,7 +765,7 @@ function ComponentDetails({
           )}
 
           {online &&
-            stage.phase === 3 &&
+            stage.phase === 8 &&
             selectedRun?.spec.component === "pipeline" &&
             selectedRun.episode > 0 && (
               <details

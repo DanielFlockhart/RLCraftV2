@@ -50,6 +50,13 @@ export function practiceIndex(
     return (seed + rotate.length * Math.floor(n / schedule.period) + i) % count;
 }
 
+// Reuse an already scheduled rehearsal slot when possible. Each generation
+// keeps at least one scored layout for its current lesson.
+export function correctiveLayout(generation: number) {
+  const first = generation * (MOTOR_TRIALS_PER_EVOLUTION - 1);
+  return first + ([3, 9].includes((first + 1) % 10) ? 1 : 0);
+}
+
 // All batches of a scenario get identical starts. Rehearsal only affects scored training.
 export function skillSample(
   s: SkillSession,

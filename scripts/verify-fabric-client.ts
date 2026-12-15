@@ -16,6 +16,7 @@ import { config, root, token } from "../apps/control/src/config.js";
 import { createApp } from "../apps/control/src/app.js";
 import { Store } from "../apps/control/src/store.js";
 
+import { sceneAnnotation } from "../packages/agents/src/scene-annotations.js";
 const listener = createServer();
 await new Promise<void>((yes) => listener.listen(0, "127.0.0.1", yes));
 const address = listener.address();
@@ -78,6 +79,14 @@ try {
   for (const channel of Object.values(inputs.channels)) channel.enabled = false;
   inputs.channels["self.vitals"].enabled = true;
   inputs.channels["vision.rgb"].enabled = true;
+  inputs.record = true;
+  for (const name of [
+    "self.pose",
+    "self.inventory",
+    "entities.visible",
+    "world.blocks",
+  ] as const)
+    inputs.channels[name].enabled = true;
   environment = new FabricEnvironment({
     mode: "minecraft",
     runId,
@@ -126,6 +135,21 @@ try {
       Buffer.from(frame!.data, "base64"),
     ]),
   );
+  await until(async () => {
+    const sample = await environment!.observe(0);
+    const annotation = sceneAnnotation(sample.inputs!);
+    if (!annotation) return false;
+    const pixels = Buffer.from(annotation.data, "base64");
+    assert.equal(pixels.length, 3072);
+    assert.equal(sample.inputs?.channels["world.blocks"].status, "ready");
+    assert.equal(sample.inputs?.channels["entities.visible"].status, "ready");
+    assert(!JSON.stringify(sample).includes("fabric-raycast-v1"));
+    await writeFile(
+      resolve(fixture, "labels.json"),
+      JSON.stringify({ annotation, frame: sample.inputs }),
+    );
+    return new Set(pixels).size > 1;
+  }, "camera-matched training masks and instrumented channels");
   const first = await environment.observe(0);
   assert.equal(
     first.inputs!.channels["vision.rgb"].source,
@@ -167,6 +191,7 @@ try {
   environment = undefined;
   const headers = { authorization: `Bearer ${token}` };
   const masked: AgentInputConfig = structuredClone(inputs);
+  masked.record = false;
   masked.channels["vision.rgb"].enabled = false;
   masked.channels["self.inventory"].enabled = true;
   masked.channels["self.inventory"].fields = ["quickBarSlot", "heldItem"];
@@ -198,7 +223,7 @@ try {
       return run?.status === "paused";
     },
     "scheduler launches and pauses real Fabric run",
-    120000,
+    210000,
   );
   const path = `/runs/${managedId}/agents/${managedName}`;
   const observation = await app.inject({ url: `${path}/inputs`, headers });

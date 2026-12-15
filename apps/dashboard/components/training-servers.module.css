@@ -1,0 +1,64 @@
+.servers {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr));
+  margin-bottom: 22px;
+}
+.card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 15px 18px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel);
+  font-size: 14px;
+}
+.card[data-selected="true"] {
+  border-color: var(--green);
+}
+.card > div {
+  flex: 1;
+  min-width: 0;
+}
+.card > div a {
+  font-weight: 650;
+}
+.card > div a:hover {
+  color: var(--green);
+}
+.card p {
+  font-size: 12px;
+  color: #a0b6aa;
+  margin: 5px 0 0;
+  overflow-wrap: anywhere;
+}
+.card > a {
+  font-size: 12px;
+  flex-shrink: 0;
+}
+.state {
+  color: #e8b671;
+  margin-left: 9px;
+  font-size: 12px;
+  text-transform: capitalize;
+}
+.state[data-live="true"] {
+  color: var(--green);
+}
+.card > div a:focus-visible,
+.card > div a:hover {
+  text-decoration: underline;
+}
+@media (max-width: 540px) {
+  .card {
+    flex-wrap: wrap;
+    padding: 12px;
+  }
+  .card > div {
+    flex-basis: 65%;
+  }
+  .card > a {
+    width: 100%;
+  }
+}

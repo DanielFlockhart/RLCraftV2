@@ -1,4 +1,5 @@
 "use client";
+import {secondaryPhase} from "../../../packages/core/src/training-rotation";
 
 import { useState, useRef, type ReactNode } from "react";
 import Link from "next/link";
@@ -32,6 +33,8 @@ import styles from "./workspace.module.css";
 const pageSize = 8;
 
 export function Overview({
+  serverCount,
+  mining,
   data,
   metrics,
   selected,
@@ -43,6 +46,8 @@ export function Overview({
   act,
   children,
 }: {
+  serverCount?: number;
+  mining?: Snapshot;
   data?: Snapshot;
   metrics: Snapshot["metrics"];
   selected: string;
@@ -84,20 +89,21 @@ export function Overview({
     );
   }
   const stage = focus && runStage(focus);
-  const host = data?.hostMetrics.at(-1);
+  const dual = serverCount !== undefined;
+  const miningFocus = dual && secondaryPhase(focus?.spec.skill?.network.slice(0,2) ?? "");
+  const hostMetrics = (miningFocus ? mining : data)?.hostMetrics ?? [];
+  const host = hostMetrics.at(-1);
+  const scope = dual ? (miningFocus ? "Secondary" : "Primary") + " " : "";
   const capacity = online ? data?.capacity : undefined;
   const samples = metrics.filter(
-    (metric) => !metric.kind && metric.runId === focus?.id,
+    (metric) => (!metric.kind || metric.kind === "interaction-trial") && metric.runId === focus?.id,
   );
   const last = samples.at(-1);
   const stats = [
     {
-      name: "Minecraft server",
-      value: online ? data?.server.status : "Offline",
-      note:
-        online && data?.server.pid
-          ? `Process ${data.server.pid}`
-          : "Server & logs",
+      name: dual ? "Minecraft servers" : "Minecraft server",
+      value: dual ? `${serverCount} / 2` : online ? data?.server.status : "Offline",
+      note: dual ? "Servers running" : data?.server.pid ? `Process ${data.server.pid}` : "Server & logs",
       icon: Server,
       href: "/?view=server",
     },
@@ -118,7 +124,7 @@ export function Overview({
       href: "/?view=training",
     },
     {
-      name: "Control memory",
+      name: dual ? scope + "control memory" : "Control memory",
       value: online && host ? `${format(host.memoryMb, 0)} MB` : undefined,
       note:
         online && host
@@ -227,7 +233,7 @@ export function Overview({
             <div className="panel-heading">
               <div>
                 <h3>CPU usage</h3>
-                <p>Control service</p>
+                <p>{dual ? scope + "control service" : "Control service"}</p>
               </div>
               <strong>
                 {host ? format(host.cpuPercent) : "—"} <small>% CPU</small>
@@ -235,7 +241,7 @@ export function Overview({
             </div>
             <Chart
               data={
-                (data?.hostMetrics ?? []) as unknown as Array<
+                hostMetrics as unknown as Array<
                   Record<string, number>
                 >
               }

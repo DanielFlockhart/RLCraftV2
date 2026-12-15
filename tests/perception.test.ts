@@ -44,7 +44,8 @@ test("perception jobs enforce recorded sources and independent worlds", async ()
       /unavailable/,
     );
     for (const id of runs) {
-      mkdirSync(join(dir, id));
+      const folder = join(dir, id === runs[0] ? "observations" : "", id);
+      mkdirSync(folder, { recursive: true });
       const row = {
         username: "test",
         episode: 1,
@@ -56,16 +57,19 @@ test("perception jobs enforce recorded sources and independent worlds", async ()
             "self.inventory": {
               status: "ready",
               data: {
-                slots: [{ slot: 36, item: { name: "stone", count: 2 } }],
+                slots: [{ slot: 36, item: { name: "stone", count: 1+runs.indexOf(id) } }],
               },
             },
           },
         },
       };
-      writeFileSync(join(dir, id, "inputs.jsonl"), JSON.stringify(row) + "\n");
+      writeFileSync(join(folder, "inputs.jsonl"), JSON.stringify(row) + "\n");
     }
     assert.throws(
-      () => manager.startPerception("dataset", options, () => "same"),
+      () =>
+        manager.startPerception("dataset", options, (id) =>
+          id === runs[0] ? { world: "same", capture: true } : "same",
+        ),
       /different world/,
     );
     assert.throws(
@@ -98,14 +102,27 @@ test("perception jobs enforce recorded sources and independent worlds", async ()
         assert.equal(job.status, "completed", job.logs.join("\n"));
       };
       try {
-        const dataset = manager.startPerception("dataset", options, (id) => id);
+        const dataset = manager.startPerception("dataset", options, (id) =>
+          id === runs[0] ? { world: id, capture: true } : id,
+        );
         await finish(dataset);
+        assert.ok(dataset.counts?.train.inventory);
+        assert.throws(
+          () =>
+            manager.startPerception(
+              "model",
+              { stage: "2a", datasetId: dataset.id },
+              () => undefined,
+            ),
+          /Missing rgb/,
+        );
         const model = manager.startPerception(
           "model",
           { stage: "2f", datasetId: dataset.id, epochs: 1 },
           (id) => id,
         );
         await finish(model);
+        assert.equal(typeof model.validated, "boolean");
         const response = (await manager.predict(model.id, [
           {
             at: 200,

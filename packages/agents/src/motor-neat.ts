@@ -1,3 +1,5 @@
+import { neatActions, actionIndex, type NeatAction } from "../../core/src/neat-actions.js";
+import { skillRebatchEpisode } from "../../core/src/motor.js";
 import {NeatPolicy,NeatTrainer} from "./neat-runtime.js";
 import {stageSchema,stageFeatures} from "./skill-policy.js";
 import type {
@@ -24,7 +26,7 @@ import { motorBehaviorNiche, MotorTrialBehavior, type MotorBehavior } from "./mo
 
 import { combatBudget, combatSpeciesTarget } from "./neat-diversity.js";
 import { skillSessionName, networkPhase, skillGeneralistIds } from "../../core/src/phase3.js";
-import { skillControls, skillFeatures, skillSensors, skillSignals } from "./skill-policy.js";
+import { skillFeatures, skillSensors, skillSignals } from "./skill-policy.js";
 const inputNames = [
   "target_dx",
   "target_dy",
@@ -59,17 +61,6 @@ const interactionInputNames = [
   "interaction_target_tier",
   "interaction_weak_tool_tier",
   "interaction_strong_tool_tier",
-];
-const outputNames = [
-  "forward",
-  "back",
-  "left",
-  "right",
-  "jump",
-  "sprint",
-  "yaw_delta",
-  "pitch_delta",
-  "sneak",
 ];
 
 const number = (value: unknown) =>
@@ -144,7 +135,6 @@ export function motorFeatures(observation: PolicyObservation): number[] {
 
 export class MotorNeat extends NeatPopulation<MotorBehavior> {
   private featureNames: string[];
-  private controlNames: string[];
   private extended=false;
   protected override signature(trials: readonly MotorBehavior[]) {
     const bin = (v: number) => (v <= 0 ? 0 : v < 0.1 ? 1 : v < 0.5 ? 2 : 3);
@@ -161,7 +151,7 @@ export class MotorNeat extends NeatPopulation<MotorBehavior> {
   protected override initial() {
     const g = super.initial();
     if (this.random() < 0.5) return g;
-    const links: [string, string, number][] = [
+    const links: [string, NeatAction, number][] = [
       ["target_right", "yaw_delta", -4],
       ["target_forward", "forward", 3],
       ["target_dy", "pitch_delta", 2],
@@ -196,8 +186,8 @@ export class MotorNeat extends NeatPopulation<MotorBehavior> {
     const seeded = new Set<number>();
     for (const [sensor, control, weight] of links) {
       const from = this.featureNames.indexOf(sensor),
-        slot = this.controlNames.indexOf(control);
-      if (slot < 0 || from < 0) continue;
+        slot = actionIndex[control];
+      if (from < 0) continue;
       const to = this.featureNames.length + 1 + slot;
       if (!seeded.has(to))
         for (const e of g.connections) if (e.to === to) e.weight *= 0.04;
@@ -229,12 +219,8 @@ export class MotorNeat extends NeatPopulation<MotorBehavior> {
       : spec.interaction
         ? interactionInputNames
         : inputNames;
-    const controls = spec.skill
-      ? schema?.outputs??skillControls(spec.skill.network)
-      : outputNames;
-    super(spec, names.length, controls.length, motorBehaviorNiche);
-    this.extended=!!schema;
-    this.controlNames = controls;
+    super(spec, names.length, neatActions.length, motorBehaviorNiche);
+    this.extended = !!schema;
     this.evolutionVersion = 3;
     this.featureNames = names;
     // Standalone inference uses one random genome without training's seeded behaviours.
@@ -265,15 +251,19 @@ export class MotorNeat extends NeatPopulation<MotorBehavior> {
       const saved = checkpoint.resumeState;
       if (!saved) {
         const legacy = motorTrialPlan(1, spec.agents);
-        this.restoreLegacyPopulation(checkpoint, spec.motor, this.featureNames, this.controlNames, legacy.population, legacy.episodesPerEvolution);
+        this.restoreLegacyPopulation(checkpoint, spec.motor, this.featureNames, neatActions, legacy.population, legacy.episodesPerEvolution);
         return;
       }
       const transfer = !!(spec.interactionTransfer ?? spec.motorTransfer);
       const session = spec.skill ? skillSessionName(spec.skill) : (spec.locomotion ?? spec.interaction ?? spec.motor);
+      if (spec.skill?.rebatch && checkpoint.agents !== spec.agents) {
+        checkpoint.episode = skillRebatchEpisode(checkpoint, spec.agents, spec.skill.population);
+        checkpoint.agents = spec.agents;
+      }
       if ((!transfer && (checkpoint.session !== session || checkpoint.seed !== spec.seed)) ||
           checkpoint.agents !== spec.agents)
         throw new Error("Motor checkpoint cannot restore the complete NEAT state");
-      this.restorePopulation(checkpoint, this.featureNames, this.controlNames, transfer);
+      this.restorePopulation(checkpoint, this.featureNames, neatActions, transfer);
       const recall = spec.skill?.recall;
       if (recall) {
         const prior = JSON.parse(
@@ -281,7 +271,7 @@ export class MotorNeat extends NeatPopulation<MotorBehavior> {
         );
         if (prior.network !== spec.skill?.network || !!prior.generalist!==!!spec.skill?.generalist || !prior.resumeState?.hasChampion)
           throw Error("Incompatible skill recall lineage");
-        this.restoreTeacher(prior, recall.slot, this.featureNames, this.controlNames);
+        this.restoreTeacher(this.upgradeCheckpoint(prior), recall.slot, this.featureNames, neatActions);
       }
       return;
     }
@@ -298,11 +288,11 @@ export class MotorNeat extends NeatPopulation<MotorBehavior> {
       );
       if (checkpoint.network !== this.spec.skill?.network || !!checkpoint.generalist !== !!this.spec.skill?.generalist)
         throw new Error("Wrong skill checkpoint");
-      this.loadCandidate(checkpoint, spec.skill?.candidate, this.featureNames, this.controlNames);
+      this.loadCandidate(checkpoint, spec.skill?.candidate, this.featureNames, neatActions);
     }
   }
   private upgradeCheckpoint(checkpoint: unknown) {
-    return upgradeNeatSchema(checkpoint, this.featureNames, this.controlNames);
+    return upgradeNeatSchema(checkpoint, this.featureNames, neatActions);
   }
   act(index: number, observation: PolicyObservation): Action {
     const skill = this.spec.skill;
@@ -319,21 +309,22 @@ export class MotorNeat extends NeatPopulation<MotorBehavior> {
       return skillSignals(
         skill.network,
         observation,
-        this.controlNames,
+        neatActions,
         output,
+        this.extended,
       );
     if (!output) return {};
     const sneak =
       this.spec.stage === "interaction"
-        ? output[8] > 0
-        : output[8] > 0.5 && output[8] > output[5];
+        ? output[actionIndex.sneak] > 0
+        : output[actionIndex.sneak] > 0.5 && output[actionIndex.sneak] > output[actionIndex.sprint];
     const controls = {
-      forward: output[0] > 0,
-      back: output[1] > 0 && output[0] <= 0,
-      left: output[2] > 0 && output[3] <= 0,
-      right: output[3] > 0 && output[2] <= 0,
-      jump: output[4] > 0,
-      sprint: output[5] > 0 && (this.spec.stage === "interaction" || !sneak),
+      forward: output[actionIndex.forward] > 0,
+      back: output[actionIndex.back] > 0 && output[actionIndex.forward] <= 0,
+      left: output[actionIndex.left] > 0 && output[actionIndex.right] <= 0,
+      right: output[actionIndex.right] > 0 && output[actionIndex.left] <= 0,
+      jump: output[actionIndex.jump] > 0,
+      sprint: output[actionIndex.sprint] > 0 && (this.spec.stage === "interaction" || !sneak),
       sneak,
     };
     const pose = observation.inputs.channels["self.pose"]?.data as
@@ -341,9 +332,9 @@ export class MotorNeat extends NeatPopulation<MotorBehavior> {
     return {
       controls,
       look: {
-        yaw: number(pose?.yaw) + output[6] * 0.25,
+        yaw: number(pose?.yaw) + output[actionIndex.yaw_delta] * 0.25,
         pitch: clamp(
-          number(pose?.pitch) + output[7] * 0.12,
+          number(pose?.pitch) + output[actionIndex.pitch_delta] * 0.12,
           -Math.PI / 2,
           Math.PI / 2,
         ),
@@ -374,7 +365,7 @@ export class MotorNeat extends NeatPopulation<MotorBehavior> {
       resumeRunId: this.spec.interactionResume ?? this.spec.motorResume,
       ...state,
       inputs: this.featureNames,
-      outputs: this.controlNames,
+      outputs: neatActions,
       resumeState: { ...state.resumeState, trialWins: [...this.trialWins] },
     };
   }
@@ -390,7 +381,7 @@ export class MotorNeat extends NeatPopulation<MotorBehavior> {
     const { hyperparameters, ...topology } = this.inspectTopology(
       genome,
       this.featureNames,
-      this.controlNames,
+      neatActions,
     );
     const trial = this.trial(1);
     return {

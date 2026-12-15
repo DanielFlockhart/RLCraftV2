@@ -213,7 +213,20 @@ export class DatasetManager {
       this.jobs.set(id, job);
     }
   }
+  // Fusion runs publish their own immutable progression versions atomically.
+  private discoverPaired() {
+    for(const id of readdirSync(this.directory)){
+      if(this.jobs.has(id) || !idSchema.safeParse(id).success) continue;
+      const file=join(this.directory,id,"job.json");
+      if(!existsSync(file)) continue;
+      const j=JSON.parse(readFileSync(file,"utf8"));
+      if(j.id===id && j.generatorId==="progression" && j.status==="completed" &&
+         idSchema.safeParse(j.perceptionModel).success && idSchema.safeParse(j.recordings).success)
+        this.jobs.set(id,j);
+    }
+  }
   snapshot(): DatasetSnapshot {
+    this.discoverPaired();
     return {
       generators: datasetRegistry.map(
         ({ script: _script, ...descriptor }) => descriptor,
@@ -228,6 +241,7 @@ export class DatasetManager {
   }
   get(id: string) {
     idSchema.parse(id);
+    if(!this.jobs.has(id))this.discoverPaired();
     const job = this.jobs.get(id);
     if (!job) throw new Error("Dataset job not found");
     return job;

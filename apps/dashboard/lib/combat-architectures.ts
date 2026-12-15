@@ -1,5 +1,7 @@
 import { paths, type Diversity } from "../../../packages/agents/src/neat-diversity";
 import type { Genome } from "../../../packages/agents/src/neat-learning";
+import { neatSchemaMigration } from "../../../packages/agents/src/neat-schema";
+import { neatActions } from "../../../packages/core/src/neat-actions";
 
 type NodeKind = "input" | "bias" | "hidden" | "output";
 
@@ -21,7 +23,7 @@ type CombatCheckpoint = {
   episode: number;
   generation: number;
   inputs: string[];
-  outputs: string[];
+  outputs: readonly string[];
   champion?: Genome;
   population: Genome[];
   speciesLineages?: { id: number; representative: Genome; lastImproved?: number }[];
@@ -36,7 +38,7 @@ type RankedGenome = Omit<CombatArchitecture, "nodes" | "connections" | "pathDept
 const compare = (a: RankedGenome, b: RankedGenome) => b.wins - a.wins || b.fitness - a.fitness;
 
 export function summarizeCombatArchitectures(checkpoint: CombatCheckpoint) {
-  if (checkpoint.kind !== "neat-rl" || !/^(?:[CLAM]\d+|3[A-L]\.\d+\/[1-4]|3[A-L] general\/(?:\d+|mixed))$/.test(checkpoint.session) ||
+  if (checkpoint.kind !== "neat-rl" || !/^(?:[CLAM]\d+|3[A-L](?:\.\d+| general)\/(?:v2\/)?(?:\d+|mixed))$/.test(checkpoint.session) ||
     !Array.isArray(checkpoint.inputs) || !Array.isArray(checkpoint.outputs) ||
     !Array.isArray(checkpoint.population)) return null;
   const { inputs, outputs, population, generation, episode, champion, resumeState } = checkpoint;
@@ -96,18 +98,23 @@ export function summarizeCombatArchitectures(checkpoint: CombatCheckpoint) {
     candidates.push({ id: "shape-" + key, label: name + " · #" + (slot + 1),
       source: "population", generation: generation + 1, wins: genome.wins ?? 0, fitness: genome.fitness, genome });
   }
-  const architectures = candidates.map(({ genome, ...row }): CombatArchitecture => ({
-    ...row,
-    pathDepth: paths(genome).depth,
-    nodes: genome.nodes.map(({ id, depth }) => {
-      const kind = id < inputs.length ? "input" : id === inputs.length ? "bias" :
-        id < hiddenStart ? "output" : "hidden";
-      const label = kind === "input" ? inputs[id] : kind === "output" ? outputs[id - outputStart] :
-        kind === "bias" ? "bias" : `hidden ${id}`;
-      return { id, depth, kind, label };
-    }),
-    connections: genome.connections,
-  }));
+  const migration = neatSchemaMigration(inputs, outputs, inputs, neatActions);
+  const actions = migration ? neatActions : outputs;
+  const architectures = candidates.map(({ genome: original, ...row }): CombatArchitecture => {
+    const genome = migration ? migration.remap(original) : original;
+    return {
+      ...row,
+      pathDepth: paths(genome).depth,
+      nodes: genome.nodes.map(({ id, depth }) => {
+        const kind = id < inputs.length ? "input" : id === inputs.length ? "bias" :
+          id < outputStart + actions.length ? "output" : "hidden";
+        const label = kind === "input" ? inputs[id] : kind === "output" ? actions[id - outputStart] :
+          kind === "bias" ? "bias" : `hidden ${id}`;
+        return { id, depth, kind, label };
+      }),
+      connections: genome.connections,
+    };
+  });
   return { episode, generation, architectures, scored: scored.length, population: population.length, live,
     ...(diversity ? { evolution: { history: diversity.history, cells: diversity.archive.map(a => a.cell) } } : {}) };
 }

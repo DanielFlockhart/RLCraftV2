@@ -14,6 +14,8 @@ import {
   fabricVersion,
   fabricLoader,
   fabricSourceHash,
+  fabricManifestSchema,
+  readFabricManifest,
 } from "../packages/runtime/src/fabric.js";
 import {
   downloadFile,
@@ -32,6 +34,27 @@ const handle = await open(lock, "wx").catch(() => {
 });
 try {
   const built = await buildFabricClient(directory);
+  if (process.argv.includes("--refresh-mod")) {
+    // Reuse a prepared installation without re-downloading the client or assets.
+    const file = resolve(directory, "runtime.json");
+    const manifest = fabricManifestSchema.parse(JSON.parse(await readFile(file, "utf8")));
+    if (manifest.mod !== "mods/rlcraft-fabric-agent.jar" || manifest.platform !== process.platform || manifest.arch !== process.arch)
+      throw Error("Prepare this host's Fabric runtime first");
+    const jar = await readFile(built.jar);
+    const previous = await readFile(resolve(directory, manifest.mod));
+    if (createHash("sha256").update(previous).digest("hex") !== manifest.modSha256)
+      throw Error("Existing Fabric mod has changed since preparation");
+    await writeFile(resolve(directory,manifest.mod),jar);
+    try {
+      await writeFile(file,JSON.stringify({...manifest,modSha256:createHash("sha256").update(jar).digest("hex"),sourceHash:await fabricSourceHash()},null,2));
+      await readFabricManifest(directory);
+    }catch(error){
+      await writeFile(resolve(directory,manifest.mod),previous);
+      await writeFile(file,JSON.stringify(manifest,null,2));
+      throw error;
+    }
+    console.log("Updated and verified the installed Fabric agent.");
+  } else {
   const index = await readJson(
     "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json",
   );
@@ -156,6 +179,7 @@ try {
   console.log(
     "Fabric rendering clients are prepared. Select Fabric in New training run; each agent owns its client and live camera.",
   );
+  }
 } finally {
   await handle.close();
   await unlink(lock);

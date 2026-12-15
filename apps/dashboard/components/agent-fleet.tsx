@@ -25,6 +25,7 @@ import ui from "./workspace.module.css";
 import styles from "./agent-fleet.module.css";
 
 type FleetProps = {
+  serverCount?: number;
   data?: Snapshot;
   agents: AgentState[];
   online: boolean;
@@ -107,6 +108,7 @@ export function AgentFleet(props: FleetProps) {
 }
 
 function Roster({
+  serverCount,
   data,
   agents,
   online,
@@ -164,9 +166,9 @@ function Roster({
       icon: FlaskConical,
     },
     {
-      label: "Minecraft server",
-      value: online ? data?.server.status : undefined,
-      note: data?.server.pid
+      label: serverCount === undefined ? "Minecraft server" : "Minecraft servers",
+      value: serverCount === undefined ? data?.server.status : `${serverCount} / 2`,
+      note: serverCount !== undefined ? "Servers running" : data?.server.pid
         ? `Process ${data.server.pid}`
         : "Managed Java process",
       icon: Server,

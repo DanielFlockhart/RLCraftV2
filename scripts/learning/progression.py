@@ -9,7 +9,7 @@ import random
 import shutil
 import time
 
-from representations import ProgressionNetwork, inventory_tokens, dependencies
+from representations import ITEM_VERSION, LEGACY_ITEMS, ProgressionNetwork, inventory_tokens, dependencies
 from goal_policy import DecisionNetwork, auxiliary_loss, difficulty_loss, select, challenge
 import numpy as np
 import torch
@@ -25,7 +25,8 @@ SPLITS = ("train", "validation", "test", "ood_test")
 
 
 class Encoder:
-    def __init__(self, teacher, multi=False):
+    def __init__(self, teacher, multi=False, item_version=ITEM_VERSION):
+        self.item_version = item_version
         self.teacher = teacher
         self.world_fields = getattr(teacher, "WORLD_FIELDS", {})
         self.item_indexes = {item: index for index, item in enumerate(teacher.ITEMS)}
@@ -136,7 +137,7 @@ class Encoder:
                     raise ValueError("Mismatched memory model or invalid features")
                 result.extend([1., *features])
         if self.structured:
-            result.extend(v for row in inventory_tokens(example["inventory"]["slots"]) for v in row)
+            result.extend(v for row in inventory_tokens(example["inventory"]["slots"], self.item_version) for v in row)
             if self.mode == "candidate":
                 step = self.teacher.STEPS.get(objective)
                 required = self.teacher.requirements(step) if step else {}
@@ -311,7 +312,7 @@ class GoalPredictor:
         if self.config["model_version"] not in ("progression-1.0.0", "progression-1.1.0", "progression-1.2.0", VERSION) or digest(directory / "teacher.py") != self.config["teacher_hash"]:
             raise ValueError("Incompatible progression model or teacher")
         self.teacher = load_teacher(directory / "teacher.py")
-        self.encoder = Encoder(self.teacher, self.config.get("network", "mlp"))
+        self.encoder = Encoder(self.teacher, self.config.get("network", "mlp"), self.config.get("item_version", LEGACY_ITEMS))
         if self.config.get("perception_model"):
             self.encoder.attach_perception(self.config["perception_model"])
         if self.config.get("memory_model"):
@@ -362,7 +363,53 @@ class GoalPredictor:
                 "latency_ms": (time.perf_counter() - start) * 1000}
 
 
-def train(args):
+def recover_evaluation(output, metadata, model, args):
+    """Use a finished epoch set only when its inputs and network match exactly."""
+    from uuid import UUID
+    source = getattr(args,"evaluation_from",None)
+    if not source:
+        return [],0
+    key = str(UUID(source))
+    root = output.parents[1]/key
+    old = root/"output"
+    job = json.loads((root/"job.json").read_text())
+    if (job["id"]!=key or job["datasetId"]!=args.dataset_id or job["status"]!="failed"
+            or job.get("parentId") or args.parent_dir or old.resolve()==output.resolve()):
+        raise ValueError("Evaluation recovery requires a failed original training run")
+    def configuration(path):
+        cfg=json.loads((path/"config.json").read_text())
+        cfg.pop("calibration",None)
+        cfg.pop("evaluation_recovered_from",None)
+        for name in ("output_dir","dataset_dir","evaluation_from"):
+            cfg["parameters"].pop(name,None)
+        return cfg
+    if configuration(old)!=configuration(output):
+        raise ValueError("Evaluation recovery requires identical model configuration")
+    if json.loads((old/"dataset.json").read_text())["split_hashes"]!=metadata["split_hashes"]:
+        raise ValueError("Evaluation recovery dataset changed")
+    history=list(map(json.loads,(old/"history.jsonl").read_text().splitlines()))
+    if [x["epoch"] for x in history]!=list(range(1,args.epochs+1)):
+        raise ValueError("Training did not finish every epoch")
+    state=torch.load(old/"training-state.pt",map_location="cpu",weights_only=True)
+    best,epoch=float("inf"),0
+    for metric in history:
+        if metric["validation_loss"]<best-1e-6:
+            best,epoch=metric["validation_loss"],metric["epoch"]
+    if not epoch or state["epoch"]!=epoch:
+        raise ValueError("Best checkpoint does not match training history")
+    model.load_state_dict(torch.load(old/"checkpoint.pt",map_location="cpu",weights_only=True))
+    for file in ("checkpoint.pt","training-state.pt","history.jsonl"):
+        shutil.copyfile(old/file,output/file)
+    config=json.loads((output/"config.json").read_text())
+    config["evaluation_recovered_from"]=key
+    write_json(output/"config.json",config)
+    emit("recovered",source=key,best_epoch=epoch)
+    for metric in history:
+        emit("epoch",**metric,best_epoch=epoch)
+    return history,epoch
+
+
+def train(args, notify=emit):
     start = time.perf_counter()
     torch.set_num_threads(args.threads)
     random.seed(args.seed)
@@ -375,7 +422,7 @@ def train(args):
         raise ValueError("Training and validation splits must be nonempty")
     # Verify saved split bytes before fitting; data integrity is checked without holding rows in RAM.
     for split in SPLITS:
-        emit("loading", split=split)
+        notify("loading", split=split)
         hasher = hashlib.sha256()
         with (directory / (split + ".jsonl")).open("rb") as handle:
             for chunk in iter(lambda: handle.read(1024 * 1024), b""):
@@ -385,9 +432,22 @@ def train(args):
     output.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(TEACHER, output / "teacher.py")
     teacher = load_teacher(output / "teacher.py")
-    encoder = Encoder(teacher, args.network)
+    version = ITEM_VERSION
+    if args.parent_dir:
+        version = json.loads((Path(args.parent_dir) / "config.json").read_text()).get("item_version", LEGACY_ITEMS)
+    encoder = Encoder(teacher, args.network, version)
     linked = directory / "perception-train.jsonl"
-    if encoder.structured and linked.exists():
+    if encoder.structured and metadata.get("perception_model"):
+        import uuid
+        model_id = str(uuid.UUID(metadata["perception_model"]))
+        model_dir = directory.parents[2] / "perception" / model_id / "output"
+        if digest(model_dir / "checkpoint.pt") != metadata["perception_checkpoint"]:
+            raise ValueError("Frozen perception checkpoint changed")
+        if linked.exists():
+            raise ValueError("Cannot mix embedded and manually linked perception features")
+        encoder.attach_perception(model_id)
+        linked = directory / "metadata.json"
+    elif encoder.structured and linked.exists():
         with linked.open(encoding="utf8") as records:
             for record in map(json.loads, records):
                 if not encoder.perception_id:
@@ -456,6 +516,7 @@ def train(args):
             torch.set_rng_state(saved["rng"].cpu())
             start_epoch = saved["epoch"]
     write_json(output / "config.json", {"model_version": VERSION,
+               "item_version": encoder.item_version,
                "perception_model": encoder.perception_id,
                "perception_hash": digest(linked) if encoder.perception_id else None,
                "memory_model": encoder.memory_id,
@@ -470,15 +531,16 @@ def train(args):
                "goals": teacher.GOALS, "objectives": teacher.OBJECTIVES, "parameters": vars(args)})
     write_json(output / "dataset.json", metadata)
     baseline = evaluate(model, directory, "validation", encoder, args, device)
-    emit("baseline", validation=baseline)
+    notify("baseline", validation=baseline)
     best, stale, best_epoch = float("inf"), 0, 0
     if args.parent_dir:
         best = baseline["loss"]
         torch.save(model.state_dict(), output / "checkpoint.pt")
         torch.save({"optimizer": optimizer.state_dict(), "rng": torch.get_rng_state(),
                     "epoch": start_epoch}, output / "training-state.pt")
-    history = []
-    for epoch in range(1, args.epochs + 1):
+    history, best_epoch = recover_evaluation(output, metadata, model, args)
+    recovered_seconds = history[-1]["elapsed_seconds"] if history else 0.
+    for epoch in range(len(history)+1, args.epochs + 1):
         model.train()
         total_loss, rows = 0, 0
         for x, labels, soft, masks, objectives, scenarios, families, failures in batches(directory, "train", encoder, args.batch_size, args.seed + start_epoch + epoch, args.balance == "on"):
@@ -511,7 +573,7 @@ def train(args):
             rows += len(labels)
             total_loss += float(loss.detach()) * len(labels)
             if rows % (args.batch_size * 100) == 0:
-                emit("training_progress", epoch=epoch, rows=rows, total=metadata["split_sizes"]["train"])
+                notify("training_progress", epoch=epoch, rows=rows, total=metadata["split_sizes"]["train"])
         validation = evaluate(model, directory, "validation", encoder, args, device)
         metric = {"epoch": epoch, "train_loss": total_loss / rows, "validation_loss": validation["loss"],
                   "validation_top1": validation["top1"], "validation_top3": validation["top3"],
@@ -525,11 +587,14 @@ def train(args):
             torch.save({"optimizer": optimizer.state_dict(), "rng": torch.get_rng_state(), "epoch": start_epoch + epoch}, output / "training-state.pt")
         else:
             stale += 1
-        emit("epoch", **metric, best_epoch=best_epoch)
+        notify("epoch", **metric, best_epoch=best_epoch)
         if stale >= args.patience:
             break
     model.load_state_dict(torch.load(output / "checkpoint.pt", map_location=device, weights_only=True))
-    reports = {s: evaluate(model, directory, s, encoder, args, device) for s in SPLITS}
+    reports = {}
+    for split in SPLITS:
+        notify("loading",split="evaluation · "+split)
+        reports[split] = evaluate(model,directory,split,encoder,args,device)
     config = json.loads((output / "config.json").read_text())
     config["calibration"] = reports["validation"]["confidence_bins"]
     write_json(output / "config.json", config)
@@ -542,16 +607,16 @@ def train(args):
     reordered["inventory"]["slots"].reverse()
     reordered["storage_inventories"].reverse()
     write_json(output / "evaluation.json", {"best_epoch": best_epoch, "epochs_completed": len(history),
-               "parameter_count": sum(p.numel() for p in model.parameters()), "training_seconds": time.perf_counter() - start,
+               "parameter_count": sum(p.numel() for p in model.parameters()), "training_seconds": recovered_seconds + time.perf_counter() - start,
                "baseline_validation": baseline, "splits": reports,
                "input_overlap": {"all_splits": 0}, "overlap_method": "disk-backed global semantic uniqueness at generation; split byte hashes verified before training",
                "slot_order_invariant": predictor.predict(example)["probabilities"] == predictor.predict(reordered)["probabilities"],
                "latency": {"device": "cpu", "samples": 20, "median_ms": float(np.median(latencies)),
                            "p95_ms": float(np.percentile(latencies, 95)), "includes": "features + model + teacher validity; warm process"}})
     from goal_review import review
-    emit("loading", split="decision diagnostics")
+    notify("loading", split="decision diagnostics")
     review(predictor, directory, output / "review")
-    emit("completed", best_epoch=best_epoch)
+    notify("completed", best_epoch=best_epoch)
 
 
 def main():
@@ -560,6 +625,7 @@ def main():
     for flag in ("dataset-dir", "output-dir"):
         parser.add_argument("--" + flag, required=True)
     parser.add_argument("--dataset-id", default="manual")
+    parser.add_argument("--evaluation-from")
     parser.add_argument("--parent-dir")
     parser.add_argument("--parent-id")
     parser.add_argument("--continue-training", action="store_true")

@@ -115,18 +115,63 @@ test("controller launches, transfers, verifies and promotes real generalist chec
         });
         assert.equal(resume.statusCode, 400);
         assert.equal(store.combatFullRun(parked)?.status, "paused");
+        await advanceSkills();
+        const child = store.queued()[0];
+        const combat = store.combatFullRun(parked)!;
+        const post = (path: string) =>
+          app.inject({ method: "POST", url: path, headers });
+        const skill = url + "/" + res.json().id;
+        const resumeCombat = "/phase3d/full-runs/" + parked + "/resume";
+        assert.equal((await post(skill + "/pause")).statusCode, 200);
+        assert.equal((await post(resumeCombat)).statusCode, 400);
+        scheduler.action(child.id, "cancel");
+        assert.equal((await post(resumeCombat)).statusCode, 200);
+        assert.equal(store.skillPlans()[0].status, "paused");
+        // The empty combat fixture finishes immediately. Simulate an ongoing stage.
+        store.saveCombatFullRun({ ...combat, status: "running", retryAt: Date.now() + 60000 });
+        assert.equal((await post(skill + "/resume")).statusCode, 400);
+        store.saveCombatFullRun(combat);
+        assert.equal((await post(skill + "/resume")).statusCode, 200);
       }
+      let interruptedScreen: Run | undefined;
+      let retriedScreen = false;
       for (let i = 0; i < 100; i++) {
         await new Promise((done) => setTimeout(done, 5));
         await advanceSkills();
         const plan = store.skillPlans()[0];
+        if (interruptedScreen && plan.retryAt) {
+          assert.equal(plan.status, "running");
+          assert.match(plan.error!, /Retrying/);
+          assert.equal(store.queued().length, 0);
+          store.saveSkillPlan({ ...plan, retryAt: Date.now() - 1 });
+          continue;
+        }
         assert.ok(!plan.error, plan.error);
-        if (plan.status === "completed") break;
+        if (plan.mixed) break;
+        if (plan.champions.at(-1)?.step === plan.step && !plan.nextRequested) {
+          const change = await app.inject({
+            method: "POST", url: url + "/" + plan.id + "/next-lesson", headers,
+          });
+          assert.equal(change.statusCode, 200, change.body);
+          continue;
+        }
         const run = store.queued()[0];
         if (!run) continue;
         const { spec } = run;
         if (spec.component === "pipeline") await train(run);
         else {
+          if (network === "3C.1" && !interruptedScreen) {
+            interruptedScreen = run;
+            store.saveRun({ ...run, status: "failed", error: "Minecraft connection ended" });
+            continue;
+          }
+          if (interruptedScreen && !retriedScreen) {
+            assert.notEqual(run.id, interruptedScreen.id);
+            assert.equal(spec.seed, interruptedScreen.spec.seed);
+            assert.equal(spec.skill!.source, interruptedScreen.spec.skill!.source);
+            assert.equal(spec.skill!.candidate, interruptedScreen.spec.skill!.candidate);
+            retriedScreen = true;
+          }
           const lines =
             Array.from({ length: spec.episodes }, (_, i) =>
               JSON.stringify({
@@ -176,6 +221,7 @@ test("controller launches, transfers, verifies and promotes real generalist chec
         }
       }
       const plan = (await app.inject({ url, headers })).json()[0];
+      assert.equal(retriedScreen, network === "3C.1");
       const trained = store.getRun(plan.source)!;
       const old = {
         ...trained,
@@ -200,7 +246,12 @@ test("controller launches, transfers, verifies and promotes real generalist chec
       ).json();
       assert.ok(rows.some((r: Run) => r.id === plan.source));
       assert.ok(!rows.some((r: Run) => r.id === old.id));
-      assert.equal(plan.status, "completed", plan.error);
+      assert.equal(plan.status, "running", plan.error);
+      assert.equal(plan.mixed, true);
+      const stop = await app.inject({
+        method: "POST", url: url + "/" + plan.id + "/cancel", headers,
+      });
+      assert.equal(stop.statusCode, 200, stop.body);
       assert.equal(plan.champions.length, 2);
       assert.equal(plan.champions[1].regressionDelta, 0);
       if (network === "3C.1") {
@@ -283,7 +334,45 @@ test("controller launches, transfers, verifies and promotes real generalist chec
           assert.equal(review.trials, 84);
           assert.equal(Object.keys(review.exercises).length, 42);
         }
-        await train(child);
+        assert.ok(child.spec.skill.planId);
+        if (network === "3C.1") {
+          const path = url + "/" + child.spec.skill.planId + "/";
+          const action = (name: string, agents?: number) => app.inject({
+            method: "POST", url: path + name, headers,
+            ...(agents === undefined ? {} : { payload: { agents } }),
+          });
+          assert.equal((await action("previous-lesson")).statusCode, 400);
+          assert.equal((await action("resize-batches", 5)).statusCode, 400);
+          const queued = await action("resize-batches", 4);
+          assert.equal(queued.statusCode, 200, queued.body);
+          assert.equal(queued.json().settings.agents, 2);
+          assert.equal(queued.json().pendingAgents, 4);
+          assert.equal(store.getRun(child.id)?.spec.agents, 2);
+          assert.equal((await action("next-lesson")).statusCode, 200);
+          await advanceSkills();
+          assert.equal((await action("next-lesson")).statusCode, 400);
+          const completeAndSwitch = async (run: Run, step: number) => {
+            await train(run);
+            for (let i = 0; i < 5 && !store.queued().length; i++) await advanceSkills();
+            const next = store.queued()[0];
+            assert.ok(next, store.skillPlans()[0].error);
+            assert.equal(next.spec.skill?.step, step);
+            assert.equal(next.spec.skill?.resume, run.id);
+            assert.equal(next.spec.skill?.transfer, true);
+            assert.equal(next.spec.agents, 4);
+            return next;
+          };
+          const resized = await completeAndSwitch(child, 1);
+          assert.equal(resized.spec.skill?.rebatch, true);
+          assert.equal(resized.spec.skill?.diagnostics, true);
+          assert.equal((await action("previous-lesson")).statusCode, 200);
+          await advanceSkills();
+          const original = await completeAndSwitch(resized, 0);
+          assert.equal(original.spec.skill?.rebatch, undefined);
+          await train(original);
+        } else await train(child);
+        const cancel = await app.inject({ method: "POST", url: url + "/" + child.spec.skill.planId + "/cancel", headers });
+        assert.equal(cancel.statusCode, 200, cancel.body);
       }
     }
   } finally {

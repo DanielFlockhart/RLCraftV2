@@ -1,3 +1,4 @@
+import { matchedSeeds } from "../../../packages/core/src/perception-gameplay.js";
 import {
   phaseGeneralist,
   type NetworkId,
@@ -19,6 +20,7 @@ import {
   modes,
   curriculumTasks,
   curriculumGeneralists,
+  skillScenarios,
   type Assignment,
   type CurriculumRun,
   type AgentComposition,
@@ -62,10 +64,12 @@ const choice = z.object({
   ),
 });
 const start = z.object({
+  fineTuneSelector: z.boolean().optional(),
   composition: uuid,
   compare: uuid.optional(),
   lesson: z.string(),
-  mode: z.enum(modes),
+  mode: z.enum([...modes, "End-to-end", "Skill scenarios"]),
+  scenarios: z.array(z.string()).min(1).max(skillScenarios.length).optional(),
   difficulty: z.int().min(1).max(4),
   trials: z.int().min(1).max(200),
   ticks: z.int().min(20).max(2000),
@@ -259,6 +263,8 @@ export function registerCurriculum(
     if (closing || working) return;
     const r = runs().find((r) => r.status === "running");
     if (!r) return;
+    // The selector trainer owns the run after the last episode.
+    if (r.fineTuneSelector && r.cursor >= r.queue.length) return;
     working = true;
     try {
       const i = r.cursor,
@@ -266,7 +272,12 @@ export function registerCurriculum(
           (l) => l.id === r.queue[Math.floor(i / r.compositions.length)],
         )!,
         composition = r.compositions[i % r.compositions.length];
-      const heldOut = !["Practice", "Diagnostic"].includes(r.mode);
+      const heldOut = ![
+        "Practice",
+        "Diagnostic",
+        "End-to-end",
+        "Skill scenarios",
+      ].includes(r.mode);
       if (!r.child) {
         const missing = lesson.networks.filter((n) => !composition.sources[n]);
         if (
@@ -289,11 +300,18 @@ export function registerCurriculum(
         if (closing) return;
         const job = {
           parent: r.id,
+          fineTuneSelector: r.fineTuneSelector,
+          selectorStage: r.fineTuneSelector
+            ? r.mode === "Skill scenarios"
+              ? ("7B" as const)
+              : ("10" as const)
+            : undefined,
           composition,
           lesson: lesson.id,
           heldOut,
           difficulty: r.difficulty,
-          offset: r.attempt * r.trials,
+          offset:
+            (r.mode === "Skill scenarios" ? r.cursor : r.attempt) * r.trials,
         };
         const child = await launch(job, r);
         r.child = child.id;
@@ -333,6 +351,11 @@ export function registerCurriculum(
         )
       )
         throw Error("Incomplete or mismatched trial evidence");
+      if (r.mode === "Comparison" && i%2===1 && r.compositions.length===2) {
+        const previousChild=r.children.at(-2);
+        if(previousChild && matchedSeeds(await read<Episode>(previousChild,"curriculum"),rows))
+          (r.matchedSeeds??=[]).push(lesson.id);
+      }
       const previous = qualification(runs(), composition.id).results.find(
         (t) => t.lesson === lesson.id,
       );
@@ -373,9 +396,15 @@ export function registerCurriculum(
           a.p95 <= 2 &&
           !a.duplicates;
       }
+      if (r.fineTuneSelector) (r.rollouts ??= []).push(r.child);
       r.results.push(result);
       delete r.child;
-      if (!result.passed && r.mode === "Practice" && r.attempt < 3) {
+      if (
+        !result.passed &&
+        r.mode === "Practice" &&
+        !r.fineTuneSelector &&
+        r.attempt < 3
+      ) {
         r.attempt++;
         save(r);
         return;
@@ -383,8 +412,14 @@ export function registerCurriculum(
       if (!result.passed && r.mode === "Full Curriculum") {
         r.status = "failed";
         r.reason = "Qualification gate missed at " + lesson.id;
-      } else if (++r.cursor >= r.queue.length * r.compositions.length)
+      } else if (++r.cursor >= r.queue.length * r.compositions.length) {
+        if (r.fineTuneSelector) {
+          save(r);
+          await selectorJobs.fineTune(r.id);
+          return;
+        }
         r.status = "completed";
+      }
       save(r);
     } catch (e) {
       if (!closing) {
@@ -459,6 +494,19 @@ export function registerCurriculum(
     app.get(prefix + "/runs", async () => runs());
     function create(body: unknown, compare = false) {
       const p = start.parse(body);
+      // Older dashboards submitted Phase 10 as flagged Practice.
+      if (p.mode === "Practice" && p.fineTuneSelector) p.mode = "End-to-end";
+      const physical = p.mode === "Skill scenarios";
+      if (p.scenarios && !physical)
+        throw Error("Scenario sets require Phase 7B");
+      if (physical || p.mode === "End-to-end") {
+        if (p.fineTuneSelector === false)
+          throw Error(
+            (physical ? "Phase 7B" : "Phase 10") +
+              " requires selector reinforcement learning",
+          );
+        p.fineTuneSelector = true;
+      }
       if ((p.mode === "Comparison") !== compare)
         throw Error("Use comparison mode with two configurations");
       const compositions = (
@@ -472,6 +520,61 @@ export function registerCurriculum(
         throw Error("Choose two different agents");
       if (runs().some((r) => active(r.status)))
         throw Error("A curriculum is already active");
+      if (p.fineTuneSelector) {
+        if (selectorJobs.list().some((j) => j.status === "running"))
+          throw Error("Selector training already active");
+        const agent = compositions[0];
+        const scenario = lessons.find((l) => l.id === p.lesson);
+        if (physical) {
+          const ids = p.scenarios ?? [p.lesson];
+          if (
+            ids[0] !== p.lesson ||
+            new Set(ids).size !== ids.length ||
+            ids.some(
+              (id) =>
+                !skillScenarios.some(
+                  (l) =>
+                    l.id === id && l.networks.every((n) => agent.sources[n]),
+                ),
+            )
+          )
+            throw Error(
+              "Choose compatible Phase 7B scenarios with all required checkpoints",
+            );
+          if (
+            !selectorJobs
+              .list()
+              .some(
+                (m) =>
+                  m.id === agent.arbitration?.model &&
+                  (m.method !== "reinforce" || m.stage === "7B"),
+              )
+          )
+            throw Error("Start with a Phase 7A or 7B checkpoint");
+        } else if (
+          p.mode !== "End-to-end" ||
+          !scenario ||
+          scenario.blocked ||
+          !scenario.id.startsWith("9") ||
+          scenario.steps.length < 2
+        )
+          throw Error("Phase 10 requires a multi-step integration scenario");
+        if (
+          !selectorJobs
+            .list()
+            .some(
+              (m) =>
+                m.kind === "skill-selector" &&
+                m.id === agent.arbitration?.model &&
+                m.status === "completed",
+            ) ||
+          new Set(curriculumGeneralists.filter((n) => agent.sources[n])).size <
+            2
+        )
+          throw Error(
+            "Choose a trained Phase 7 selector and at least two skills",
+          );
+      }
       const passed = qualification(runs(), p.composition).passed;
       if (compare && p.lesson.startsWith("4B")) {
         const [a, b] = compositions;
@@ -487,8 +590,9 @@ export function registerCurriculum(
             "Compare a rules agent and a learned agent with identical champions and thresholds",
           );
       }
-      const queue =
-        p.mode === "Full Curriculum"
+      const queue = physical
+        ? (p.scenarios ?? [p.lesson])
+        : p.mode === "Full Curriculum"
           ? fullCurriculumQueue()
           : p.mode === "Regression"
             ? passed.filter((k) => k.startsWith(p.lesson[0]))
@@ -568,6 +672,8 @@ export function registerCurriculum(
         { action } = z
           .object({ action: z.enum(["pause", "resume", "cancel", "retry"]) })
           .parse(req.params);
+      if (r.fineTuneSelector && r.cursor >= r.queue.length)
+        throw Error("Use the selector controls to cancel or retry the update");
       if (working && r.status === "running")
         throw Error("Changing lessons. Retry shortly.");
       if (action === "pause" || action === "cancel") {
@@ -599,6 +705,11 @@ export function registerCurriculum(
   app.get("/arbitration/catalog", async () => ({
     version: curriculumVersion,
     stages: arbitrationStages,
+    skillSelectorVersion: 2,
+    selectorContextVersion: 2,
+    selectorReinforcement: true,
+    requiredSelectorUpdate: true,
+    skillScenarios: true,
     gates,
     defaults,
   }));

@@ -40,7 +40,7 @@
   line-height: 1.55;
   margin: 7px 0;
 }
-.panel nav,
+.navigation,
 .row {
   display: flex;
   flex-wrap: wrap;
@@ -52,14 +52,32 @@
   color: #94e2c2;
   text-decoration: none;
 }
-.panel nav a {
+.navigation {
+  flex-direction: row;
+  margin: 0 0 16px;
+  font-size: 14px;
+}
+.navigation strong {
+  color: #e8eaf2;
+  margin-right: 4px;
+}
+.navigation a {
+  color: #94e2c2;
+  text-decoration: none;
   padding: 8px 14px;
   border-radius: 8px;
   background: #232c3a;
 }
-.panel nav a[aria-current] {
+.navigation a[aria-current] {
   background: #a7e6ca;
   color: #162622;
+}
+@media (max-width: 560px) {
+  .navigation {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+  }
 }
 .form {
   grid-template-columns: repeat(auto-fit, minmax(min(168px, 100%), 1fr));

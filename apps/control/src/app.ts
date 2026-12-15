@@ -1,3 +1,10 @@
+import { registerPhaseTraining } from "./phase-training.js";
+import {eligible as eligibleRecording, observationCollection, hasJournal} from "./observation-collection.js";
+import { skillRebatchEpisode } from "../../../packages/core/src/motor.js";
+import { createRotation, type SlotReport } from "./rotation.js";
+import { createSlot } from "./rotation-slot.js";
+import { rotationPhases, secondaryPhase } from "../../../packages/core/src/training-rotation.js";
+import { controlConnection } from "../../../packages/runtime/src/settings.js";
 import { fullRunController, controlFullRun, scheduleRetry, activeRun, segmentState } from "./full-run.js";
 import type {SkillPlan} from "../../../packages/core/src/skill-plan.js";
 import {locomotionSessions} from "../../../packages/core/src/locomotion.js";
@@ -5,6 +12,7 @@ import {retiredStage,retiredTraining,retiredMessage} from "./retired-training.js
 import { eligibleAttempt } from "../../../packages/core/src/speedrun.js";
 import { combatRecords } from "../../../packages/core/src/combat-lineage.js";
 import {curriculumSession,skillGeneralistIds} from "../../../packages/core/src/phase3.js";
+import { correctiveLayout } from "../../../packages/core/src/skill-sampling.js";
 import {skillFixture} from "../../../packages/core/src/skill-arenas.js";
 import Fastify from "fastify";
 import {registerCurriculum} from "./curriculum-control.js";
@@ -14,7 +22,7 @@ import { registerAnalytics } from "./analytics.js";
 import { assessDuels, beginReview, duelTarget, leagueOpponents, panelScore, nextPractice, priorChampion, remember, reviewTask } from "./combat-review.js";
 import {defaultGate,newCourse,skillCourse,skillAgentLimit,savedSession,currentVersions} from "../../../packages/core/src/skill-course.js";
 import {validLesson} from "../../../packages/core/src/generalist.js";
-import {createSkillPlan, skillTask, acceptSkillRun} from "./skill-plan.js";
+import {createSkillPlan, skillTask, acceptSkillRun, resumeSkillReview, nextSkillLesson} from "./skill-plan.js";
 import { reconcileCombat } from "./combat-commit.js";
 import { timingSafeEqual, randomUUID, randomInt } from "node:crypto";
 import { z } from "zod";
@@ -96,6 +104,8 @@ import {
   combatMeleeContinuationSessions,
   combatSetup,
   combatFullRunTargetEpisodes,
+  extendReviewedStage,
+  resizeCombatStages,
   combatCatalogAfter,
   combatTrialPlan,
   combatRebatchEpisode,
@@ -127,8 +137,9 @@ const skillSchema = z
     recall:z.object({runId:z.uuid(),slot:z.number().int().nonnegative().optional()}).optional(),
     skillVersion:z.union([z.literal(1),z.literal(2)]).optional(),
     motorVersion:z.union([z.literal(1),z.literal(2)]).optional(),
+    rebatch:z.boolean().optional(), diagnostics:z.boolean().optional(),
     revisionStart:z.number().int().nonnegative().optional(),
-    rehearsal:z.array(z.number().int().min(0).max(94)).max(96).optional(),
+    rehearsal:z.array(z.number().int().min(0).max(95)).max(96).optional(),
     travelVersion:z.union([z.literal(1),z.literal(2)]).optional(),
     generalist:z.literal(true),mixed:z.boolean().optional(),
     step: z.number().int().min(0).max(95),
@@ -262,7 +273,7 @@ export const runSchema = z
           message: "Incompatible skill session",
         });
     }
-    if (spec.episodes > 1_000_000_000 && !(spec.combatFullRunId && spec.component === "pipeline"))
+    if (spec.episodes > 1_000_000_000 && !((spec.combatFullRunId || spec.skill?.planId) && spec.component === "pipeline"))
       ctx.addIssue({ code: "custom", path: ["episodes"], message: "Runs support at most 1,000,000,000 episodes" });
     if (spec.locomotion && (spec.stage !== "motor" || spec.motor !== "M7" || spec.motorTerrain || spec.motorFullRunId))
       ctx.addIssue({ code: "custom", path: ["locomotion"], message: "Locomotion requires its isolated motor runtime" });
@@ -448,7 +459,6 @@ export function createApp(
   const server = new MinecraftServer(store, () => {});
   const minecraftReady = () => server.state.status === "running" &&
     !!server.state.setupReady && !!server.state.rulesReady;
-  const plansReady = () => !startupAbort.signal.aborted && !runtimeBooting && (!config.MC_AUTOSTART || minecraftReady());
   const scheduler = new Scheduler(
     store,
     () => {},
@@ -474,6 +484,26 @@ export function createApp(
   const schedulerFor = (id: string) =>
     store.getRun(id)?.spec.simulation ? simulation.scheduler : scheduler;
   const trainingRuns = () => store.runs(1000).filter(run => !run.spec.simulation);
+  const secondary = config.CONTROL_PORT === 4101;
+  const peerData = resolve(config.dataDir, "parallel-3c");
+  const paired = () => !secondary && isLoopback(config.CONTROL_HOST) &&
+    existsSync(resolve(peerData, "control.sqlite"));
+  const slot = createSlot({
+    store, scheduler, artifacts: config.artifactDir, data: config.dataDir, maxAgents: config.MAX_AGENTS,
+    booting: () => runtimeBooting || fullRunClosing,
+    drain: async () => { await Promise.all([lessons.drain(), combatPlans.drain()]); },
+    accepts: phase => secondary ? secondaryPhase(phase) : !paired() || !secondaryPhase(phase),
+  });
+  const rotation = createRotation(store, paired, async (remote, target) => {
+    if (!remote) return slot.sync(target);
+    const peer = controlConnection({CONTROL_PORT:"4101",DATA_DIR:peerData},root);
+    const res = await fetch(peer.origin + "/phase3/rotation/slot", {
+      method:"POST", headers:{authorization:"Bearer "+peer.token,"content-type":"application/json"},
+      body: JSON.stringify({target}), redirect:"error", signal:AbortSignal.timeout(15000),
+    });
+    if (!res.ok) throw Error((await res.json()).error ?? "Secondary trainer unavailable");
+    return await res.json() as SlotReport;
+  });
   const preparation = new ServerPreparation(store, () => {
     if (
       server.hasProcess ||
@@ -532,7 +562,8 @@ export function createApp(
       if (!status.ready) throw Error("Consistent full-game finishes are required for speedrunning");
       if (!status.trainerAvailable) throw Error("Full-game training is unavailable");
     }
-    if(spec.mode==="minecraft") assertPlanOwner(spec.skill?.planId);
+    if (spec.mode === "minecraft")
+      assertPlanOwner(spec.skill?.planId, spec.stage === "pvp" ? spec.combatFullRunId : undefined);
     if (spec.skill && !assignment) {
       assertSkillIdle(spec.skill.planId);
       if (spec.stage === "skill") {
@@ -753,6 +784,34 @@ export function createApp(
       assertSkillIdle();
       if(!world||!(await interactionWorldState(curriculumWorld)).ready)throw Error("Prepare the Phase 9 world");
     }
+    // Direct combat launches and checkpoint continuations need the same durable
+    // owner as the curriculum launcher. Frozen evaluations remain finite.
+    if (spec.stage === "pvp" && spec.component === "pipeline" && spec.combat &&
+        !spec.combatFullRunId && !assignment) {
+      const id = randomUUID();
+      const { episodesPerEvolution: length } = combatTrialPlan(1, spec.agents, spec.combatPopulation);
+      const first: CombatFullRunStage = {
+        session: spec.combat, agents: spec.agents, population: spec.combatPopulation,
+        seed: spec.seed, tickMs: spec.tickMs, ticksPerEpisode: spec.ticksPerEpisode,
+        duel: spec.combatDuel, continuous: spec.continuous, objective: spec.combatObjective,
+        startEpisode: 0, episodes: spec.continuous ? length : spec.episodes, runIds: [],
+      };
+      const stages = [first];
+      if (!first.continuous) {
+        for (const session of combatCatalogAfter(first.session))
+          stages.push({ ...first, session: session.id, duel: false, objective: undefined,
+            startEpisode: undefined, episodes: length, runIds: [] });
+        stages.push(catalogMixedStage(stages.at(-1)!));
+      }
+      const run = scheduler.enqueue({ ...spec, combatFullRunId: id, combatFullRunStage: 0 }, world, backend);
+      first.runIds.push(run.id);
+      const now = new Date().toISOString();
+      saveCombatFullRun({
+        id, status: spec.startPaused ? "paused" : "running", curriculum: "catalog",
+        stageIndex: 0, stages, sourceRunId: spec.combatResume, createdAt: now, updatedAt: now,
+      });
+      return run;
+    }
     return scheduler.enqueue({...spec,...(assignment?{curriculum:assignment}:{})}, world, backend);
   }
   store.recover();
@@ -768,7 +827,27 @@ export function createApp(
       !timingSafeEqual(supplied, expected)
     )
       return reply.code(401).send({ error: "Unauthorized" });
+    const route=req.url.split("?")[0];
+    if (req.method==="POST" && slot.reserved() &&
+        /^\/(?:phase3[a-l]?\/|runs(?:\/|$)|server\/|worlds(?:\/|$)|runtime\/recover|curriculum\/)/.test(route) &&
+        !route.startsWith("/phase3/rotation") && !/^\/runs\/[^/]+\/(watch|agents\/)/.test(route))
+      return reply.code(409).send({error:"Stop breadth-first training before changing this server or its plans."});
   });
+  if (secondary) {
+    app.post("/phase3/rotation/slot", async req => {
+      const {target}=z.object({target:z.enum([...rotationPhases,"hold","release"])}).parse(req.body);
+      return slot.sync(target);
+    });
+  } else {
+    app.get("/phase3/rotation", async () => rotation.status());
+    app.post("/phase3/rotation", async req => {
+      const {action, settings}=z.object({
+        action:z.enum(["start","pause","resume","next","stop","configure"]),
+        settings:z.object({minutes:z.number().int().min(1).max(1440),parallel:z.union([z.literal(1),z.literal(2)])}).optional(),
+      }).strict().parse(req.body);
+      return rotation.command(action,settings);
+    });
+  }
   app.setErrorHandler((err, _req, reply) => {
     const error = err as Error;
     if (error instanceof z.ZodError)
@@ -779,7 +858,17 @@ export function createApp(
       });
     reply.code(400).send({ error: error.message });
   });
+  function selectorCheckpoints() {
+    const models = store.curriculumRecords<import("../../../packages/core/src/skill-selector.js").SelectorJob>("selector")
+      .filter(j => j.kind === "skill-selector" && j.status === "completed");
+    return {
+      phase7aCheckpoint: models.find(j => j.method !== "reinforce")?.id,
+      phase7bCheckpoint: models.find(j => j.stage === "7B")?.id,
+      phase10Checkpoint: models.find(j => j.method === "reinforce" && j.stage !== "7B")?.id,
+    };
+  }
   const snapshot = (): Snapshot => ({
+    ...selectorCheckpoints(),
     runs: store.dashboardRuns(),
     agents: store.agents(),
     metrics: store.metrics(),
@@ -821,27 +910,42 @@ export function createApp(
     config.PYTHON_PATH,
   );
   app.get("/datasets", async () => datasets.snapshot());
-  const perception = new SegmentationManager(resolve(config.artifactDir, "perception"), root, config.PYTHON_PATH);
+  const recordings=observationCollection(config.artifactDir);
   const recordingWorld = (id: string) => {
+    const snapshot=recordings.saved.get(id)??recordings.find(id);
+    if(snapshot) return {world:snapshot.world, capture:true as const};
     const run = store.getRun(id);
-    return run?.spec.inputs?.record && ["completed", "cancelled", "interrupted"].includes(run.status)
+    return run?.spec.inputs?.record && eligibleRecording(run) && ["completed", "cancelled", "interrupted"].includes(run.status)
       ? run.world?.generationId : undefined;
   };
-  app.get("/perception", async () => perception.snapshot());
-  app.get("/perception/recordings", async () => store.runs(10000)
-    .filter(r => r.spec.inputs?.record && r.world && ["completed","cancelled","interrupted"].includes(r.status))
-    .map(r => ({id:r.id, world:r.world!.generationId, backend:r.spec.backend, stage:r.spec.stage})));
-  for (const kind of ["dataset","model"] as const)
-    app.post(`/perception/${kind}s`, async req => perception.startPerception(kind,req.body,recordingWorld));
+  app.get("/perception/recordings", async () => [
+    ...recordings.list(),
+    ...store.runs(10000)
+      .filter(r => r.spec.inputs?.record && eligibleRecording(r) && ["completed","cancelled","interrupted"].includes(r.status) && hasJournal(config.artifactDir,r.id))
+      .map(r => ({id:r.id,world:r.world!.generationId,backend:r.spec.backend,stage:r.spec.stage}))
+  ]);
+  app.post("/perception/recordings", async req=>{
+    const {runId,username}=z.object({runId:z.uuid(),username:z.string().min(1).max(64)}).strict().parse(req.body);
+    const run=store.getRun(runId);
+    if(!run)throw Error("Unknown run");
+    const valid=()=>{
+      const current=store.getRun(runId);
+      return current?.status==="running" && current.episode===run.episode &&
+        current.world?.generationId===run.world?.generationId &&
+        store.agents(runId).some(a=>a.username===username && a.status==="active");
+    };
+    return recordings.capture(run,username,()=>schedulerFor(runId).observeAgent(runId,username),valid);
+  });
   app.post("/perception/:id/predict", async req => {
     const {id}=z.object({id:z.uuid()}).parse(req.params);
     const {runId,username}=z.object({runId:z.uuid(),username:z.string().min(1).max(64)}).strict().parse(req.body);
+    const {perception}=phaseTraining();
     const model=perception.snapshot().jobs.find(j=>j.id===id);
     const run=store.getRun(runId);
     if(!model?.stage || model.status!=="completed" || run?.status!=="running" || run.spec.mode!=="minecraft")
       throw new Error("Select a completed model and an active Minecraft run");
     const frames=[];
-    for (let i=0;i<(model.stage==="2g"?3:1);i++){
+    for (let i=0;i<(model.stage==="2g"?(model.window??3):1);i++){
       if(i) await new Promise(resolve=>setTimeout(resolve,200));
       const frame=await schedulerFor(runId).observeAgent(runId,username);
       if(store.getRun(runId)?.episode!==run.episode || !store.agents(runId).some(a=>a.username===username && a.status==="active"))
@@ -849,13 +953,6 @@ export function createApp(
       frames.push({at:frame.at,tick:frame.tick,channels:frame.channels});
     }
     return perception.predict(id,frames);
-  });
-  app.post("/perception/:id/cancel", async req => perception.cancel((req.params as {id:string}).id));
-  app.get("/perception/:id/artifacts/:file", async (req,reply) => {
-    const {id,file}=req.params as {id:string;file:string};
-    const path=perception.artifact(id,file);
-    reply.header("content-disposition", `attachment; filename="${id}-${file}"`);
-    return reply.send(createReadStream(path));
   });
   const segmentation = new SegmentationManager(resolve(config.artifactDir, "segmentation"), root, config.PYTHON_PATH);
   app.get("/segmentation", async () => segmentation.snapshot());
@@ -873,6 +970,7 @@ export function createApp(
     config.PYTHON_PATH,
     datasets,
   );
+  const phaseTraining = registerPhaseTraining(app,root,config.artifactDir,config.PYTHON_PATH,recordingWorld,{goals:goalModels,datasets},false,()=>store.curriculumRecords("run"));
   const closePlanning=registerPlanning(app,store,scheduler,goalModels,root,config.artifactDir,config.PYTHON_PATH);
   const validateGoal = liveValidator(store, scheduler, goalModels);
   app.post("/goal-models/:id/validate", async req =>
@@ -1339,8 +1437,8 @@ export function createApp(
     };
   }
   let combatWorldPreparation: Promise<void> | undefined;
-  async function prepareCombatWorld(planId?:string) {
-    assertPlanOwner(planId);
+  async function prepareCombatWorld(combatFullRunId?: string) {
+    assertPlanOwner(undefined, combatFullRunId);
     if ((await combatWorldState()).ready) return;
     if (combatWorldPreparation) return combatWorldPreparation;
     combatWorldPreparation = (async () => {
@@ -1666,10 +1764,19 @@ export function createApp(
       },
     });
   }
-  function assertPlanOwner(id?: string) {
+  function assertPlanOwner(id?: string, combatFullRunId?: string) {
+    if (slot.reserved()) {
+      if (!slot.owns(id ?? combatFullRunId)) throw Error("Breadth-first training owns this server");
+      return;
+    }
     const owner = store
       .skillPlans()
-      .find((p) => ["running", "paused"].includes(p.status));
+      .find((p) => p.status==="running" || (p.status==="paused" && !slot.parked(p.id) &&
+        !(paired() && p.settings.network==="3C.1")));
+    if (!owner && id && slot.parked(id)) return;
+    // A paused skill plan can yield to a Combat Full Run once its worker stops.
+    if (combatFullRunId && owner?.status === "paused" && store.combatFullRun(combatFullRunId) &&
+        !activeRun(store.skillSegment(owner.id, owner.segment))) return;
     if (owner?.id !== id)
       throw Error(
         "A skill Full Run owns the server or is no longer active",
@@ -1700,9 +1807,18 @@ export function createApp(
       evaluate: z.boolean().default(false),
     })
     .strict();
-  app.post("/phase3/skills", async (req, reply) =>
-    reply.code(201).send(await launchSkill(skillRequest.extend({travelVersion:skillSchema.shape.travelVersion}).parse(req.body))),
-  );
+  app.post("/phase3/skills", async (req, reply) => {
+    const input = skillRequest.extend({travelVersion:skillSchema.shape.travelVersion}).parse(req.body);
+    if (input.evaluate) return reply.code(201).send(await launchSkill(input));
+    const { evaluate, ...settings } = input;
+    const plan = createSkillPlan(randomUUID(), settings, defaultGate);
+    await prepareSkill({ ...skillTask(plan), planId: undefined });
+    assertSkillIdle();
+    store.saveSkillPlan(plan);
+    await advanceSkills();
+    // Keep returning the first worker for existing clients when it is available.
+    return reply.code(201).send(store.skillSegment(plan.id, 0) ?? store.skillPlans().find((p) => p.id === plan.id));
+  });
   type SkillLaunch = z.infer<typeof skillRequest> & Partial<ReturnType<typeof skillTask>>;
   async function prepareSkill(input: SkillLaunch) {
     const {
@@ -1730,13 +1846,14 @@ export function createApp(
     if(motorVersion===2 && prior && prior.spec.skill?.motorVersion!==2)throw Error("Select a version 2 Phase 3A checkpoint or start a fresh population");
     if(!validLesson({...input,travelVersion,motorVersion,skillVersion}) )throw Error("Unknown lesson or invalid generalist");
     const transfer = !!prior && ((travelVersion && travelVersion!==(prior.spec.skill?.travelVersion??1)) ||prior.spec.skill?.step !== step || !!prior.spec.skill?.mixed!==!!input.mixed);
+    const rebatch = !!(input.planId && prior && !evaluate && prior.spec.agents !== agents);
     let base = 0;
     if (input.sourceRunId) {
       if (!prior) throw new Error("Training source not found");
       const matchingSettings =
           prior.spec.seed === seed &&
           prior.spec.skill?.population === population &&
-          prior.spec.agents === agents &&
+          (prior.spec.agents === agents || rebatch) &&
           (transfer ||
             (prior.spec.tickMs === tickMs &&
               prior.spec.ticksPerEpisode === ticksPerEpisode));
@@ -1767,11 +1884,13 @@ export function createApp(
           "A complete evolved generation is required for transfer or evaluation",
         );
       if (!evaluate)
-        base = transfer ? saved.generation * rounds : saved.episode;
+        base = rebatch ? skillRebatchEpisode(saved, agents, population)
+          : transfer ? saved.generation * rounds : saved.episode;
     }
-    const revisionStart=input.revising?2*Math.ceil(base/rounds):undefined;
+    const revisionStart = input.revising ? correctiveLayout(Math.ceil(base / rounds)) : undefined;
     const skill = {
       network,
+      diagnostics: true, rebatch: rebatch || undefined,
       skillVersion,motorVersion,rehearsal:input.rehearsal,revisionStart,travelVersion, generalist:input.generalist,mixed:input.mixed,
       planId: input.planId,
       segment: input.segment,
@@ -1792,7 +1911,7 @@ export function createApp(
     if (
       !Number.isSafeInteger(episodes) ||
       episodes - base > 100000 ||
-      episodes > 1_000_000_000
+      (!input.planId && episodes > 1_000_000_000)
     )
       throw new Error("Choose fewer generations per session");
     return {skill,episodes};
@@ -1845,6 +1964,7 @@ export function createApp(
     startupAbort.signal.aborted || runtimeBooting || fullRunClosing;
   const lessons = fullRunController<SkillPlan>({
     stopped: plansStopped,
+    ready: plan => slot.canAdvance(plan.id),
     list: () =>
       store
         .skillPlans()
@@ -1852,8 +1972,13 @@ export function createApp(
         .slice(0, 1),
     get: (id) => store.skillPlans().find((p) => p.id === id),
     save: (p) => store.saveSkillPlan(p),
-    failure: () => "paused",
+    failure: () => "retry",
     async advance(plan) {
+      if (plan.retryRequested) {
+        plan.retryRequested = undefined;
+        plan.retryAt = undefined;
+        plan.error = undefined;
+      }
       const state = await segmentState(
         config.artifactDir,
         store,
@@ -1861,12 +1986,30 @@ export function createApp(
         store.skillSegment(plan.id, plan.segment),
       );
       if (state.kind === "active") {
+        if (state.run.status === "queued" && !minecraftReady()) await server.start();
         plan.current = state.run.id;
         if (state.run.status === "paused") plan.status = "paused";
         return;
       }
       if (state.kind === "waiting") return;
       if (state.kind === "new") {
+        if (slot.owns(plan.id) && !plan.mixed && plan.phase==="train" && plan.trained &&
+            plan.champions.some(c=>c.step===plan.step)) {
+          nextSkillLesson(plan);
+          return;
+        }
+        if ((plan.nextRequested || plan.previousRequested) && plan.trained) {
+          nextSkillLesson(plan, plan.previousRequested);
+          return;
+        }
+        if (plan.phase === "train") {
+          // Upgrade old plans only between workers, never inside a saved panel.
+          plan.adaptivePractice = true;
+          if (plan.pendingAgents && plan.source && plan.source !== plan.settings.sourceRunId) {
+            plan.settings.agents = plan.pendingAgents;
+            plan.pendingAgents = undefined;
+          }
+        }
         const next = await launchSkill(skillTask(plan));
         plan.current = next.id;
         return;
@@ -1874,7 +2017,17 @@ export function createApp(
       const { run, committed } = state;
       if (state.complete) await acceptSkillRun(config.artifactDir, plan, run);
       else if (
-        ["failed", "interrupted"].includes(run.status) &&
+        (run.status === "failed" || run.status === "interrupted") &&
+        (plan.current || !committed)
+      ) {
+        // Replay uncommitted panels on their original seed. Recover a partial
+        // training segment below from its durable checkpoint after backoff.
+        if (!committed) plan.segment++;
+        plan.current = undefined;
+        scheduleRetry(plan, run.error ?? ("Skill worker " + run.status));
+      }
+      else if (
+        ["failed", "interrupted", "cancelled"].includes(run.status) &&
         plan.current === undefined &&
         committed &&
         committed < run.spec.episodes
@@ -1885,8 +2038,11 @@ export function createApp(
             "utf8",
           ),
         );
+        const spec = runSchema.parse(recoverySpec(run, saved));
+        assertSkillIdle(plan.id);
+        await prepareInteractionWorld(interactionWorldName, plan.id);
         const next = await enqueue(
-          runSchema.parse(recoverySpec(run, saved)),
+          spec,
           run.world?.generationId,
           run.backend?.revision,
         );
@@ -1917,7 +2073,7 @@ export function createApp(
     const result=await clearSavedNeatModels(config.artifactDir,[id]);
     scheduler.clearModelSnapshots([id]);return result;
   });
-  app.get("/phase3/skills/full-runs", async () => store.skillPlans());
+  app.get("/phase3/skills/full-runs", async () => store.skillPlans().map(p => ({ ...p, controlsVersion: 2 })));
   app.post("/phase3/skills/full-runs", async (req, reply) => {
     const { threshold, ...settings } = skillRequest
       .omit({ evaluate: true })
@@ -1938,8 +2094,6 @@ export function createApp(
       throw Error("Check population and generalist lesson");
     if (settings.lessonGenerations && settings.lessonGenerations.length !== newCourse(settings.network).steps.length)
       throw Error("Provide one budget per curriculum lesson");
-    if(settings.continueMixed && settings.step!==0)
-      throw Error("Mixed practice requires a full generalist run from the first lesson");
     const plan = createSkillPlan(randomUUID(), settings, threshold ?? defaultGate);
     // Reject missing or incompatible sources before taking ownership of Minecraft.
     await prepareSkill({...skillTask(plan),planId:undefined});
@@ -1950,15 +2104,43 @@ export function createApp(
   });
   app.post("/phase3/skills/full-runs/:id/:action", async (req) => {
     const { id, action } = z
-      .object({ id: z.uuid(), action: z.enum(["pause", "resume", "cancel"]) })
+      .object({ id: z.uuid(), action: z.enum(["pause", "resume", "cancel", "next-lesson", "previous-lesson", "resize-batches"]) })
       .parse(req.params);
     const plan = store.skillPlans().find((p) => p.id === id);
+    if (plan?.status === "unqualified" && action === "resume") {
+      assertSkillIdle();
+      resumeSkillReview(plan);
+      await prepareSkill({ ...skillTask(plan), planId: undefined });
+      assertSkillIdle();
+    }
     if (!plan || !["paused", "running"].includes(plan.status) || lessons.busy())
       throw Error("Plan inactive or changing segments");
     const run = store.skillSegment(id, plan.segment);
+    if (action === "resize-batches") {
+      const limit = Math.min(config.MAX_AGENTS, skillAgentLimit(plan.settings.network), plan.settings.population);
+      const { agents } = z.object({ agents: z.number().int().min(1).max(limit) }).strict().parse(req.body);
+      plan.pendingAgents = agents === plan.settings.agents ? undefined : agents;
+      store.saveSkillPlan(plan);
+      return plan;
+    }
+    if (action === "next-lesson" || action === "previous-lesson") {
+      const previous = action === "previous-lesson";
+      if (plan.status !== "running" || plan.nextRequested || plan.previousRequested ||
+          (previous ? !plan.mixed && plan.step === 0 : plan.mixed))
+        throw Error("Cannot change lessons on this plan");
+      if (previous) plan.previousRequested = true;
+      else plan.nextRequested = true;
+      store.saveSkillPlan(plan);
+      void advanceSkills();
+      return plan;
+    }
     if (action === "resume" && plan.status === "paused") {
-      if (run?.status === "failed" || run?.status === "interrupted") {
+      if (store.combatFullRuns(1000).some((p) => p.status === "running"))
+        throw Error("Pause combat training before resuming a skill plan");
+      if (run && ["failed", "interrupted", "cancelled"].includes(run.status)) {
+        assertSkillIdle(plan.id);
         const committed = await reconcileCombat(config.artifactDir, run, store);
+        assertSkillIdle(plan.id);
         if (!committed) plan.segment++; // Frozen panels restart on the same seed.
         plan.current = undefined;
       }
@@ -2039,7 +2221,7 @@ export function createApp(
     const base = source
       ? checkpoint.generation * trial.episodesPerEvolution
       : 0;
-    if (!Number.isSafeInteger(base) || base + input.episodes > 100000)
+    if (!Number.isSafeInteger(base) || !Number.isSafeInteger(base + input.episodes))
       throw new Error(
         "Combat population checkpoint cannot continue for that many episodes",
       );
@@ -2106,7 +2288,7 @@ export function createApp(
     if (
       !Number.isSafeInteger(completed) ||
       completed < 0 ||
-      completed + additionalEpisodes > 100000
+      !Number.isSafeInteger(completed + additionalEpisodes)
     )
       throw new Error(
         "Combat checkpoint cannot continue for the requested episodes",
@@ -2114,6 +2296,8 @@ export function createApp(
     await prepareCombatWorld();
     const spec = runSchema.parse({
       ...source.spec,
+      combatFullRunId: undefined,
+      combatFullRunStage: undefined,
       combatResume: runId,
       combatSource: undefined,
       combatTransfer: false,
@@ -2185,7 +2369,6 @@ export function createApp(
         }
         continue;
       }
-      if (!plansReady()) continue;
       const continuous = plan.stages.find((stage) => stage.continuous);
       if (
         continuous &&
@@ -2225,12 +2408,12 @@ export function createApp(
   }
   const combatPlans = fullRunController<CombatFullRun>({
     stopped: plansStopped,
+    ready: plan => slot.canAdvance(plan.id),
     prepare: prepareCombatPlans,
     list: () => store.combatFullRuns(1000),
     get: (id) => store.combatFullRun(id),
     save: saveCombatFullRun,
-    ready: (plan) => plan.curriculum === "catalog" || plansReady(),
-    failure: (plan) => (plan.curriculum === "catalog" ? "retry" : "failed"),
+    failure: () => "retry",
     async advance(plan, publish) {
       const catalog = plan.curriculum === "catalog";
       if (plan.pendingStageIndex !== undefined) {
@@ -2257,7 +2440,6 @@ export function createApp(
           plan.sourceRunId,
         );
         if (!sourceId) {
-          if (!catalog) plan.status = "paused";
           plan.error =
             "Finish at least one NEAT generation before changing stages; no transferable population checkpoint is available.";
           plan.pendingStageIndex = undefined;
@@ -2335,7 +2517,7 @@ export function createApp(
         plan.recovery?.runId,
       );
       if (state.kind === "active") {
-        if (catalog && state.run.status === "queued" && !minecraftReady())
+        if (state.run.status === "queued" && !minecraftReady())
           await server.start();
         return;
       }
@@ -2351,7 +2533,7 @@ export function createApp(
         return;
       }
       let finished = state.kind === "settled" && state.complete;
-      if (catalog && last && !finished && last.episode >= last.spec.episodes) {
+      if (last && !finished && last.episode >= last.spec.episodes) {
         try {
           const checkpoint = JSON.parse(
             await readFile(
@@ -2391,18 +2573,10 @@ export function createApp(
               ),
             );
             if (!checkpoint.resumeState?.hasChampion) {
-              if (!catalog) {
-                plan.status = "paused";
-                plan.error =
-                  "Complete a generation before evaluating a champion.";
-              } else {
-                const { episodesPerEvolution: n } = combatTrialPlan(
-                  1,
-                  stage.agents,
-                  stage.population,
-                );
-                stage.episodes += n - (last.spec.episodes % n);
-              }
+              const { episodesPerEvolution: n } = combatTrialPlan(
+                1, stage.agents, stage.population,
+              );
+              stage.episodes += n - (last.spec.episodes % n);
               return;
             }
             beginReview(
@@ -2439,8 +2613,10 @@ export function createApp(
                     await panelScore(config.artifactDir, active),
                   );
                 } catch (error) {
-                  plan.status = "paused";
-                  plan.error = (error as Error).message;
+                  // Do not keep reading the same invalid results on every retry.
+                  plan.reviewCounter = review.round;
+                  stage.review = undefined;
+                  scheduleRetry(plan, (error as Error).message);
                 }
                 stage.evaluationRunId = undefined;
                 return;
@@ -2455,16 +2631,10 @@ export function createApp(
                 return;
               }
               if (active && !plan.retryRequested) {
-                if (catalog)
-                  scheduleRetry(plan, "Frozen panel " + active.status);
-                else {
-                  plan.status = "paused";
-                  plan.error = "Resume to retry the interrupted panel.";
-                  publish();
-                }
+                scheduleRetry(plan, "Frozen panel " + active.status);
                 return;
               }
-              await prepareCombatWorld();
+              await prepareCombatWorld(plan.id);
               const current = store.combatFullRun(plan.id);
               if (
                 current?.status !== "running" ||
@@ -2475,6 +2645,7 @@ export function createApp(
                 combatSessionSpec(
                   {
                     ...stage,
+                    objective: candidate.runId === review.source ? stage.objective : undefined,
                     session: candidate.session,
                     duel: !!opponent,
                     continuous: false,
@@ -2563,57 +2734,22 @@ export function createApp(
               : 0;
           };
           stage.lastWinRate = await readTrials(currentIds);
-          if (!stage.duel && stage.minWinRate !== undefined) {
-            if (
-              !stage.review?.passed ||
-              (stage.evaluationWinRate ?? 0) < stage.minWinRate
-            ) {
-              if (catalog) {
-                const current = store.combatFullRun(plan.id);
-                if (
-                  current?.status !== "running" ||
-                  current.stageIndex !== plan.stageIndex ||
-                  current.pendingStageIndex !== undefined
-                )
-                  return;
-                const next = current.stages[current.stageIndex];
-                const start = next.startEpisode ?? 0;
-                const { episodesPerEvolution } = combatTrialPlan(
-                  1,
-                  next.agents,
-                  next.population,
-                );
-                const generationsUntilEvaluation =
-                  next.session === "C5" ? 5 : 1;
-                const target =
-                  (Math.floor(last.spec.episodes / episodesPerEvolution) +
-                    generationsUntilEvaluation) *
-                  episodesPerEvolution;
-                combatFullRunTargetEpisodes(
-                  target - start,
-                  last.spec.episodes,
-                  start,
-                  Number.MAX_SAFE_INTEGER,
-                );
-                next.episodes = target - start;
-                next.lastWinRate = stage.lastWinRate;
-                next.evaluationWinRate = stage.evaluationWinRate;
-                next.evaluationRunId = undefined;
-                saveCombatFullRun(current);
-                return;
-              }
-              plan.status = "paused";
-              plan.error = `Frozen champion won ${Math.round((stage.evaluationWinRate ?? 0) * 100)}% of trials. The stage requires ${Math.round(stage.minWinRate * 100)}%. Extend training or advance manually.`;
-              return;
-            }
-          }
-          if (store.combatFullRun(plan.id)?.pendingStageIndex !== undefined)
-            return;
-          plan.stageIndex++;
-          plan.retryAt = undefined;
-          plan.retryRequested = false;
-          plan.error = undefined;
-          if (plan.stageIndex === plan.stages.length) plan.status = "completed";
+          // Manual plans stay here. Rotation plans advance at a completed review.
+          const current = store.combatFullRun(plan.id);
+          if (
+            current?.status !== "running" ||
+            current.stageIndex !== plan.stageIndex ||
+            current.pendingStageIndex !== undefined
+          ) return;
+          const next = current.stages[current.stageIndex];
+          if (slot.owns(current.id) && current.stageIndex+1<current.stages.length &&
+              (next.duel || next.champion || next.review?.passed || next.minWinRate===undefined))
+            current.pendingStageIndex=current.stageIndex+1;
+          else extendReviewedStage(next, last.spec.episodes);
+          next.lastWinRate = stage.lastWinRate;
+          next.evaluationWinRate = stage.evaluationWinRate;
+          next.evaluationRunId = undefined;
+          saveCombatFullRun(current);
           return;
         }
       } else if (last && ["failed", "cancelled"].includes(last.status)) {
@@ -2626,12 +2762,7 @@ export function createApp(
         const autoRetry =
           transientFailure(last) && recent.filter(transientFailure).length < 3;
         if (!plan.retryRequested && !autoRetry) {
-          if (catalog) {
-            scheduleRetry(plan, `${stage.session} worker ${last.status}.`);
-            return;
-          }
-          plan.status = "paused";
-          plan.error = `${stage.session} run ${last.id.slice(0, 8)} ${last.status}. Resume the Full Run to retry.`;
+          scheduleRetry(plan, stage.session + " worker " + last.status + ".");
           return;
         }
         plan.retryRequested = false;
@@ -2687,7 +2818,7 @@ export function createApp(
         throw new Error(
           "Source combat checkpoint is unavailable. Restore the saved population before resuming this Full Run.",
         );
-      await prepareCombatWorld();
+      await prepareCombatWorld(plan.id);
       const currentPlan = store.combatFullRun(plan.id);
       if (
         fullRunClosing ||
@@ -2695,6 +2826,14 @@ export function createApp(
         currentPlan.pendingStageIndex !== undefined
       )
         return;
+      // Stage the resize locally. Publish it only after the new worker has
+      // passed population and arena validation and was successfully enqueued.
+      const resize = plan.pendingAgents && (!last || finished) &&
+        (!source || !checkpoint || checkpoint.episode === checkpoint.generation *
+          combatTrialPlan(1, source.spec.agents, source.spec.combatPopulation).episodesPerEvolution)
+        ? resizeCombatStages(plan.stages.slice(plan.stageIndex), plan.pendingAgents)
+        : undefined;
+      if (resize) Object.assign(stage, resize[0]);
       const transfer =
         !!source &&
         (source.spec.combat !== stage.session ||
@@ -2732,14 +2871,14 @@ export function createApp(
         }
       }
       const targetEpisodes = stage.continuous
-        ? catalog && last && !finished && base < last.spec.episodes
+        ? last && !finished && base < last.spec.episodes
           ? last.spec.episodes
           : base + stage.episodes
         : combatFullRunTargetEpisodes(
             stage.episodes,
             base,
             stage.startEpisode,
-            catalog ? Number.MAX_SAFE_INTEGER : undefined,
+            Number.MAX_SAFE_INTEGER,
           );
       const length = combatTrialPlan(
         1,
@@ -2780,8 +2919,18 @@ export function createApp(
           spec.combatPractice = source.spec.combatPractice;
       }
       if (store.combatFullRun(plan.id)?.pendingStageIndex !== undefined) return;
-      const run = await enqueue(spec);
+      const partial = slot.owns(plan.id) && last && source?.id===last.id &&
+        checkpoint && !finished && checkpoint.episode < last.spec.episodes;
+      // A rotation can split a duel or a rehearsal block. Resume its original
+      // pairing, teacher, practice schedule and target, including partial batches.
+      const run = partial && checkpoint
+        ? await enqueue(runSchema.parse(recoverySpec(last,checkpoint)), last.world?.generationId, last.backend?.revision)
+        : await enqueue(spec);
       const current = store.combatFullRun(plan.id)!;
+      if (resize && current.stageIndex === plan.stageIndex) {
+        current.stages.splice(current.stageIndex, resize.length, ...resize);
+        current.pendingAgents = undefined;
+      }
       current.stages[current.stageIndex].runIds.push(run.id);
       current.stages[current.stageIndex].startEpisode = stage.startEpisode;
       current.stages[current.stageIndex].duelProgress = stage.duelProgress;
@@ -2800,7 +2949,7 @@ export function createApp(
     },
   });
   const advanceCombatFullRuns = combatPlans.tick;
-  app.get("/phase3d/full-runs", async () => store.combatFullRuns());
+  app.get("/phase3d/full-runs", async () => store.combatFullRuns().map(p => ({...p, controlsVersion: 2})));
   app.get("/phase3d/saved-models", async () => {
     const runs = store.runs(100000).filter((run) => run.spec.stage === "pvp" && !run.spec.skill);
     const checkpointRunIds = (await Promise.all(runs.map(async (run) => {
@@ -2968,7 +3117,20 @@ export function createApp(
       .parse(req.params);
     const plan = store.combatFullRun(id);
     if (!plan) throw new Error("Combat Full Run not found");
-    if (action === "resume") assertPlanOwner();
+    if (action === "resume") assertPlanOwner(undefined, id);
+    if (action === "resize-batches" && (req.body as {defer?: boolean})?.defer === true) {
+      if (!["running", "paused"].includes(plan.status) || plan.pendingStageIndex !== undefined || combatPlans.busy())
+        throw Error("Wait for a stable combat stage before scheduling a batch change");
+      const { agents } = z.object({ agents: z.number().int().min(1).max(config.MAX_AGENTS), defer: z.literal(true) }).strict().parse(req.body);
+      const stage = plan.stages[plan.stageIndex];
+      if (stage.agents !== agents) {
+        for (const entry of resizeCombatStages(plan.stages.slice(plan.stageIndex), agents))
+          validateArenaRun(combatSessionSpec(entry));
+      }
+      plan.pendingAgents = agents === stage.agents ? undefined : agents;
+      saveCombatFullRun(plan);
+      return plan;
+    }
     if (action === "resize-batches") {
       if (plan.curriculum !== "catalog" || plan.status !== "paused" || plan.pendingStageIndex !== undefined)
         throw new Error("Pause the ordered combat curriculum before changing batch size");
@@ -2986,20 +3148,9 @@ export function createApp(
         combatRebatchEpisode(checkpoint.episode, checkpoint.generation, source.spec.agents, agents,
           combatTrialPlan(1, stage.agents, stage.population).population, stage.duel || stage.continuous);
       }
-      const replacement = remaining.map((entry) => {
-        const before = combatTrialPlan(1, entry.agents, entry.population);
-        const population = before.population;
-        if (agents > population || entry.duel && (agents < 2 || agents % 2 || population % agents))
-          throw new Error("Batch size must fit the population and divide it into even duel batches");
-        const next = combatTrialPlan(1, agents, population);
-        const episodes = entry.episodes / before.episodesPerEvolution * next.episodesPerEvolution;
-        const startEpisode = entry.startEpisode === undefined ? undefined
-          : entry.startEpisode / before.episodesPerEvolution * next.episodesPerEvolution;
-        if (!Number.isSafeInteger(episodes) || startEpisode !== undefined && !Number.isSafeInteger(startEpisode))
-          throw new Error("Resizing requires whole-generation stage budgets");
-        validateArenaRun(combatSessionSpec({ ...entry, agents, population, episodes }));
-        return { ...entry, agents, population, episodes, startEpisode };
-      });
+      const replacement = resizeCombatStages(remaining, agents);
+      for (const entry of replacement) validateArenaRun(combatSessionSpec(entry));
+      plan.pendingAgents = undefined;
       plan.stages.splice(plan.stageIndex, remaining.length, ...replacement);
       saveCombatFullRun(plan);
       return plan;
@@ -3287,6 +3438,8 @@ export function createApp(
   }, 2000);
   const hud = setInterval(() => server.syncViewerHud(), 1000);
   const fullRunTimer = setInterval(() => {
+    if (!secondary && !plansStopped())
+      void rotation.tick().catch(error => app.log.error(error));
     void advanceCombatFullRuns();
     void advanceSkills();
   }, 2000);
@@ -3296,6 +3449,7 @@ export function createApp(
     await startupTask;
     fullRunClosing = true;
     clearInterval(fullRunTimer);
+    await Promise.allSettled([rotation.drain(), slot.drain()]);
     await Promise.all([lessons.drain(), combatPlans.drain()]);
     clearInterval(hud);
     clearInterval(sample);
@@ -3311,7 +3465,6 @@ export function createApp(
     await inputPreparation.close();
     await fabricPreparation.close();
     await datasets.close();
-    await perception.close();
     await segmentation.close();
     await goalModels.close();
     await server.stop();

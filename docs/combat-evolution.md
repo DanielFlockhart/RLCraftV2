@@ -1,5 +1,7 @@
 # Combat NEAT revision 5
 
+Combat training stays on the current stage through qualification, failed reviews and duel reviews. Use **Next stage** or **Previous stage** to transfer the population. Training from a checkpoint also continues until you pause, cancel or change stages. The final mixed stage remains available through manual navigation.
+
 Revision 4 preserves the v3 checkpoint schema. The rollback point for a running migration is the last complete episode. Current populations, partial scores, archive state and random state are retained. A generation already in progress keeps its earlier pairing schedule. New policies and mutation operators enter at the next reproduction boundary. Action filtering and skill bonuses apply to subsequent trials.
 
 ## Opponent motion inputs

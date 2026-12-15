@@ -1,3 +1,4 @@
+import { neatActions, actionIndex, type NeatAction } from "../../core/src/neat-actions.js";
 import type { Action, PolicyObservation } from "@mlcraft/core";
 import { motorSensors } from "../../core/src/motor-feedback.js";
 import {
@@ -71,23 +72,6 @@ export const skillSensors = [
   "oxygen",
   "food",
 ];
-export function skillControls(id: NetworkId) {
-  const camera = ["yaw_delta", "pitch_delta"];
-  const movement = [
-    "forward",
-    "back",
-    "left",
-    "right",
-    "jump",
-    "sprint",
-    "sneak",
-  ];
-  return [
-    ...(id === "3A.2" || id === "3C.1" || id === "3I.2" ? [] : movement),
-    ...camera,
-    ...(operations[id] ?? []),
-  ];
-}
 export const miningSensors = [
   "requested_material",
   "cursor_material",
@@ -120,18 +104,7 @@ export function stageSchema(
       ...(motorVersion === 2 ? motorSensors : []),
       ...(id.startsWith("3C") ? miningSensors : []),
     ],
-    outputs: [
-      ...new Set([
-        ...ids.flatMap(skillControls),
-        ...(skillVersion === 2 ? playerOperations[playerStage(id)!] : []),
-      ]),
-      ...(skillVersion === 2 && id.startsWith("3G")
-        ? Array.from({ length: 9 }, (_, i) => "slot_" + i)
-        : []),
-      ...(id.startsWith("3C")
-        ? [...Array.from({ length: 9 }, (_, i) => "slot_" + i), "cancel_dig"]
-        : []),
-    ],
+    outputs: neatActions,
   };
 }
 export function stageFeatures(
@@ -195,10 +168,15 @@ export function skillFeatures(o: PolicyObservation) {
 export function skillSignals(
   id: NetworkId,
   o: PolicyObservation,
-  names: string[],
+  names: readonly string[],
   values: number[],
+  extended = true,
 ): Action {
-  const get = (name: string) => values[names.indexOf(name)] ?? 0;
+  const get = (name: NeatAction) =>
+    values[names === neatActions ? actionIndex[name] : names.indexOf(name)] ?? 0;
+  // Legacy standalone aiming and equipment tasks have no movement controls.
+  const mobile = extended || (id !== "3A.2" && id !== "3C.1" && id !== "3I.2");
+  const slotValue = (i: number) => get(("slot_" + i) as NeatAction);
   const pose = o.inputs.channels["self.pose"]?.data as {
     yaw: number;
     pitch: number;
@@ -214,23 +192,23 @@ export function skillSignals(
   if (mining || selectSlot)
     for (let i = 0; i < 9; i++)
       if (
-        get("slot_" + i) >
-        (selectedSlot === undefined ? 0.4 : get("slot_" + selectedSlot))
+        slotValue(i) >
+        (selectedSlot === undefined ? 0.4 : slotValue(selectedSlot))
       )
         selectedSlot = i;
   const operation = choices.reduce<Operation | undefined>(
     (best, op) => (get(op) > (best ? get(best) : 0.15) ? op : best),
     undefined,
   );
-  const sneak = get("sneak") > 0.5;
+  const sneak = mobile && get("sneak") > 0.5;
   return {
     controls: {
-      forward: get("forward") > Math.max(0, get("back")),
-      back: get("back") > Math.max(0, get("forward")),
-      left: get("left") > Math.max(0, get("right")),
-      right: get("right") > Math.max(0, get("left")),
-      jump: get("jump") > 0.2,
-      sprint: !sneak && get("sprint") > 0.4,
+      forward: mobile && get("forward") > Math.max(0, get("back")),
+      back: mobile && get("back") > Math.max(0, get("forward")),
+      left: mobile && get("left") > Math.max(0, get("right")),
+      right: mobile && get("right") > Math.max(0, get("left")),
+      jump: mobile && get("jump") > 0.2,
+      sprint: mobile && !sneak && get("sprint") > 0.4,
       sneak,
     },
     look: {

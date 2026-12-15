@@ -37,36 +37,41 @@ import {
   type NetworkId,
 } from "../../../packages/core/src/phase3";
 import { MinecraftIcon } from "./minecraft-icon";
-import { trainingStages } from "../lib/training-stages";
+import {
+  curriculumCode as stageCode,
+  trainingStages,
+} from "../lib/training-stages";
 import s from "./curriculum.module.css";
 
 import { defaults } from "../../../packages/core/src/arbitration";
-type Selector = {
-  id: string;
-  status: string;
-  error?: string;
-  loss?: number[];
-  samples?: number;
-  promoted?: string;
-};
+import { SelectorReinforcement } from "./selector-reinforcement";
+import { base, readCurriculum as read } from "./use-selector-training";
+import type { SelectorJob as Selector } from "../../../packages/core/src/skill-selector";
 const tabs = [
+  "Training",
   "Overview",
   "Configuration",
   "Live",
   "Results",
   "Diagnostics",
   "History",
-  "Training",
   "Comparison",
 ] as const;
-const base = "/api/control/curriculum";
 const href = (id: string) => "/?view=training&stage=" + id;
-const phaseList=(tasks:NetworkId[])=>[...new Set(tasks.map(n=>n.slice(0,2)))];
+const phaseList = (tasks: NetworkId[]) => [
+  ...new Set(tasks.map((n) => stageCode(n.slice(0, 2)))),
+];
 const short = (id?: string) => id?.slice(0, 8) ?? "—";
 const pct = (v?: number) => (v === undefined ? "—" : v.toFixed(1) + "%");
 type Inventory = {
   models: { network: string; label: string; id: string }[];
-  choices: { id: string; step?: number; session?: string; network: NetworkId; status: string }[];
+  choices: {
+    id: string;
+    step?: number;
+    session?: string;
+    network: NetworkId;
+    status: string;
+  }[];
   world: { ready: boolean; reason: string };
 };
 type Trace = DecisionTrace & {
@@ -77,24 +82,6 @@ type Trace = DecisionTrace & {
   seed: number;
   heldOut: boolean;
 };
-async function read<T>(path: string, body?: unknown): Promise<T> {
-  const res = await fetch(
-    (path.startsWith("/models") ? "/api/control/arbitration" : base) + path,
-    {
-      cache: "no-store",
-      ...(body
-        ? {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify(body),
-          }
-        : {}),
-    },
-  );
-  const data = await res.json();
-  if (!res.ok) throw Error(data.error ?? "Request failed");
-  return data;
-}
 function download(name: string, value: unknown) {
   const a = document.createElement("a");
   a.href = URL.createObjectURL(
@@ -105,26 +92,42 @@ function download(name: string, value: unknown) {
   setTimeout(() => URL.revokeObjectURL(a.href), 2000);
 }
 export function CurriculumWorkspace({
-  stage,
+  stage: initialStage,
+  arena,
+  configure,
+  selector,
   online,
   runs,
   agents,
 }: {
-  stage: Phase4Id | Phase9Id | "phase9";
+  stage: "phase4r" | Phase9Id | "phase9";
+  arena?: Phase4Id;
+  configure?: boolean;
+  selector?: string;
   online: boolean;
   runs: Run[];
   agents: AgentState[];
 }) {
+  const [stage, setStage] = useState(
+    initialStage === "phase4r" ? (arena ?? "phase4a") : initialStage,
+  );
   const phase4 = isArbitration(stage),
     curriculum = phase4 ? arbitrationStages : phase9,
     lessons = phase4 ? arbitrationLessons : phase9Lessons;
+  const [supportsSelector, setSupportsSelector] = useState<boolean>();
   const [selectors, setSelectors] = useState<Selector[]>([]),
     [model, setModel] = useState(""),
-    [rules, setRules] = useState(defaults),
-    [practice, setPractice] = useState<string[]>([]);
+    [rules, setRules] = useState(defaults);
   const group = curriculum.find((c) => c.id === stage);
-  const [tab, show] = useState<(typeof tabs)[number]>("Overview"),
+  const [tab, show] = useState<(typeof tabs)[number]>(
+      configure
+        ? "Configuration"
+        : initialStage === "phase4r" && !arena
+          ? "Training"
+          : "Overview",
+    ),
     [key, pick] = useState((group ?? curriculum[0]).lessons[0].id);
+  const showArena = tab !== "Training";
   const [jobs, setJobs] = useState<CurriculumRun[]>([]),
     [inventory, components] = useState<Inventory>(),
     [configs, load] = useState<AgentComposition[]>([]);
@@ -151,6 +154,58 @@ export function CurriculumWorkspace({
   const [decisions, trace] = useState<Trace[]>([]),
     [episodes, results] = useState<Episode[]>([]),
     [more, next] = useState(false);
+  function changeSuite(id: Phase4Id) {
+    setStage(id);
+    pick(arbitrationStages.find((s) => s.id === id)!.lessons[0].id);
+    select("");
+    show("Overview");
+  }
+  // Reuse the exact input and skill checkpoints from the rollout.
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!selector || copied || !supportsSelector) return;
+    const candidate = selectors.find(
+      (m) =>
+        m.id === selector &&
+        m.kind === "skill-selector" &&
+        m.status === "completed",
+    );
+    if (!candidate) return;
+    if (candidate.method !== "reinforce") {
+      setModel(candidate.id);
+      setCopied(true);
+      return;
+    }
+    const source = jobs.find(
+      (j) => j.fineTuneSelector && candidate?.runs?.includes(j.id),
+    )?.compositions[0];
+    if (!source) return;
+    setSources(
+      Object.fromEntries(
+        Object.entries(source.sources).filter(
+          ([key]) =>
+            !key.startsWith("3") || networks.includes(key as NetworkId),
+        ),
+      ),
+    );
+    setRules(source.arbitration?.rules ?? defaults);
+    setModel(candidate.id);
+    label(source.name.slice(0, 48) + " RL " + short(candidate.id));
+    setCopied(true);
+  }, [selector, copied, selectors, jobs, supportsSelector]);
+  const needsInventory = tab === "Configuration";
+  useEffect(() => {
+    if (!online || !needsInventory) return;
+    let live = true;
+    read<Inventory>("/components")
+      .then((data) => {
+        if (live) components(data);
+      })
+      .catch((e) => live && warn(String(e)));
+    return () => {
+      live = false;
+    };
+  }, [online, needsInventory, version]);
   const config = configs.find((c) => c.id === composition) ?? configs[0];
   const current =
     jobs.find((r) => r.id === id) ??
@@ -177,7 +232,7 @@ export function CurriculumWorkspace({
     (l.stage === "phase4b" &&
     !config?.arbitration?.model &&
     mode !== "Comparison"
-      ? "Train or select a 4B model"
+      ? "Train or select a classifier"
       : undefined) ??
     (l.networks.some((n) => !config?.sources[n])
       ? "Missing checkpoint"
@@ -200,31 +255,35 @@ export function CurriculumWorkspace({
     ["Regressions", report.results.filter((r) => r.regression).length],
   ];
   useEffect(() => {
-    if (!online) return;
+    if (!online || !showArena) return;
     let live = true;
-    Promise.all([
-      read<Inventory>("/components"),
-      read<AgentComposition[]>("/compositions"),
-    ])
-      .then(([i, c]) => {
-        if (live) {
-          components(i);
-          load(c);
-        }
+    fetch("/api/control/arbitration/catalog")
+      .then((r) => r.json())
+      .then((c) => {
+        if (live) setSupportsSelector(c.skillSelectorVersion === 2);
+      })
+      .catch(() => {
+        if (live) setSupportsSelector(false);
+      });
+    read<AgentComposition[]>("/compositions")
+      .then((c) => {
+        if (live) load(c);
       })
       .catch((e) => live && warn(String(e)));
     return () => {
       live = false;
     };
-  }, [online, version]);
+  }, [online, showArena, version]);
   useEffect(() => {
-    if (!online) return;
+    if (!online || !showArena) return;
     let live = true,
       t: ReturnType<typeof setTimeout>;
     async function poll() {
       try {
-        const list = await read<CurriculumRun[]>("/runs");
-        const models = await read<Selector[]>("/models");
+        const [list, models] = await Promise.all([
+          read<CurriculumRun[]>("/runs"),
+          read<Selector[]>("/models"),
+        ]);
         if (live) {
           setJobs(list);
           setSelectors(models);
@@ -257,7 +316,7 @@ export function CurriculumWorkspace({
       live = false;
       clearTimeout(t);
     };
-  }, [online, current?.id, tab, offset, version]);
+  }, [online, showArena, current?.id, tab, offset, version]);
   useEffect(() => {
     page(0);
     trace([]);
@@ -323,11 +382,35 @@ export function CurriculumWorkspace({
     survival: ["Survival %", 1, 100],
     regression: ["Max drop (pp)", 0, 100],
   } as const;
+  const navigation = (
+    <div role="group" aria-label="Curriculum views" className={s.tabs}>
+      {tabs
+        .filter((t) => phase4 || !["Training", "Comparison"].includes(t))
+        .map((t) => (
+          <button key={t} aria-pressed={tab === t} onClick={() => show(t)}>
+            {phase4 && t === "Overview" ? "Arena lessons" : t}
+          </button>
+        ))}
+    </div>
+  );
+  if (!showArena)
+    return (
+      <div className={s.workspace}>
+        {navigation}
+        <SelectorReinforcement
+          physical
+          online={online}
+          onConfigure={() => show("Configuration")}
+        />
+      </div>
+    );
   return (
     <div className={s.workspace}>
+      {phase4 && navigation}
+
       <div className={s.banner}>
         <div className={s.line}>
-          <Link href={href(phase4 ? "phase4a" : "phase9")}>
+          <Link href={href(phase4 ? "phase4r" : "phase9")}>
             <Layers3 size={16} />
             {phase4 ? "Skill arbitration" : "Curriculum"}
           </Link>
@@ -335,12 +418,16 @@ export function CurriculumWorkspace({
           <select
             aria-label="Curriculum stage"
             value={stage}
-            onChange={(e) => location.assign(href(e.target.value))}
+            onChange={(e) =>
+              isArbitration(e.target.value)
+                ? changeSuite(e.target.value)
+                : location.assign(href(e.target.value))
+            }
           >
             {!phase4 && <option value="phase9">All stages</option>}
             {curriculum.map((g) => (
               <option key={g.id} value={g.id}>
-                {g.code} · {g.name}
+                {stageCode(g.code)} · {g.name}
               </option>
             ))}
           </select>
@@ -363,7 +450,7 @@ export function CurriculumWorkspace({
             {passed.size === lessons.length
               ? "Qualified"
               : recommended
-                ? "Next · " + recommended.id + " " + recommended.name
+                ? "Next · " + stageCode(recommended.id) + " " + recommended.name
                 : "No remaining lessons"}
           </span>
           <button onClick={() => show("Configuration")}>
@@ -382,49 +469,66 @@ export function CurriculumWorkspace({
           )}
         </div>
       </div>
-      <div role="group" aria-label="Curriculum views" className={s.tabs}>
-        {tabs
-          .filter((t) => phase4 || !["Training", "Comparison"].includes(t))
-          .map((t) => (
-            <button key={t} aria-pressed={tab === t} onClick={() => show(t)}>
-              {t}
-            </button>
-          ))}
-      </div>
+      {!phase4 && navigation}
       {error && (
         <div role="alert" className={s.problem}>
           {error} <button onClick={() => warn("")}>Dismiss</button>
         </div>
       )}
-      {active && (
+      {active?.fineTuneSelector && active.cursor >= active.queue.length ? (
         <div className={s.line}>
           <Activity size={15} />
-          {active.mode} ·{" "}
-          {active.queue[Math.floor(active.cursor / active.compositions.length)]}{" "}
-          · {active.status}
-          <button
-            onClick={() => {
-              select(active.id);
-              show("Live");
-            }}
+          Updating the skill selector
+          <Link
+            href={href(
+              active.mode === "Skill scenarios" ? "phase4r" : "phase10",
+            )}
           >
-            Monitor
-          </button>
-          {[active.status === "paused" ? "resume" : "pause", "cancel"].map(
-            (a) => (
-              <button
-                key={a}
-                disabled={busy || !online}
-                onClick={() => act("/runs/" + active.id + "/" + a)}
-              >
-                {a}
-              </button>
-            ),
-          )}
+            View selector training
+          </Link>
         </div>
+      ) : (
+        active && (
+          <div className={s.line}>
+            <Activity size={15} />
+            {active.mode} ·{" "}
+            {stageCode(
+              active.queue[
+                Math.floor(active.cursor / active.compositions.length)
+              ] ?? "Finished",
+            )}{" "}
+            · {active.status}
+            <button
+              onClick={() => {
+                select(active.id);
+                show("Live");
+              }}
+            >
+              Monitor
+            </button>
+            {[active.status === "paused" ? "resume" : "pause", "cancel"].map(
+              (a) => (
+                <button
+                  key={a}
+                  disabled={busy || !online}
+                  onClick={() => act("/runs/" + active.id + "/" + a)}
+                >
+                  {a}
+                </button>
+              ),
+            )}
+          </div>
+        )
       )}
       {tab === "Overview" && (
         <>
+          {phase4 && (
+            <p>
+              Practice records decisions for supervised training. Evaluation
+              tests a saved agent. Use the Training tab to update the selector
+              from episode rewards.
+            </p>
+          )}
           <div className={s.line}>
             <h3>{group ? "Lessons" : "Stage progression"}</h3>
             <span>{config?.name ?? "No saved composition"}</span>
@@ -440,13 +544,13 @@ export function CurriculumWorkspace({
                         size={23}
                         name={trainingStages.find((t) => t.id === g.id)!.icon}
                       />
-                      <small>{g.code}</small>
+                      <small>{stageCode(g.code)}</small>
                       <strong>{g.name}</strong>
                       <ArrowUpRight size={15} />
                     </div>
                     {g.lessons.map((l) => (
                       <div key={l.id} className={s.lesson}>
-                        <small>{l.id}</small>
+                        <small>{stageCode(l.id)}</small>
                         {l.name}
                         {passed.has(l.id) ? (
                           <Check size={14} />
@@ -475,7 +579,7 @@ export function CurriculumWorkspace({
               {group.lessons.map((l) => (
                 <section className={s.card} key={l.id}>
                   <div className={s.line}>
-                    <small>{l.id}</small>
+                    <small>{stageCode(l.id)}</small>
                     <h3>{l.name}</h3>
                     <span className={s.pill}>
                       {passed.has(l.id)
@@ -547,7 +651,7 @@ export function CurriculumWorkspace({
                 >
                   {lessons.map((l) => (
                     <option value={l.id} key={l.id}>
-                      {l.id} · {l.name}
+                      {stageCode(l.id)} · {l.name}
                     </option>
                   ))}
                 </select>
@@ -690,7 +794,15 @@ export function CurriculumWorkspace({
                 disabled={!config}
                 onClick={() => {
                   if (config) {
-                    setSources(Object.fromEntries(Object.entries(config.sources).filter(([key])=>!key.startsWith("3") || networks.includes(key as NetworkId))));
+                    setSources(
+                      Object.fromEntries(
+                        Object.entries(config.sources).filter(
+                          ([key]) =>
+                            !key.startsWith("3") ||
+                            networks.includes(key as NetworkId),
+                        ),
+                      ),
+                    );
                     setRules(config.arbitration?.rules ?? defaults);
                     setModel(config.arbitration?.model ?? "");
                   }
@@ -727,7 +839,7 @@ export function CurriculumWorkspace({
                       ? "phase1f"
                       : n === "perception"
                         ? "phase2d"
-                        : "phase7a",
+                        : "phase6f",
                   )}
                 >
                   {n} ↗
@@ -751,26 +863,45 @@ export function CurriculumWorkspace({
                     .filter((m) => m.network === n)
                     .map((m) => (
                       <option key={m.id} value={m.id}>
-                        {m.label} · {short(m.id)}
+                        {stageCode(m.label)} · {short(m.id)}
                       </option>
                     ))}
                 </select>
                 <small>Optional</small>
               </div>
             ))}
+            {selector && !copied && (
+              <p role="status">
+                {supportsSelector === false
+                  ? "Restart the controller to attach the selected checkpoint."
+                  : "Waiting for the selected checkpoint and its training data. Check that both are available before saving."}
+              </p>
+            )}
             <div className={s.form}>
               <label>
                 Arbitration policy
                 <select
                   value={model}
+                  disabled={!!selector && !copied}
                   onChange={(e) => setModel(e.target.value)}
                 >
-                  <option value="">4A rules</option>
+                  <option value="">Baseline rules</option>
                   {selectors
-                    .filter((m) => m.status === "completed")
+                    .filter(
+                      (m) =>
+                        m.status === "completed" &&
+                        (m.kind !== "skill-selector" || supportsSelector),
+                    )
                     .map((m) => (
                       <option value={m.id} key={m.id}>
-                        4B {short(m.id)}{" "}
+                        {m.kind === "skill-selector"
+                          ? m.method === "reinforce"
+                            ? m.stage === "7B"
+                              ? "7B reinforcement learning"
+                              : "Phase 10 RL"
+                            : "7A supervised"
+                          : "Legacy selector"}{" "}
+                        {short(m.id)}{" "}
                         {m.promoted ? "(promoted)" : "(candidate)"}
                       </option>
                     ))}
@@ -802,10 +933,10 @@ export function CurriculumWorkspace({
             {networks.map((n) => (
               <div className={s.row} key={n}>
                 <Link href={href(networkPhase(n))}>
-                  {n.slice(0,2)} generalist ↗
+                  {stageCode(n.slice(0, 2))} generalist ↗
                 </Link>
                 <select
-                  aria-label={n}
+                  aria-label={stageCode(n)}
                   value={sources[n] ?? ""}
                   onChange={(e) =>
                     setSources(
@@ -823,19 +954,29 @@ export function CurriculumWorkspace({
                     .filter((c) => c.network === n)
                     .map((c) => (
                       <option key={c.id} value={c.id}>
-                        {short(c.id)} · {c.session ?? "Lesson "+((c.step ?? 0)+1)} · {c.status}
+                        {short(c.id)} ·{" "}
+                        {c.session
+                          ? stageCode(c.session)
+                          : "Lesson " + ((c.step ?? 0) + 1)}{" "}
+                        · {c.status}
                       </option>
                     ))}
                 </select>
                 <small>
-                  {lesson.networks.some(task=>phaseGeneralist(task)===n) ? "Required" : "Optional"}
+                  {lesson.networks.some((task) => phaseGeneralist(task) === n)
+                    ? "Required"
+                    : "Optional"}
                 </small>
               </div>
             ))}
             <button
               className={s.primary}
               disabled={
-                !online || busy || !name.trim() || !Object.keys(sources).length
+                !online ||
+                busy ||
+                (!!selector && !copied) ||
+                !name.trim() ||
+                !Object.keys(sources).length
               }
               onClick={() =>
                 act("/compositions", {
@@ -850,100 +991,11 @@ export function CurriculumWorkspace({
           </section>
         </>
       )}
-      {tab === "Training" && (
-        <section className={s.card}>
-          <h3>Train a 4B selector</h3>
-          <p>
-            Choose completed practice runs with matching champions. Include
-            routine tasks and emergencies. Training uses rule decisions and
-            recorded outcomes.
-          </p>
-          {jobs
-            .filter(
-              (j) =>
-                j.mode === "Practice" &&
-                j.status === "completed" &&
-                /^(4|9G)/.test(j.queue[0]),
-            )
-            .map((j) => (
-              <label key={j.id} className={s.line}>
-                <input
-                  type="checkbox"
-                  checked={practice.includes(j.id)}
-                  onChange={(e) =>
-                    setPractice(
-                      e.target.checked
-                        ? [...practice, j.id]
-                        : practice.filter((k) => k !== j.id),
-                    )
-                  }
-                />
-                {j.queue[0]} / {j.compositions[0].name} / {j.trials} trials /{" "}
-                {short(j.id)}
-              </label>
-            ))}
-          <button
-            className={s.primary}
-            disabled={busy || !online || !practice.length}
-            onClick={() => act("/models", { runs: practice })}
-          >
-            Train selector
-          </button>
-          {selectors.map((m) => (
-            <div key={m.id} className={s.row}>
-              <strong>
-                {short(m.id)} / {m.status} {m.promoted ? " / Promoted" : ""}
-              </strong>
-              {m.status === "running" && (
-                <button onClick={() => act("/models/" + m.id + "/cancel")}>
-                  Cancel
-                </button>
-              )}
-              {m.error && <p>{m.error}</p>}
-              {m.loss && (
-                <>
-                  <span>
-                    {m.samples} decisions / final loss{" "}
-                    {m.loss.at(-1)?.toFixed(3)}
-                  </span>
-                  <svg
-                    width="180"
-                    height="40"
-                    role="img"
-                    aria-label="Training loss over 60 epochs"
-                  >
-                    <polyline
-                      fill="none"
-                      stroke="currentColor"
-                      points={m.loss
-                        .map(
-                          (v, i) =>
-                            i * 3 +
-                            "," +
-                            (38 - (36 * v) / Math.max(...m.loss!)),
-                        )
-                        .join(" ")}
-                    />
-                  </svg>
-                  <button
-                    onClick={() => {
-                      setModel(m.id);
-                      show("Configuration");
-                    }}
-                  >
-                    Use in new agent
-                  </button>
-                </>
-              )}
-            </div>
-          ))}
-        </section>
-      )}
       {tab === "Comparison" && (
         <section className={s.card}>
           <h3>Matched scenarios</h3>
           <p>
-            Compare rules against a 4B candidate using identical generalists,
+            Compare rules against a classifier using identical generalists,
             thresholds and seeds. Promotion requires a qualifying improvement at
             difficulty 4 over at least 40 trials.
           </p>
@@ -957,7 +1009,7 @@ export function CurriculumWorkspace({
             .map((j) => (
               <div key={j.id}>
                 <h4>
-                  {j.queue[0]} / Seed {j.seed} / {j.status}
+                  {stageCode(j.queue[0])} / Seed {j.seed} / {j.status}
                 </h4>
                 {j.results.map((r) => (
                   <p key={r.composition}>
@@ -999,7 +1051,7 @@ export function CurriculumWorkspace({
               <div key={r.id} className={s.row}>
                 <div>
                   <strong>
-                    {r.mode} · {r.queue[0]} · {r.status}
+                    {r.mode} · {stageCode(r.queue[0])} · {r.status}
                   </strong>
                   <p>
                     {new Date(r.created).toLocaleString()} ·{" "}
@@ -1064,9 +1116,10 @@ export function CurriculumWorkspace({
                 (r, i) =>
                   r.arbitration && (
                     <p key={i}>
-                      {r.lesson} / Precedence {pct(r.arbitration.precedence)} /
-                      Resumed {pct(r.arbitration.resumption)} / p95{" "}
-                      {r.arbitration.p95} ticks / slowest handover{" "}
+                      {stageCode(r.lesson)} / Precedence{" "}
+                      {pct(r.arbitration.precedence)} / Resumed{" "}
+                      {pct(r.arbitration.resumption)} / p95 {r.arbitration.p95}{" "}
+                      ticks / slowest handover{" "}
                       {r.arbitration.maxResponseMs.toFixed(1)} ms /{" "}
                       {r.arbitration.calls} calls / {r.arbitration.switches}{" "}
                       switches / {r.arbitration.overrides} overrides
@@ -1083,10 +1136,10 @@ export function CurriculumWorkspace({
                         a && (
                           <div key={agent} className={s.card}>
                             <strong>
-                              {agent} / {entry.network}
+                              {agent} / {stageCode(entry.network)}
                             </strong>
                             <h3>
-                              {a.executed} / {a.state.goal}
+                              {stageCode(a.executed)} / {a.state.goal}
                             </h3>
                             <p>
                               {a.decision.reason} / {a.transition} /{" "}
@@ -1137,9 +1190,11 @@ export function CurriculumWorkspace({
             {tab === "Live" && (
               <section className={s.card}>
                 <h3>
-                  {current.queue[
-                    Math.floor(current.cursor / current.compositions.length)
-                  ] ?? "Finished"}{" "}
+                  {stageCode(
+                    current.queue[
+                      Math.floor(current.cursor / current.compositions.length)
+                    ] ?? "Finished",
+                  )}{" "}
                   · {child?.status ?? current.status}
                 </h3>
                 <div className={s.bar}>
@@ -1157,8 +1212,9 @@ export function CurriculumWorkspace({
                       <strong>{a.username}</strong>
                       {a.curriculum && (
                         <span>
-                          Trial {a.curriculum.episode} · {a.curriculum.network}{" "}
-                          · {a.curriculum.objective} · {a.curriculum.status} (
+                          Trial {a.curriculum.episode} ·{" "}
+                          {stageCode(a.curriculum.network)} ·{" "}
+                          {a.curriculum.objective} · {a.curriculum.status} (
                           {a.curriculum.completed}/{a.curriculum.total})
                         </span>
                       )}
@@ -1187,7 +1243,7 @@ export function CurriculumWorkspace({
                   <div key={i}>
                     <div className={s.line}>
                       <strong>
-                        {v.lesson} · {short(v.composition)}
+                        {stageCode(v.lesson)} · {short(v.composition)}
                       </strong>
                       <span>
                         {v.regression
@@ -1209,8 +1265,8 @@ export function CurriculumWorkspace({
                     {Object.entries(v.failures ?? {}).map(
                       ([network, count]) => (
                         <small key={network}>
-                          {network} · {count} failed out of {v.trials}{" "}
-                          trials{" "}
+                          {stageCode(network)} · {count} failed out of{" "}
+                          {v.trials} trials{" "}
                         </small>
                       ),
                     )}
@@ -1231,7 +1287,8 @@ export function CurriculumWorkspace({
                 {episodes.map((e, i) => (
                   <div key={i} className={s.row}>
                     <span>
-                      {e.lesson} · {e.agent} · Trial {e.episode} · Seed {e.seed}
+                      {stageCode(e.lesson)} · {e.agent} · Trial {e.episode} ·
+                      Seed {e.seed}
                     </span>
                     <span>
                       {e.success ? "Verified" : (e.reason ?? "Failed")} ·{" "}
@@ -1271,8 +1328,8 @@ export function CurriculumWorkspace({
                 {decisions.map((d, i) => (
                   <details key={i}>
                     <summary>
-                      {d.lesson} · {d.agent} · Trial {d.episode} · {d.goal} ·{" "}
-                      {d.status}{" "}
+                      {stageCode(d.lesson)} · {d.agent} · Trial {d.episode} ·{" "}
+                      {d.goal} · {d.status}{" "}
                       {d.prediction !== undefined &&
                         " · predicted " + pct(d.prediction * 100)}
                     </summary>
@@ -1285,7 +1342,7 @@ export function CurriculumWorkspace({
                         <p>
                           Suspended tasks{" "}
                           {d.arbitration.stack
-                            .map((f) => f.goal + " / " + f.skill)
+                            .map((f) => f.goal + " / " + stageCode(f.skill))
                             .join(", ") || "None"}
                         </p>
                         {d.arbitration.decision.ranking.map((c) => (
@@ -1296,9 +1353,23 @@ export function CurriculumWorkspace({
                         ))}
                       </>
                     )}
+                    {d.selection && (
+                      <p>
+                        Classifier ·{" "}
+                        {d.selection.ranking
+                          .map(
+                            (r) =>
+                              stageCode(r.network.slice(0, 2)) +
+                              " " +
+                              pct(r.probability * 100) +
+                              (r.available ? "" : " (unavailable)"),
+                          )
+                          .join(" · ")}
+                      </p>
+                    )}
                     <pre>{JSON.stringify(d, null, 2)}</pre>
                     <Link href={href(networkPhase(d.network))}>
-                      Open {d.network.slice(0,2)} training ↗
+                      Open {stageCode(d.network.slice(0, 2))} training ↗
                     </Link>
                   </details>
                 ))}

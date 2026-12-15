@@ -1,4 +1,10 @@
 "use client";
+import {
+  sections,
+  trainingGroups,
+  workspacePhase,
+  workspaceSection,
+} from "../lib/training-stages";
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import type { AgentState, Run, GoalModelJob } from "@mlcraft/core";
@@ -343,7 +349,7 @@ function Plans({ m, action }: { m: Snapshot; action: Action }) {
       <p>
         {m.objective} · {m.execution.state} ·{" "}
         {m.pilot ? "Pilot enabled" : "Observation only"}{" "}
-        {m.recommendation && " · Phase 1 suggests " + m.recommendation}
+        {m.recommendation && " · Phase 2 suggests " + m.recommendation}
       </p>
       <div className={styles.row}>
         <button
@@ -359,9 +365,6 @@ function Plans({ m, action }: { m: Snapshot; action: Action }) {
         </button>
         <button onClick={() => action("pause")}>Pause pilot</button>
         <button onClick={() => action("stop")}>Stop pilot</button>
-        {m.watch && (
-          <button onClick={() => action("unwatch")}>Stop observing</button>
-        )}
       </div>
       <p>
         The pilot can break observed blocks in a Mineflayer preview. Pause and
@@ -431,10 +434,6 @@ function Recall({ m }: { m: Snapshot }) {
             : "Inventory unavailable"}
         </p>
         <p>Verified milestones · {m.goal?.milestones.join(", ") || "None"}</p>
-        <p>
-          Active step · {m.execution.step?.item ?? "None"} ·{" "}
-          {m.execution.reason}
-        </p>
       </details>
       <details open>
         <summary>Retrieved experiences · {m.retrieval.length}</summary>
@@ -480,7 +479,7 @@ function Recall({ m }: { m: Snapshot }) {
     </section>
   );
 }
-function Knowledge({ select }: { select: (objective: string) => void }) {
+function Knowledge() {
   const [key, set] = useState("stone_pickaxe");
   const graph: Record<
     string,
@@ -520,37 +519,78 @@ function Knowledge({ select }: { select: (objective: string) => void }) {
             </button>
           ))}
       </div>
+    </section>
+  );
+}
+
+function Objectives({ select }: { select: (objective: string) => void }) {
+  return (
+    <section className={styles.panel}>
+      <h3>Progression objectives</h3>
       <details>
         <summary>Survival progression</summary>
         <p>{knowledge.route.join(" → ")}</p>
       </details>
       <details>
         <summary>Evaluation objectives</summary>
-        {benchmarks.map((b, i) => (
-          <button key={b[1]} onClick={() => select(b[1])}>
-            P{i} · {b[0]}
-          </button>
-        ))}
+        <div className={styles.row}>
+          {benchmarks.map((b, i) => (
+            <button key={b[1]} onClick={() => select(b[1])}>
+              P{i} · {b[0]}
+            </button>
+          ))}
+        </div>
       </details>
     </section>
   );
 }
 
+export function WorkspaceNav({ phase }: { phase: number }) {
+  const section = trainingGroups[phase].section;
+  if (section !== sections.goals && section !== sections.memory) return null;
+  return (
+    <nav className={styles.navigation} aria-label={section.name}>
+      <strong>{section.name}</strong>
+      {section.phases.map((number) => {
+        const group = trainingGroups[number];
+        return (
+          <Link
+            key={number}
+            aria-current={number === phase ? "page" : undefined}
+            href={"/?view=training&stage=" + group.stages[0].id}
+          >
+            {number} · {group.name}
+          </Link>
+        );
+      })}
+    </nav>
+  );
+}
+
 export function PlanningWorkspace({
   stage,
+  id,
+  select,
   runs,
   agents,
   online,
 }: {
   stage: MemoryStage;
+  id: string;
+  select: (session: string) => void;
   runs: Run[];
   agents: AgentState[];
   online: boolean;
 }) {
+  const section = workspaceSection(stage);
+  const planning = section === sections.goals;
+  const phase = workspacePhase(stage).phase;
+  const families = planning
+    ? ["transition", "plans", "recovery"]
+    : ["spatial", "retrieval", "retention"];
   const [data, set] = useState<Index>({ sessions: [], jobs: [] }),
     [m, show] = useState<Snapshot>(),
     [error, warn] = useState(""),
-    [id, select] = useState(""),
     [agentId, pick] = useState(""),
     [busy, wait] = useState(false);
   const [objective, goal] = useState("stone-pick"),
@@ -562,7 +602,7 @@ export function PlanningWorkspace({
   const [weights, tune] = useState(defaults),
     [retries, limit] = useState(2);
   const [mode, method] = useState("synthetic"),
-    [family, kind] = useState("transition"),
+    [family, kind] = useState(families[0]),
     [size, count] = useState(500),
     [seed, seedFor] = useState(42),
     [epochs, duration] = useState(5),
@@ -590,10 +630,12 @@ export function PlanningWorkspace({
     const poll = async () => {
       try {
         const index = (await read("")) as Index;
+        // Keep the selected session even when it ages out of the recent list.
         const session = id || index.sessions[0]?.id;
         const memory = session ? await read("/" + session) : undefined;
         if (live) {
           set(index);
+          if (session && session !== id) select(session);
           show(memory);
         }
       } catch (e) {
@@ -602,17 +644,18 @@ export function PlanningWorkspace({
     };
     void poll();
     const timer = setInterval(poll, 2500);
-    void fetch("/api/control/goal-models")
-      .then((r) => r.json())
-      .then((r) => {
-        if (live) list(r.jobs ?? []);
-      })
-      .catch(() => {});
+    if (planning)
+      void fetch("/api/control/goal-models")
+        .then((r) => r.json())
+        .then((r) => {
+          if (live) list(r.jobs ?? []);
+        })
+        .catch(() => {});
     return () => {
       live = false;
       clearInterval(timer);
     };
-  }, [online, id]);
+  }, [online, id, planning, select]);
   async function submit(path: string, body: unknown) {
     wait(true);
     warn("");
@@ -640,24 +683,10 @@ export function PlanningWorkspace({
   const action: Action = (action, options) => {
     if (m) void submit("/" + m.id + "/action", { action, ...options });
   };
-  const phase = stage[5];
   return (
     <div className={styles.workspace}>
       <section className={styles.panel}>
-        <small>MEMORY & PLANNING · {stage.slice(5).toUpperCase()}</small>
-        <h2>{memoryStages[stage][0]}</h2>
         <p>{memoryStages[stage][1]}</p>
-        <nav>
-          {[5, 6, 7, 8].map((n, i) => (
-            <Link
-              key={n}
-              aria-current={phase === String(n) ? "page" : undefined}
-              href={"/?view=training&stage=phase" + n + "a"}
-            >
-              {["Map", "Memory", "Predictions", "Planner"][i]}
-            </Link>
-          ))}
-        </nav>
         <div className={styles.form}>
           <label>
             Live agent
@@ -686,55 +715,64 @@ export function PlanningWorkspace({
                 ))}
             </select>
           </label>
-          <label>
-            Objective or item
-            <input
-              list="objectives"
-              value={objective}
-              onChange={(e) => goal(e.target.value)}
-            />
-          </label>
-          <datalist id="objectives">
-            {[
-              "survival_complete",
-              "return_waypoint",
-              ...Object.keys(knowledge.milestones),
-              ...Object.keys(knowledge.recipes).map((k) => "item:" + k),
-            ].map((k) => (
-              <option key={k}>{k}</option>
-            ))}
-          </datalist>
-          <label>
-            Item quantity
-            <input
-              type="number"
-              min={1}
-              max={4096}
-              value={amount}
-              onChange={(e) => quantity(+e.target.value)}
-            />
-          </label>
-          <label>
-            Goal predictor
-            <select value={goalModel} onChange={(e) => network(e.target.value)}>
-              <option value="">Prerequisites only</option>
-              {models
-                .filter(
-                  (j) =>
-                    j.status === "completed" &&
-                    j.modelVersion.startsWith("progression"),
-                )
-                .map((j) => (
-                  <option key={j.id} value={j.id}>
-                    {j.parameters.network} · {short(j.id)}
-                  </option>
+          {planning && (
+            <>
+              <label>
+                Objective or item
+                <input
+                  list="objectives"
+                  value={objective}
+                  onChange={(e) => goal(e.target.value)}
+                />
+              </label>
+              <datalist id="objectives">
+                {[
+                  "survival_complete",
+                  "return_waypoint",
+                  ...Object.keys(knowledge.milestones),
+                  ...Object.keys(knowledge.recipes).map((k) => "item:" + k),
+                ].map((k) => (
+                  <option key={k}>{k}</option>
                 ))}
-            </select>
-          </label>
+              </datalist>
+              <label>
+                Item quantity
+                <input
+                  type="number"
+                  min={1}
+                  max={4096}
+                  value={amount}
+                  onChange={(e) => quantity(+e.target.value)}
+                />
+              </label>
+              <label>
+                Goal predictor
+                <select
+                  value={goalModel}
+                  onChange={(e) => network(e.target.value)}
+                >
+                  <option value="">Prerequisites only</option>
+                  {models
+                    .filter(
+                      (j) =>
+                        j.status === "completed" &&
+                        j.modelVersion.startsWith("progression"),
+                    )
+                    .map((j) => (
+                      <option key={j.id} value={j.id}>
+                        {j.parameters.network} · {short(j.id)}
+                      </option>
+                    ))}
+                </select>
+              </label>
+            </>
+          )}
           <label>
-            Outcome predictor
+            {planning ? "Outcome predictor" : "Memory model"}
             <select value={model} onChange={(e) => choose(e.target.value)}>
-              <option value="">Historical estimates</option>
+              <option value="">
+                {planning ? "Historical estimates" : "No checkpoint"}
+              </option>
               {trained.map((j) => (
                 <option key={j.id} value={j.id}>
                   {short(j.id)}
@@ -743,42 +781,46 @@ export function PlanningWorkspace({
             </select>
           </label>
         </div>
-        <details>
-          <summary>Scoring and retry settings</summary>
-          <div className={styles.form}>
-            {[
-              "Progress",
-              "Success",
-              "Safety",
-              "Speed",
-              "Resource efficiency",
-              "Information gain",
-            ].map((w, i) => (
-              <label key={w}>
-                {w}
+        {planning && (
+          <details>
+            <summary>Scoring and retry settings</summary>
+            <div className={styles.form}>
+              {[
+                "Progress",
+                "Success",
+                "Safety",
+                "Speed",
+                "Resource efficiency",
+                "Information gain",
+              ].map((w, i) => (
+                <label key={w}>
+                  {w}
+                  <input
+                    type="number"
+                    min="0"
+                    step=".05"
+                    value={weights[i]}
+                    onChange={(e) =>
+                      tune(
+                        weights.map((v, j) => (i === j ? +e.target.value : v)),
+                      )
+                    }
+                  />
+                </label>
+              ))}
+              <label>
+                Retries
                 <input
                   type="number"
-                  min="0"
-                  step=".05"
-                  value={weights[i]}
-                  onChange={(e) =>
-                    tune(weights.map((v, j) => (i === j ? +e.target.value : v)))
-                  }
+                  min="1"
+                  max="8"
+                  value={retries}
+                  onChange={(e) => limit(+e.target.value)}
                 />
               </label>
-            ))}
-            <label>
-              Retries
-              <input
-                type="number"
-                min="1"
-                max="8"
-                value={retries}
-                onChange={(e) => limit(+e.target.value)}
-              />
-            </label>
-          </div>
-        </details>
+            </div>
+          </details>
+        )}
         <div className={styles.row}>
           <button
             disabled={!online || busy || !agent}
@@ -795,23 +837,44 @@ export function PlanningWorkspace({
           </button>
           <select
             aria-label="Memory session"
-            value={id || m?.id || ""}
+            value={m?.id || id}
             onChange={(e) => {
               select(e.target.value);
               show(undefined);
             }}
           >
+            {m && !data.sessions.some((s) => s.id === m.id) && (
+              <option value={m.id}>{m.username} · {short(m.id)}</option>
+            )}
             {data.sessions.map((s) => (
               <option key={s.id} value={s.id}>
                 {s.username} · {short(s.id)} · {s.watch ? "Live" : "Saved"}
               </option>
             ))}
           </select>
-          <button disabled={!m || busy} onClick={() => action("plan", config)}>
-            Generate / replan
-          </button>
+          {m?.watch && (
+            <button disabled={busy} onClick={() => action("unwatch")}>
+              Stop observing
+            </button>
+          )}
+          {planning && (
+            <button
+              disabled={!m || busy}
+              onClick={() => action("plan", config)}
+            >
+              Generate / replan
+            </button>
+          )}
           <Link href="/?view=training&stage=phase0">Open agent preview</Link>
         </div>
+        {!planning && m?.pilot && (
+          <p role="status">
+            This agent has an active mining pilot.{" "}
+            <Link href="/?view=training&stage=phase8a">
+              Manage in Goals &amp; Planning
+            </Link>
+          </p>
+        )}
         {!m && (
           <p>
             Select a recorded session or observe a running Minecraft agent.
@@ -821,36 +884,39 @@ export function PlanningWorkspace({
         {(error || m?.error) && <p role="alert">{error || m?.error}</p>}
       </section>
       <div className={styles.columns}>
-        {m && phase === "5" && <Atlas m={m} action={action} />}
-        {m && phase === "6" && <Recall m={m} />}
-        {m && <Plans m={m} action={action} />}
-        {m && phase !== "5" && <Atlas m={m} action={action} />}
-        {m && phase !== "6" && <Recall m={m} />}
-        <Knowledge
-          select={(v) => {
-            goal(v);
-            quantity(1);
-          }}
-        />
+        {planning ? (
+          <>
+            {m && <Plans m={m} action={action} />}
+            <Objectives
+              select={(v) => {
+                goal(v);
+                quantity(1);
+              }}
+            />
+            {m && <Recall m={m} />}
+          </>
+        ) : (
+          <>
+            {m && phase === 5 && <Atlas m={m} action={action} />}
+            {m && <Recall m={m} />}
+            {m && phase === 6 && <Atlas m={m} action={action} />}
+            <Knowledge />
+          </>
+        )}
       </div>
       <section className={styles.panel}>
-        <h3>Shared memory and prediction network</h3>
+        <h3>{planning ? "Prediction and ranking" : "Memory training"}</h3>
         <p>
-          Spatial patches · GRU · dual retrieval encoders · four-head attention
-          · outcome and utility predictions
+          {planning
+            ? "Train outcome prediction and utility ranking with the shared model."
+            : "Train spatial encoding, recurrent memory and retrieval with the shared model."}{" "}
+          Both sections share datasets, checkpoints and job history.
         </p>
         <div className={styles.form}>
           <label>
             Dataset
             <select value={family} onChange={(e) => kind(e.target.value)}>
-              {[
-                "spatial",
-                "retrieval",
-                "retention",
-                "transition",
-                "plans",
-                "recovery",
-              ].map((k) => (
+              {families.map((k) => (
                 <option key={k}>{k}</option>
               ))}
             </select>
@@ -897,7 +963,10 @@ export function PlanningWorkspace({
                   samples(Array.from(e.target.selectedOptions, (o) => o.value))
                 }
               >
-                {data.sessions.map((s) => (
+                {m && !data.sessions.some((s) => s.id === m.id) && (
+              <option value={m.id}>{m.username} · {short(m.id)}</option>
+            )}
+            {data.sessions.map((s) => (
                   <option key={s.id} value={s.id}>
                     {s.username} · world {short(s.world)}
                   </option>

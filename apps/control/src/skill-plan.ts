@@ -1,3 +1,8 @@
+import {
+  recordRetention,
+  retentionTarget,
+  weakExercise,
+} from "./skill-retention.js";
 import { playerExercise } from "../../../packages/core/src/player-lessons.js";
 import { motorStep } from "../../../packages/core/src/motor-lessons.js";
 import { travelStep } from "../../../packages/core/src/travel-lessons.js";
@@ -58,11 +63,58 @@ export function createSkillPlan(
 
 const budget = (p: SkillPlan) =>
   p.settings.lessonGenerations?.[p.step] ?? p.settings.generations;
+
+// Keep cumulative generations and the review round. New screens need fresh
+// seeds, while the previous review and its source stay in the history.
+function nextTraining(p: SkillPlan) {
+  p.repeatCheck = undefined;
+  p.retentionStep = undefined;
+  p.phase = "train";
+  p.scores = [];
+  p.slots = [];
+  p.selected = undefined;
+}
+
+export function resumeSkillReview(p: SkillPlan) {
+  if (
+    p.status !== "unqualified" ||
+    !p.source ||
+    p.current ||
+    p.trained < budget(p) ||
+    p.history.at(-1)?.source !== p.source
+  )
+    throw Error("Expected a finished skill review with a training checkpoint");
+  nextTraining(p);
+  p.status = "paused";
+}
+
+// The operator can transfer a population without counting a skipped lesson
+// as qualified. The final lesson leads to ongoing mixed practice.
+export function nextSkillLesson(p: SkillPlan, backwards = false) {
+  if (backwards ? !p.mixed && p.step === 0 : p.mixed)
+    throw Error("No lesson in that direction");
+  if (!p.source || !p.trained || p.current)
+    throw Error("Finish a training block before switching lessons");
+  if (p.scores.length)
+    p.history.push({ step: p.step, source: p.source, scores: p.scores });
+  if (backwards) {
+    if (p.mixed) p.mixed = false;
+    else p.step--;
+  } else if (p.step === skillCourse(p.settings).final) p.mixed = true;
+  else p.step++;
+  p.trained = 0;
+  p.revision = undefined;
+  p.retentionStep = undefined;
+  p.nextRequested = undefined;
+  p.previousRequested = undefined;
+  nextTraining(p);
+}
 const modernMotor = (p: SkillPlan) => p.settings.motorVersion === 2;
 export function skillTask(p: SkillPlan) {
+  const weak = retentionTarget(p, true);
   const prior =
     p.retentionStep === undefined
-      ? p.champions.at(-1)
+      ? (p.champions.findLast((c) => c.step < p.step || p.mixed) ?? weak)
       : p.champions.find((c) => c.step === p.retentionStep);
   const panel = p.phase === "train" ? undefined : p.phase;
   const comparison = panel === "reference" || panel === "regression";
@@ -77,29 +129,40 @@ export function skillTask(p: SkillPlan) {
           ? 3
           : 4;
   const seed =
-    (p.settings.seed + 100003 * p.round + offset * 1009 + p.step * 7919) %
+    (p.settings.seed +
+      100003 * p.round +
+      offset * 1009 +
+      p.step * 7919 +
+      (p.repeatCheck ? 104729 : 0)) %
     2147483648;
   const slot =
     panel === "screen" ? p.slots[p.scores.length] : (ref?.slot ?? p.selected);
   const step = comparison ? prior!.step : p.step;
   const course = skillCourse(p.settings);
-  const practice = (modernMotor(p) || p.adaptivePractice) && !panel && !p.mixed;
+  const correction = weak && (p.retention?.[weak.step]?.exercise ?? weak.step);
+  const priority = correction ?? p.revision;
+  const practice =
+    (modernMotor(p) || p.adaptivePractice) && !panel && (!p.mixed || !!weak);
+  const teacher = weak ?? prior;
   return {
     ...savedSession(p.settings),
     generalist: true as const,
-    revising: practice && p.revision !== undefined,
+    revising: practice && priority !== undefined,
     rehearsal: practice
       ? [
           ...new Set([
+            ...(priority !== undefined ? [priority] : []),
             ...(p.revision !== undefined ? [p.revision] : []),
             ...p.champions
-              .filter((c) => !course.exam(c.step))
+              .filter(
+                (c) => !p.mixed && c.step !== p.step && !course.exam(c.step),
+              )
               .sort((a, b) => a.rate - b.rate)
               .map((c) => c.step),
           ]),
         ]
       : undefined,
-    mixed: p.mixed,
+    mixed: panel ? false : p.mixed,
     step,
     sourceRunId: ref?.runId ?? p.source,
     evaluate: !!panel,
@@ -109,12 +172,16 @@ export function skillTask(p: SkillPlan) {
     planId: p.id,
     segment: p.segment,
     recall:
-      !panel && prior ? { runId: prior.runId, slot: prior.slot } : undefined,
+      !panel && teacher
+        ? { runId: teacher.runId, slot: teacher.slot }
+        : undefined,
     generations: panel
       ? (course.examTrials(step) ?? reviewTrials(panel))
       : p.mixed
         ? 3
-        : Math.min(trainingBlock(p.trained), budget(p) - p.trained),
+        : p.trained >= budget(p)
+          ? 1
+          : Math.min(trainingBlock(p.trained), budget(p) - p.trained),
   };
 }
 
@@ -126,11 +193,14 @@ export function finishTraining(
 ) {
   p.source = runId;
   p.trained += skillTask(p).generations;
-  if (p.mixed) return;
-  if (p.trained >= 3 && p.trained < budget(p) && improving(rates)) return;
+  if (p.mixed && !p.champions.length) return;
+  if (!p.mixed && p.trained >= 3 && p.trained < budget(p) && improving(rates))
+    return;
   p.slots = finalists(slots).slice(0, 3);
   p.round++;
-  p.phase = "screen";
+  p.retentionStep = retentionTarget(p)?.step;
+  p.phase = p.mixed ? "reference" : "screen";
+  if (p.mixed) p.selected = p.slots[0];
 }
 export function finishPanel(p: SkillPlan, score: SkillScore) {
   const step = p.step;
@@ -146,11 +216,13 @@ export function finishPanel(p: SkillPlan, score: SkillScore) {
     throw Error("Mismatched skill panel");
   const course = skillCourse(p.settings);
   const gate = course.gate(step, p.threshold, p.settings.examThreshold);
-  p.scores.push({ ...score, testedStep: task.step });
+  p.scores.push({ ...score, testedStep: task.step, repeat: p.repeatCheck });
   const floor = course.moduleGate;
   const decision = reviewDecision(p.slots, p.scores, {
-    gate,
-    prior: p.champions.length > 0,
+    gate: p.mixed ? undefined : gate,
+    prior:
+      p.retentionStep !== undefined || p.champions.some((c) => c.step < step),
+    auditAfterFailure: true,
     tolerance: p.settings.regressionTolerance ?? defaultTolerance,
     modulesPass: (a, b) =>
       step !== course.final ||
@@ -171,12 +243,16 @@ export function finishPanel(p: SkillPlan, score: SkillScore) {
     p.phase = decision.next;
     return;
   }
-  if (decision.passed && decision.evidence) {
+  if (decision.delta !== undefined && !recordRetention(p, decision.delta))
+    return;
+  // Extra practice does not relax the existing qualification threshold.
+  if (decision.passed && decision.evidence && !p.scores.some((s) => s.repeat)) {
     if (p.phase === "regression" && course.cumulative && course.exam(step)) {
-      // Replay completed module exams after the previous lesson check.
+      // Keep the previous lesson and completed module exams mandatory even when the rotation picked another skill.
       const earlier = p.champions.find(
         (c) =>
-          course.exam(c.step) &&
+          c.step < step &&
+          (c.step === step - 1 || course.exam(c.step)) &&
           !p.scores.some(
             (s) => s.panel === "regression" && s.testedStep === c.step,
           ),
@@ -187,42 +263,30 @@ export function finishPanel(p: SkillPlan, score: SkillScore) {
         return;
       }
     }
-    p.champions.push({
+    const champion = {
       runId: p.source!,
       slot: p.selected!,
       step: p.step,
       rate: decision.evidence.rate,
       ...(p.phase === "regression" ? { regressionDelta: decision.delta } : {}),
-    });
-    if (p.step === course.final) {
-      if (p.settings.continueMixed) {
-        p.mixed = true;
-        p.trained = 0;
-      } else p.status = "completed";
-    } else {
-      p.step++;
-      p.trained = 0;
-    }
+    };
+    const index = p.champions.findIndex((c) => c.step === step);
+    if (index < 0) p.champions.push(champion);
+    else if (champion.rate >= p.champions[index].rate)
+      p.champions[index] = champion;
   }
   if (modernMotor(p) || p.adaptivePractice) {
-    const weak = Object.entries(score.exercises ?? {}).sort(
-      ([, a], [, b]) => a.wins / a.trials - b.wins / b.trials,
-    )[0];
+    const failed = p.scores.findLast(
+      (s) =>
+        s.panel === "confirmB" ||
+        (s.panel === "screen" && s.slot === decision.selected),
+    );
     p.revision =
-      p.step === step && p.status !== "completed" && !p.mixed && weak
-        ? Number(weak[0])
-        : undefined;
+      !decision.passed && !p.mixed && failed ? weakExercise(failed) : undefined;
   }
   p.retentionStep = undefined;
   p.history.push({ source: p.source!, step, scores: p.scores });
-  if (p.status === "completed") return;
-  if (p.trained >= budget(p)) {
-    p.status = "unqualified";
-    return;
-  }
-  p.phase = "train";
-  p.scores = [];
-  p.selected = undefined;
+  nextTraining(p);
 }
 
 export async function acceptSkillRun(root: string, p: SkillPlan, run: Run) {

@@ -14,6 +14,7 @@ import {
 } from "../apps/control/src/arenas.js";
 import {
   createSkillPlan,
+  nextSkillLesson,
   skillTask,
   finishTraining,
   finishPanel,
@@ -221,9 +222,12 @@ test("full run checks every earlier module and rejects a weak final module", () 
           modules,
         });
       }
+      assert.equal(p.step, step);
+      if (p.champions.at(-1)?.step === step) nextSkillLesson(p);
     }
     assert.equal(!!p.mixed, !weak);
-    assert.equal(p.status, weak ? "unqualified" : "running");
+    assert.equal(p.status, "running");
+    if (weak) assert.equal(skillTask(p).generations, 1);
     assert.equal(
       p.history[39].scores.filter((s) => s.panel === "regression").length,
       5,
@@ -302,7 +306,9 @@ test("historical 11-step plans retain their last step and original gate", () => 
     const trials = task.generations * settings.agents;
     finishPanel(plan, { panel, slot: 0, runId: "r", wins: trials, trials });
   }
-  assert.equal(plan.status, "completed");
+  assert.equal(plan.status, "running");
+  assert.equal(plan.step, 10);
+  assert.equal(plan.champions.length, 1);
 });
 
 test("physical layouts are disjoint between fitness, held-out and frozen scenarios", () => {

@@ -488,6 +488,36 @@ export function combatCatalogAfter(session?: CombatSession) {
   return combatSessions.slice(index + 1);
 }
 
+// Preserve the number of generations scheduled on either side of an agent
+// count change. A partial generation cannot be silently rounded away.
+export function resizeCombatStages(stages: CombatFullRunStage[], agents: number) {
+  return stages.map(entry => {
+    const before = combatTrialPlan(1, entry.agents, entry.population);
+    const population = before.population;
+    if (!Number.isInteger(agents) || agents < 1 || agents > population ||
+        entry.duel && (agents < 2 || agents % 2 || population % agents))
+      throw Error("Batch size must fit the population and divide it into even duel batches");
+    const next = combatTrialPlan(1, agents, population);
+    const scale = (count: number) => count / before.episodesPerEvolution * next.episodesPerEvolution;
+    const episodes = scale(entry.episodes);
+    const startEpisode = entry.startEpisode === undefined ? undefined : scale(entry.startEpisode);
+    if (!Number.isSafeInteger(episodes) || startEpisode !== undefined && !Number.isSafeInteger(startEpisode))
+      throw Error("Resizing requires whole-generation stage budgets");
+    return { ...entry, agents, population, episodes, startEpisode };
+  });
+}
+
+/** A review updates the score and champion. Navigation alone changes stages. */
+export function extendReviewedStage(stage: CombatFullRunStage, episode: number) {
+  const start = stage.startEpisode ?? 0;
+  const { episodesPerEvolution: length } = combatTrialPlan(1, stage.agents, stage.population);
+  const interval = !stage.duel && stage.session === "C5" ? 5 : 1;
+  const target = (Math.floor(episode / length) + interval) * length;
+  combatFullRunTargetEpisodes(target - start, episode, start, Number.MAX_SAFE_INTEGER);
+  stage.episodes = target - start;
+  if (stage.duelProgress) stage.duelProgress.stopped = false;
+}
+
 /** Stage duration is anchored to its first episode, even after retries. */
 export function combatFullRunTargetEpisodes(
   stageEpisodes: number,

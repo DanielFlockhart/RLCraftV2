@@ -38,6 +38,7 @@ import {
 } from "../packages/agents/src/skill-policy.js";
 import {
   createSkillPlan,
+  nextSkillLesson,
   finishPanel,
   finishTraining,
   skillTask,
@@ -265,12 +266,16 @@ test("full runs examine every exercise, retain earlier exams and optionally ente
             })),
           });
         }
+        assert.equal(p.step, step);
+        if (step < length - 1 || continueMixed) nextSkillLesson(p);
         if (step % 8 === 7)
           for (let k = 7; k < step; k += 8) assert(prior.has(k));
       }
       assert.equal(p.champions.length, length);
       if (!continueMixed) {
-        assert.equal(p.status, "completed");
+        assert.equal(p.status, "running");
+        assert.equal(p.step, length - 1);
+        assert.ok(!p.mixed);
         continue;
       }
       assert(p.mixed);
@@ -306,7 +311,9 @@ test("version 1 keeps historical step meanings and final module minimum blocks u
         wins: i ? 14 : 10,
       })),
     });
-  assert.equal(p.status, "unqualified");
+  assert.equal(p.status, "running");
+  assert.equal(p.champions.length, 0);
+  assert.equal(skillTask(p).generations, 1);
   const legacy = { ...s, skillVersion: 1 as const, step: 7 };
   assert.equal(skillFixture(legacy, 42, 1, 2).session.network, "3G.2");
   assert(!validLesson({ ...legacy, step: 8 }));

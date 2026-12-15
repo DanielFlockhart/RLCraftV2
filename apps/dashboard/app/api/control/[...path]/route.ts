@@ -1,5 +1,5 @@
 import { NextRequest } from "next/server";
-import { dashboardControlConnection } from "../../../../lib/control";
+import { dashboardControlConnection, miningDirectory, localPerceptionJobs, localCollections, localProgramme, localPairs, localRecordings, localEvaluations, localFrameStores } from "../../../../lib/control";
 import { allowedControlOrigin } from "../../../../lib/request-origin";
 import {
   dashboardDeletedDatasets,
@@ -12,7 +12,10 @@ async function proxy(
   { params }: { params: Promise<{ path: string[] }> },
 ) {
   const { path } = await params;
-  const route = path.join("/");
+  const mining = path[0] === "mining";
+  const route = (mining ? path.slice(1) : path).join("/");
+  if (mining && !/^(?:snapshot$|phase3\/skills(?:\/|$)|server\/|worlds(?:\/|$)|runs\/)/.test(route))
+    return Response.json({ error: "Unknown mining route" }, { status: 404 });
   const decisionRoute = req.method === "GET" ? /^goal-models\/[a-f0-9-]+\/(review|challenge\/\d+|validation)$/.test(route) : /^goal-models\/[a-f0-9-]+\/validate$/.test(route);
   const goalRoute =
     req.method === "GET"
@@ -31,12 +34,14 @@ async function proxy(
   const simulationRoute = req.method === "GET"
     ? /^simulations(?:\/catalog|\/[a-f0-9-]+(?:\/(?:trials|export))?)?$/.test(route)
     : req.method === "POST" && /^simulations(?:\/[a-f0-9-]+\/(?:pause|resume|cancel|retry))?$/.test(route);
-  const valid = simulationRoute || modelRoute || curriculumRoute || (req.method==="GET"
+  const valid = (route==="phase3/rotation" && ["GET","POST"].includes(req.method)) || simulationRoute || modelRoute || curriculumRoute || (req.method==="GET"
     ? /^planning(?:\/[a-f0-9-]+(?:\/artifacts\/(?:checkpoint\.pt|history\.jsonl|dataset\.json|config\.json|evaluation\.json))?)?$/.test(route)
     : /^planning\/(?:watch|datasets|models|[a-f0-9-]+\/(?:action|cancel))$/.test(route)) || analytics || (req.method === "POST" && ["phase3/skills","phase3/skills/clear"].includes(route)) ||
     (req.method==="GET" && /^phase3\/skills\/history\/3[A-L]\.\d$/.test(route)) ||
+    (req.method==="POST" && (route==="perception/inventory" || /^perception\/queue(?:\/(?:pause|resume))?$/.test(route) || /^perception\/collection(?:\/[a-f0-9-]+\/(?:pause|resume))?$/.test(route))) ||
+    (req.method==="GET" && /^perception\/[a-f0-9-]+\/artifacts\/(inventory\.sqlite|frames\.sqlite|registry\.json)$/.test(route)) ||
     (["GET","POST"].includes(req.method) && route==="phase3/skills/full-runs") ||
-    (req.method==="POST" && /^phase3\/skills\/full-runs\/[a-f0-9-]+\/(pause|resume|cancel)$/.test(route)) || (req.method === "POST" && /^perception\/[a-f0-9-]+\/predict$/.test(route)) || (req.method === "GET" && route === "perception/recordings") ||
+    (req.method==="POST" && /^phase3\/skills\/full-runs\/[a-f0-9-]+\/(pause|resume|cancel|next-lesson|previous-lesson|resize-batches)$/.test(route)) || (req.method === "POST" && /^perception\/[a-f0-9-]+\/predict$/.test(route)) || (["GET","POST"].includes(req.method) && route === "perception/recordings") ||
     (req.method === "GET"
       ? /^(?:segmentation|perception)(?:\/[a-f0-9-]+\/artifacts\/(?:checkpoint\.pt|config\.json|dataset\.json|evaluation\.json|history\.jsonl))?$/.test(route)
       : /^(?:segmentation|perception)\/(?:datasets|models|[a-f0-9-]+\/cancel)$/.test(route)) ||
@@ -67,7 +72,9 @@ async function proxy(
       );
   }
   try {
-    const { origin, token } = dashboardControlConnection();
+    if (mining && !miningDirectory() && req.method === "GET")
+      return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
+    const { origin, token } = dashboardControlConnection(route, mining);
     const deletedDatasets = await dashboardDeletedDatasets(origin);
     const deletedModels = await dashboardDeletedGoalModels(origin);
     const modelId = /^goal-models\/([a-f0-9-]+)\//.exec(route)?.[1];
@@ -112,8 +119,28 @@ async function proxy(
       body: req.method === "POST" ? await req.text() : undefined,
       cache: "no-store",
       redirect: "error",
-      signal: route.endsWith("/export") && simulationRoute ? undefined : AbortSignal.timeout(analytics || simulationRoute ? 60000 : 15000),
+      signal: route.endsWith("/export") && simulationRoute ? undefined : AbortSignal.timeout(route === "snapshot" ? 5000 : analytics || simulationRoute ? 60000 : 15000),
     });
+    if(route==="perception/recordings" && req.method==="GET" && res.ok) {
+      const rows=await res.json();
+      const extra=localRecordings(origin,new Set(rows.map((j:{id:string})=>j.id)));
+      return Response.json([...extra,...rows],{headers:{"cache-control":"no-store"}});
+    }
+    if(route==="perception" && req.method==="GET" && res.ok) {
+      const snapshot=await res.json();
+      const extra=localPerceptionJobs(origin,new Set(snapshot.jobs.map((j:{id:string})=>j.id)));
+      snapshot.jobs.push(...extra);
+      localFrameStores(origin,snapshot.jobs);
+      if(!snapshot.evaluations || snapshot.gameplay?.some((g:{rows:{candidateSuccess?:number;candidateFailures?:Record<string,number>}[]})=>g.rows.some(row=>row.candidateSuccess==null||!row.candidateFailures))) Object.assign(snapshot,localEvaluations(origin,snapshot.jobs,snapshot.gameplay));
+      snapshot.paired??=localPairs(origin,snapshot.jobs);
+      if(!snapshot.collections || snapshot.collections.some((c:{startedAt?:number})=>!c.startedAt)){
+        const local=localCollections(origin);
+        if(local.length||!snapshot.collections)snapshot.collections=local;
+      }
+      if(!snapshot.queueEnabled)snapshot.queue=localProgramme(origin);
+      snapshot.jobs.sort((a:{createdAt:number},b:{createdAt:number})=>b.createdAt-a.createdAt);
+      return Response.json(snapshot,{headers:{"cache-control":"no-store"}});
+    }
     if (
       (route === "datasets" || route === "goal-models") &&
       req.method === "GET" &&

@@ -19,6 +19,7 @@ import {
 import { Badge } from "./telemetry";
 import ui from "./workspace.module.css";
 import styles from "./datasets.module.css";
+import { PhaseOne } from "./phase-one";
 
 const splits = [
   ["trainSize", "Training"],
@@ -290,6 +291,7 @@ export function Datasets({ online }: { online: boolean }) {
           </form>
         </section>
       )}
+      <PhaseOne online={online} datasets={data} query={query}/>
       <div className={styles.layout}>
         <section className={`panel ${styles.library}`}>
           <h2>

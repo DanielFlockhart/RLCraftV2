@@ -4,11 +4,11 @@ Each stage has one generalist, six modules and 48 lessons. Each row below lists 
 
 ## Running and reviewing
 
-Use Full Run to qualify from any lesson. The default lesson gate is 80%. Examinations require 85% overall and final confirmation requires 75% per module. Each frozen exam panel covers seven or 42 exercises. Each promotion compares the previous champion on identical starts. Examination reviews also replay earlier module exams. A drop above ten percentage points blocks generalist promotion by default.
+Use Full Run to qualify from any lesson. The default lesson gate is 80%. Examinations require 85% overall and final confirmation requires 75% per module. Each frozen exam panel covers seven or 42 exercises. Each promotion compares a rotating earlier champion on identical starts. Examination reviews also replay earlier module exams. A drop above ten percentage points blocks generalist promotion by default.
 
 The existing skill endpoints accept a zero-based step. New sessions use `skillVersion: 2`. The controller sets this automatically. Generalists use the first network in the stage with `generalist: true`. Unversioned saved generalist runs and plans keep their historical four or eight lessons. Earlier qualifications remain separate.
 
-The optional `lessonGenerations` list has one entry per step in the selected track. Mixed practice starts only after qualifying a full generalist course from step zero. Both scored and held-out practice cycle through all 42 exercises. Frozen evaluations support up to 42 trials. The two-animal exercises limit 3K to 64 simultaneous agents.
+The optional `lessonGenerations` list has one entry per step in the selected track. Training stays on each lesson until you choose **Next lesson**. Choose **Start mixed practice** at the last lesson to begin continuous practice. Both scored and held-out practice cycle through all 42 exercises. Frozen evaluations support up to 42 trials. The two-animal exercises limit 3K to 64 simultaneous agents.
 
 ## Scenario catalogue
 
