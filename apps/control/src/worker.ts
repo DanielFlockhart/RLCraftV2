@@ -742,7 +742,12 @@ async function runSkillTrial(
       inferenceMs += sent - inferenceStart;
       // Breaking an oak log by hand can take 15 s when started off the
       // ground. Leave time for the server to acknowledge the block update.
-      const deadline = spec.curriculum && action.operation === "dig" ? 30000 : 15000;
+      // Mineflayer waits up to 20 s for crafting windows and slot updates.
+      // Let the trial handle that rejection before aborting the whole batch.
+      const deadline =
+        action.operation === "craft" || (spec.curriculum && action.operation === "dig")
+          ? 30000
+          : 15000;
       await bounded(trial.apply(action), deadline, `Skill action ${action.operation ?? "move"} at tick ${tick}`);
       const applied = diagnostics ? performance.now() : 0;
       actions++;

@@ -499,6 +499,8 @@ export async function playerTrial(
         }
         switch (g.kind) {
           case "craft": {
+            // Sneak-use with an item bypasses the table. No window will open.
+            if (g.table && a.controls?.sneak && b.heldItem) break;
             if (
               op !== "craft" ||
               (g.table &&

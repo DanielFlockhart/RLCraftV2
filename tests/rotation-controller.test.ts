@@ -69,8 +69,11 @@ test("a secondary controller waits for evaluations, preserves panel evidence and
       401,
     );
     await sync("hold");
-    await sync("3C");
+    const started = await sync("3C");
     const plan = store.skillPlans()[0];
+    assert.equal(started.progress.planId, plan.id);
+    assert.equal(started.progress.total, 48);
+    assert.equal(started.progress.completed, 0);
     Object.assign(plan.settings, { population: 8, agents: 2, generations: 1 });
     store.saveSkillPlan(plan);
     assert.equal(
@@ -151,6 +154,7 @@ test("a secondary controller waits for evaluations, preserves panel evidence and
     assert.equal(continued.step, 1);
     assert.equal(continued.champions[0].runId, child.id);
     assert.equal(continued.history.length, 1);
+    assert.equal((await sync("3C")).progress.completed, 1);
     assert.equal((await sync("release")).status, "released");
   } finally {
     await app.close();

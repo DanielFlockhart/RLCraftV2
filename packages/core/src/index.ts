@@ -99,6 +99,7 @@ export interface CombatReview {
   complete?: boolean;
 }
 export interface CombatFullRunStage {
+  failedReviews?: number;
   review?: CombatReview;
   champion?: CombatChampion;
   duelProgress?: { generations: number; contact: number; decisive: number; improving: boolean; stopped: boolean };

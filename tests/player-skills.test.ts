@@ -437,6 +437,40 @@ test("existing inventory, unrelated progress and wrong operations earn no credit
       await trial.close();
     }
 });
+test("table crafting skips sneak-use with a held item and retries when standing", async () => {
+  const f = skillFixture(session("3E.1", 8), 42, 1, 2);
+  const goal = f.player!.objectives[0];
+  assert.equal(goal.table, true);
+  let crafts = 0;
+  let table: { name: string; position: Vec3 } | undefined;
+  const bot = {
+    registry: data,
+    look: async () => {},
+    entity: { position: new Vec3(0, 0, 0), yaw: 0, pitch: 0 },
+    health: 20,
+    food: 20,
+    heldItem: { name: "oak_planks" },
+    inventory: {
+      slots: [],
+      items: () => [{ name: goal.item, count: crafts * goal.count }],
+    },
+    blockAt: (position: Vec3) => (table ??= { name: "crafting_table", position }),
+    blockAtCursor: () => table,
+    canSeeBlock: () => true,
+    recipesFor: () => [{}],
+    craft: async () => {
+      crafts++;
+    },
+  } as unknown as Bot;
+  const trial = await playerTrial(bot, f, 0, async () => {});
+  await trial.apply({ operation: "craft", controls: { sneak: true } });
+  assert.equal(crafts, 0);
+  assert.equal(trial.inspect().done, false);
+  await trial.apply({ operation: "craft", controls: { sneak: false } });
+  assert.equal(crafts, 1);
+  assert.equal(trial.inspect().done, true);
+  await trial.close();
+});
 test("equipment training uses the selected slot and rejects a distractor", async () => {
   const f = skillFixture(session("3G.1", 5), 8, 1, 1);
   const slots = Array(45).fill(null);

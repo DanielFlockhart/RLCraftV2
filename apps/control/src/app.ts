@@ -3,6 +3,7 @@ import {eligible as eligibleRecording, observationCollection, hasJournal} from "
 import { skillRebatchEpisode } from "../../../packages/core/src/motor.js";
 import { createRotation, type SlotReport } from "./rotation.js";
 import { createSlot } from "./rotation-slot.js";
+import { rotationSkillTask } from "./rotation-budget.js";
 import { rotationPhases, secondaryPhase } from "../../../packages/core/src/training-rotation.js";
 import { controlConnection } from "../../../packages/runtime/src/settings.js";
 import { fullRunController, controlFullRun, scheduleRetry, activeRun, segmentState } from "./full-run.js";
@@ -2010,7 +2011,7 @@ export function createApp(
             plan.pendingAgents = undefined;
           }
         }
-        const next = await launchSkill(skillTask(plan));
+        const next = await launchSkill(slot.owns(plan.id) ? rotationSkillTask(plan) : skillTask(plan));
         plan.current = next.id;
         return;
       }
@@ -2457,6 +2458,7 @@ export function createApp(
             stage.evaluationRunId = undefined;
             stage.evaluationWinRate = undefined;
             stage.review = undefined;
+            stage.failedReviews = undefined;
             stage.duelProgress = undefined;
           }
         }
@@ -2745,7 +2747,11 @@ export function createApp(
           if (slot.owns(current.id) && current.stageIndex+1<current.stages.length &&
               (next.duel || next.champion || next.review?.passed || next.minWinRate===undefined))
             current.pendingStageIndex=current.stageIndex+1;
-          else extendReviewedStage(next, last.spec.episodes);
+          else {
+            if (next.review?.complete && next.minWinRate !== undefined && !next.duel)
+              next.failedReviews = next.review.passed ? 0 : (next.failedReviews ?? 0) + 1;
+            extendReviewedStage(next, last.spec.episodes);
+          }
           next.lastWinRate = stage.lastWinRate;
           next.evaluationWinRate = stage.evaluationWinRate;
           next.evaluationRunId = undefined;

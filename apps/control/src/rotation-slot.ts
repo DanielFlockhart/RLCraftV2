@@ -21,6 +21,7 @@ import type {
   RotationStatus,
 } from "../../../packages/core/src/training-rotation.js";
 import { createSkillPlan } from "./skill-plan.js";
+import { rotationProgress } from "./rotation-budget.js";
 import { MotorNeat } from "../../../packages/agents/src/motor-neat.js";
 import { CombatNeat } from "../../../packages/agents/src/combat-neat.js";
 import { reconcileCombat } from "./combat-commit.js";
@@ -219,11 +220,16 @@ export function createSlot(deps: {
     slot.saves[phase] = saved;
     persist();
   }
-  function report(status: SlotReport["status"], error?: string): SlotReport {
+  function report(status: SlotReport["status"], plan?: Plan): SlotReport {
     const saved: RotationStatus["saved"] = {};
     for (const [key, entry] of Object.entries(slot.saves))
       saved[key as RotationPhase] = entry.at;
-    return { status, saved, error };
+    return {
+      status,
+      saved,
+      error: plan?.error,
+      progress: plan && rotationProgress(plan),
+    };
   }
   function live() {
     return store
@@ -284,10 +290,7 @@ export function createSlot(deps: {
       if (!plan || plan.status !== "running")
         throw Error("Training plan is no longer running");
       const run = live();
-      return report(
-        run?.status === "running" ? "training" : "preparing",
-        plan.error,
-      );
+      return report(run?.status === "running" ? "training" : "preparing", plan);
     }
     if (slot.mode !== "ready")
       throw Error("Waiting for a verified checkpoint handoff");
@@ -314,7 +317,7 @@ export function createSlot(deps: {
     if (!("settings" in plan)) plan.retryRequested = true;
     write(plan);
     persist();
-    return report("preparing");
+    return report("preparing", plan);
   }
   let pending: Promise<SlotReport> | undefined;
   function sync(target: SlotTarget) {

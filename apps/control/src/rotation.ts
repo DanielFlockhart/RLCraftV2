@@ -5,23 +5,26 @@ import {
   type RotationCommand,
   type RotationSettings,
   type RotationStatus,
+  type RotationTurn,
 } from "../../../packages/core/src/training-rotation.js";
 import type { Store } from "./store.js";
+import { updateBudget, type Paces, type Progress } from "./rotation-budget.js";
 
 export type SlotTarget = RotationPhase | "hold" | "release";
 export type SlotReport = {
   status: "ready" | "saving" | "preparing" | "training" | "released";
   saved: RotationStatus["saved"];
+  progress?: Progress;
   error?: string;
 };
-type State = RotationStatus & { paired: boolean };
+type State = RotationStatus & {
+  paired: boolean;
+  visits?: number[];
+  paces?: Paces;
+};
 
-export function batch(index: number, width: number) {
-  return rotationPhases.slice(index, index + width);
-}
-
-// A single durable cursor controls both servers. Repeating a command after a
-// lost HTTP response must observe the same slot, never start another plan.
+// Each server advances only after its own verified handoff. Commands which
+// change ownership still wait for both servers.
 export function createRotation(
   store: Pick<Store, "rotation" | "saveRotation">,
   paired: () => boolean,
@@ -31,7 +34,7 @@ export function createRotation(
   const state: State = store.rotation<State>("schedule") ?? {
     state: "stopped",
     paired: paired(),
-    settings: { minutes: 60, parallel: paired() ? 2 : 1 },
+    settings: { minutes: 120, parallel: paired() ? 2 : 1 },
     round: 1,
     current: [],
     next: [],
@@ -39,28 +42,68 @@ export function createRotation(
   };
   const last = new Map<RotationPhase, number>();
   let pending: Promise<void> | undefined;
-  const nextIndex = () => {
-    const tail = state.current.at(-1);
-    return tail
-      ? (rotationPhases.indexOf(tail.phase) + 1) % rotationPhases.length
-      : 0;
-  };
+  // Import the previous lockstep cursor without restarting an active budget.
+  const first = state.current[0];
+  const visits = (state.visits ??= rotationPhases.map(
+    (_, i) =>
+      state.round -
+      1 +
+      Number(!!first && i < rotationPhases.indexOf(first.phase)),
+  ));
+  const paces = (state.paces ??= {});
+  function upcoming() {
+    // Count in-flight visits for the preview. On parallelism changes, the
+    // least visited phases catch up first, even if one server is a loop ahead.
+    const counts = visits.slice();
+    for (const item of state.current)
+      counts[rotationPhases.indexOf(item.phase)]++;
+    const ordered = rotationPhases
+      .map((phase, i) => ({ phase, count: counts[i] }))
+      .sort((a, b) => a.count - b.count);
+    return state.settings.parallel === 1
+      ? [ordered[0].phase]
+      : [true, false].map(
+          (remote) =>
+            ordered.find((p) => secondaryPhase(p.phase) === remote)!.phase,
+        );
+  }
   function save() {
-    state.next = batch(nextIndex(), state.settings.parallel);
+    state.next = upcoming();
     store.saveRotation("schedule", state);
   }
-  function select(index: number) {
-    state.current = batch(index, state.settings.parallel).map((phase) => ({
+  function turn(phase: RotationPhase): RotationTurn {
+    const baseMinutes = state.settings.minutes;
+    return {
       phase,
-      remainingMs: state.settings.minutes * 60000,
+      baseMinutes,
+      remainingMs: baseMinutes * 60000,
       status: "waiting",
-    }));
-    last.clear();
+    };
+  }
+  function advance(finished: RotationTurn[]) {
+    const next = upcoming();
+    for (const item of finished) {
+      visits[rotationPhases.indexOf(item.phase)]++;
+      last.delete(item.phase);
+    }
+    state.round = Math.min(...visits) + 1;
+    if (finished.length === state.current.length)
+      state.current = next.map(turn);
+    else
+      for (const item of finished) {
+        const i = state.current.indexOf(item);
+        state.current[i] = turn(
+          next.find(
+            (phase) => secondaryPhase(phase) === secondaryPhase(item.phase),
+          )!,
+        );
+      }
   }
   async function update() {
     if (state.state === "stopped" || state.state === "paused") return;
     const running = state.state === "running";
     const errors: string[] = [];
+    const finished: RotationTurn[] = [];
     const results = await Promise.all(
       (state.paired ? [false, true] : [false]).map(async (secondary) => {
         const item = state.current.find(
@@ -80,14 +123,19 @@ export function createRotation(
             item.status = report.status;
             const time = now();
             const prior = last.get(item.phase);
-            if (train && report.status === "training") {
-              if (prior !== undefined)
-                item.remainingMs = Math.max(
-                  0,
-                  item.remainingMs - Math.max(0, Math.min(5000, time - prior)),
-                );
+            const training = train && report.status === "training";
+            const elapsed =
+              training && prior !== undefined
+                ? Math.max(0, Math.min(5000, time - prior))
+                : 0;
+            if (train && report.progress)
+              updateBudget(item, paces, report.progress, elapsed);
+            if (training) {
+              item.remainingMs = Math.max(0, item.remainingMs - elapsed);
               last.set(item.phase, time);
             } else last.delete(item.phase);
+            if (!train && report.status === "ready" && !report.error)
+              finished.push(item);
           }
           return report.status === "ready" || report.status === "released";
         } catch (error) {
@@ -112,13 +160,18 @@ export function createRotation(
       } else if (state.state === "pausing") state.state = "paused";
       else {
         if (state.state === "switching" || running) {
-          const index = nextIndex();
-          if (index === 0) state.round++;
-          select(index);
+          advance(state.current);
         }
         state.state = "running";
       }
       last.clear();
+    } else if (
+      running &&
+      state.current.length === 2 &&
+      state.settings.parallel === 2 &&
+      finished.length
+    ) {
+      advance(finished);
     }
     save();
   }
@@ -139,7 +192,9 @@ export function createRotation(
       state.settings = settings;
       if (action === "start") {
         state.round = 1;
-        select(0);
+        visits.fill(0);
+        state.current = [];
+        state.current = upcoming().map(turn);
         state.state = "starting";
       }
     } else if (action === "resume" && state.state === "paused")

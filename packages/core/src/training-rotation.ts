@@ -15,6 +15,18 @@ export const rotationPhases = [
 export type RotationPhase = (typeof rotationPhases)[number];
 export const secondaryPhase = (phase: string) => /^3[ACEGIK]$/.test(phase);
 export type RotationSettings = { minutes: number; parallel: 1 | 2 };
+export type RotationTurn = {
+  phase: RotationPhase;
+  remainingMs: number;
+  status: string;
+  // Absent on a turn already in flight when upgrading the controller.
+  baseMinutes?: number;
+  allocation?: {
+    kind: "normal" | "behind" | "corrective" | "maintenance";
+    minutes: number;
+    target?: string;
+  };
+};
 export type RotationCommand =
   "start" | "pause" | "resume" | "next" | "stop" | "configure";
 export type RotationStatus = {
@@ -28,7 +40,7 @@ export type RotationStatus = {
     | "stopping";
   settings: RotationSettings;
   round: number;
-  current: { phase: RotationPhase; remainingMs: number; status: string }[];
+  current: RotationTurn[];
   next: RotationPhase[];
   saved: Partial<Record<RotationPhase, number>>;
   error?: string;

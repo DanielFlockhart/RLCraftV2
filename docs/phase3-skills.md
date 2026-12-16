@@ -42,9 +42,23 @@ The tool replacement lesson requires an updated ViewerGuard plugin for initial i
 
 ## Breadth-first training
 
-Open **Architecture → Player skills → Run Breadth-First Training**. The controller cycles through 3A to 3L and repeats, even with the dashboard closed. With both local servers configured, the default is 60 minutes each for 3A and 3B together, then 3C and 3D, and so on. Select one parallel phase to train sequentially. Duration and parallelism changes apply at the next switch.
+Open **Architecture → Player skills → Run Breadth-First Training**. The controller cycles through 3A to 3L even with the dashboard closed. The dashboard shows the time remaining, allocation and reason for each active phase. The default base is 120 minutes. Saved settings and turns already in progress survive an upgrade.
 
-Each timer counts running workers, including evaluation. World changes, queue time and gaps between workers do not use the budget. At the limit, the controller finishes the current episode or evaluation panel, checks the saved population with the learner, and releases the worker. The next group waits for both servers. **Pause** saves the remaining time. **Resume** continues that group. **Next pair** ends the current turn early. **Stop** releases the servers for manual use and keeps the plans for a future start.
+| Condition at the start of a turn | Time with the default base |
+| --- | --- |
+| Normal pace or insufficient measurements | 2 hours |
+| Projected work at least 25% above the median | 3 hours |
+| Projected work at least twice the median | 4 hours |
+| Two failed reviews on the same lesson or combat stage | Up to 4 hours of corrective training |
+| Mixed practice or continuous combat | 15 minutes, or 30 minutes with a confirmed retention weakness |
+
+The scheduler estimates remaining worker time by multiplying unfinished lessons or stages by the observed time per qualification. It adds one base turn and one qualification to each estimate so a phase with no passes still has a finite projection. Comparisons start once at least three unfinished phases, including the phase being scheduled, have each accumulated half a base turn. New plans start with fresh timing data. Changing the base scales the longer turns up to a maximum of 24 hours. Maintenance never exceeds the base.
+
+Corrective turns take priority over the projection. The trainer continues the failed lesson or stage, using its existing weak-exercise and retention practice. Passing the lesson releases unused corrective time above the base. Entering mixed practice or continuous combat caps the remaining turn at the maintenance allowance. Qualification and retention requirements stay the same.
+
+Each timer counts running workers, including evaluation. World changes, queue time and gaps between workers do not use the budget. At the limit, each server finishes its episode or evaluation panel, verifies the saved population and starts its next phase independently. The loop number increases when every phase has had a turn. Select one parallel phase to train sequentially. Base changes apply to new turns. Changes in parallelism wait for both handoffs and favour the least visited phases.
+
+**Pause** saves both timers. **Resume** continues those turns. **Advance both** or **Next phase** ends the current turns early. **Stop** releases the servers for manual use and keeps the plans for a future start.
 
 During rotation, qualified lessons advance automatically. Combat also advances after completed duel reviews. Unqualified lessons resume on their next turn and final mixed practice continues across loops. Manual controls for changing training are locked while the rotation owns a server.
 

@@ -79,7 +79,7 @@ export function RotationControls({
   act,
 }: ReturnType<typeof useRotation>) {
   const [draft, edit] = useState<RotationSettings>();
-  const settings = draft ?? status?.settings ?? { minutes: 60, parallel: 2 };
+  const settings = draft ?? status?.settings ?? { minutes: 120, parallel: 2 };
   const stopped = !status || status.state === "stopped";
   const valid =
     Number.isInteger(settings.minutes) &&
@@ -93,7 +93,7 @@ export function RotationControls({
     <div className={styles.rotation}>
       <div className={styles.actions}>
         <label>
-          Minutes per phase
+          Base minutes per phase
           <input
             type="number"
             min="1"
@@ -163,7 +163,7 @@ export function RotationControls({
               onClick={() => void act("next")}
             >
               <SkipForward size={14} />
-              {status.current.length === 2 ? "Next pair" : "Next phase"}
+              {status.current.length === 2 ? "Advance both" : "Next phase"}
             </button>
             <button
               className="secondary"
@@ -176,6 +176,10 @@ export function RotationControls({
           </>
         )}
       </div>
+      <div className={styles.queue}>
+        Adaptive rotation gives slower phases up to twice the base time.
+        Maintenance takes 15–30 minutes. Each server switches independently.
+      </div>
       {!stopped && (
         <div className={styles.queue}>
           <strong>
@@ -183,10 +187,18 @@ export function RotationControls({
           </strong>
           {status.current.map((i) => (
             <span key={i.phase}>
-              {stageCode(i.phase)} · {i.status} · {remaining(i.remainingMs)} left
+              {stageCode(i.phase)} · {i.status} · {remaining(i.remainingMs)}{" "}
+              left
+              {i.allocation && (
+                <>
+                  {" "}
+                  · {i.allocation.minutes} min ({i.allocation.kind}
+                  {i.allocation.target && ` · ${i.allocation.target}`})
+                </>
+              )}
             </span>
           ))}
-          <span>Next · {status.next.map(stageCode).join(" + ")}</span>
+          <span>Next · {status.next.map(stageCode).join(" / ")}</span>
         </div>
       )}
       {error && <p role="alert">{error}</p>}

@@ -1,0 +1,3271 @@
+diff --git a/apps/control/src/curriculum-inference.ts b/apps/control/src/curriculum-inference.ts
+index 47ddd81..9d64f83 100644
+--- a/apps/control/src/curriculum-inference.ts
++++ b/apps/control/src/curriculum-inference.ts
+@@ -10,7 +10,7 @@ import { readFileSync } from "node:fs";
+ import { config, root } from "./config.js";
+ import type { AgentInputFrame, AgentState, Observation } from "@mlcraft/core";
+ import { emptyMemory, observeMemory, coord } from "./spatial-memory.js";
+-import { features, generatePlans } from "./planner.js";
++import { actionContext, features, generatePlans } from "./planner.js";
+ import { progressionInput } from "./goal-validation.js";
+ import type { Assignment, Op } from "../../../packages/core/src/curriculum.js";
+ import type { SkillFixture } from "../../../packages/core/src/phase3.js";
+@@ -36,6 +36,33 @@ export function observationWindow(size = 3) {
+   };
+ }
+ 
++export function curriculumPlan(
++  m: ReturnType<typeof emptyMemory>,
++  op: Op,
++  f: Pick<SkillFixture, "item" | "output" | "quantity">,
++  sharedPlanks = false,
++) {
++  const item = sharedPlanks ? "oak_planks" : f.output || f.item || "waypoint";
++  const operation = (
++    {
++      deposit: "STORE",
++      storeIron: "STORE",
++      withdraw: "RETRIEVE",
++      table: "PLACE",
++      furnace: "PLACE",
++      eat: "EAT",
++      equip: "EQUIP",
++      equipIron: "EQUIP",
++    } as Partial<Record<Op, string>>
++  )[op];
++  m.objective = op === "back" ? "return_waypoint" : "item:" + item;
++  m.operation = sharedPlanks ? undefined : operation;
++  // Gain objectives require new output even if the inventory already has some.
++  m.amount =
++    (sharedPlanks ? 4 : f.quantity) +
++    (m.operation ? 0 : (m.inventory[item] ?? 0));
++  return generatePlans(m)[0];
++}
+ export function frozenInference(job: Assignment) {
+   const sources = job.composition.sources;
+   const perceptionConfig = sources.perception
+@@ -162,18 +189,25 @@ export function frozenInference(job: Assignment) {
+               table: "table",
+             } as Partial<Record<Op, string>>
+           )[op] ?? "survival_complete";
+-        m.objective = op === "back" ? "return_waypoint" : "item:" + item;
+-        const plan = generatePlans(m)[0];
++        const plan = curriculumPlan(
++          m,
++          op,
++          f,
++          ["9A.3", "4R.1"].includes(job.lesson),
++        );
+         const source = m.map.locations.find(
+           (l) => l.item === item && !l.depleted,
+         );
+-        const vector = features(m, {
+-          item,
+-          // Forecast the planner proposal without disclosing the fixture label.
+-          skill: plan?.steps[0]?.skill ?? "EXPLORE",
+-          quantity: f.quantity,
+-          target: source?.id,
+-        });
++        const first = plan?.steps[0];
++        const vector = features(
++          m,
++          first ?? {
++            item,
++            skill: "EXPLORE",
++            quantity: f.quantity,
++            target: source?.id,
++          },
++        );
+         const p = m.map.position;
+         const map = Array.from({ length: 125 }, (_, i) =>
+           p
+@@ -196,7 +230,8 @@ export function frozenInference(job: Assignment) {
+             frames: rememberFrame(raw),
+             candidate: {
+               features: vector,
+-              item,
++              item: first?.item ?? item,
++              context: first ? actionContext(m, first) : undefined,
+               map,
+               sequence: [...m.history, vector].slice(-8),
+               memories: m.history.slice(-8),
+diff --git a/apps/control/src/datasets.ts b/apps/control/src/datasets.ts
+index 0bd809a..f623723 100644
+--- a/apps/control/src/datasets.ts
++++ b/apps/control/src/datasets.ts
+@@ -221,7 +221,8 @@ export class DatasetManager {
+       if(!existsSync(file)) continue;
+       const j=JSON.parse(readFileSync(file,"utf8"));
+       if(j.id===id && j.generatorId==="progression" && j.status==="completed" &&
+-         idSchema.safeParse(j.perceptionModel).success && idSchema.safeParse(j.recordings).success)
++         (idSchema.safeParse(j.planningDataset).success ||
++          (idSchema.safeParse(j.perceptionModel).success && idSchema.safeParse(j.recordings).success)))
+         this.jobs.set(id,j);
+     }
+   }
+diff --git a/apps/control/src/planner.ts b/apps/control/src/planner.ts
+index 7080a91..136a622 100644
+--- a/apps/control/src/planner.ts
++++ b/apps/control/src/planner.ts
+@@ -37,6 +37,85 @@ const variants = (k: string) =>
+ const clamp = (n: number) => Math.min(1, Math.max(0, n));
+ export const failureKey = (s: Pick<PlanStep, "skill" | "item" | "target">) =>
+   [s.skill, s.item, s.target].join("|");
++export const predictionKey = (
++  s: Pick<PlanStep, "skill" | "item" | "target" | "needs" | "quantity">,
++) => [failureKey(s), s.quantity, JSON.stringify(s.needs)].join("|");
++export const pathKey = (steps: PlanStep[], i: number) =>
++  steps
++    .slice(0, i + 1)
++    .map(predictionKey)
++    .join(";");
++export function goalLabel(s: Pick<PlanStep, "skill" | "item">) {
++  if (s.skill === "EXPLORE") return "EXPLORE";
++  const op = (
++    {
++      MINE: "acquire",
++      RETRIEVE: "retrieve",
++      CRAFT: "prepare",
++      SMELT: "prepare",
++    } as Record<string, string>
++  )[s.skill];
++  return op ? op + ":" + s.item : undefined;
++}
++export function projectedInputs(m: AgentMemory, steps: PlanStep[]) {
++  const state = { ...m, inventory: { ...m.inventory } };
++  const placed = new Set<string>();
++  return steps.slice(0, 5).map((s, i) => {
++    const context = actionContext(state, s);
++    if (s.station && placed.has(s.station)) context.stationReady = true;
++    if (s.skill === "PLACE") placed.add(s.item);
++    const x = features(state, s);
++    // Project successful effects into the next candidate's decision inputs.
++    const projected = simulate(
++      [
++        {
++          ...s,
++          blocked: undefined,
++          prediction: {
++            ...s.prediction,
++            uncertainty: 0,
++            risk: 0,
++            inventory: {},
++          },
++        },
++      ],
++      state,
++    );
++    for (const [item, n] of Object.entries(projected.inventoryDelta))
++      state.inventory[item] = (state.inventory[item] ?? 0) + n;
++    state.health = projected.health;
++    state.food = projected.food;
++    return { s, context, x, key: pathKey(steps, i) };
++  });
++}
++export function actionContext(m: AgentMemory, s: PlanStep) {
++  const target = m.map.locations.find((l) => l.id === s.target);
++  const station = s.station;
++  const tool = target?.block
++    ? chooseMiningTool(target.block, m.inventory)
++    : undefined;
++  return {
++    item: s.item,
++    objective: m.objective,
++    quantity: s.quantity,
++    skill: s.skill,
++    tool: tool ?? undefined,
++    needs: { ...s.needs },
++    inventory: { ...m.inventory },
++    workstation: station,
++    stationReady:
++      !station ||
++      m.map.locations.some(
++        (l) =>
++          l.dimension === m.map.dimension &&
++          !l.depleted &&
++          l.item === station &&
++          m.at - l.at <= 1500 &&
++          !!m.map.position &&
++          distance(m.map.position, l) <= 4,
++      ),
++  };
++}
+ export function features(
+   m: AgentMemory,
+   s: Pick<PlanStep, "skill" | "item" | "quantity" | "target">,
+@@ -117,7 +196,13 @@ export function forecast(
+         : undefined,
+   };
+ }
+-export function simulate(steps: PlanStep[]) {
++export function simulate(
++  steps: PlanStep[],
++  initial?: Pick<AgentMemory, "inventory" | "health" | "food">,
++) {
++  const stock = { ...initial?.inventory };
++  let health = initial?.health,
++    food = initial?.food;
+   const r = {
+     inventoryDelta: {} as Record<string, number>,
+     duration: 0,
+@@ -145,15 +230,43 @@ export function simulate(steps: PlanStep[]) {
+       r.stop = "Insufficient evidence";
+       break;
+     }
+-    for (const [item, amount] of Object.entries(p.inventory))
+-      r.inventoryDelta[item] = (r.inventoryDelta[item] ?? 0) + amount;
++    if (
++      initial &&
++      Object.entries(step.needs).some(([k, n]) => (stock[k] ?? 0) < n)
++    ) {
++      r.stop = "Missing simulated prerequisite";
++      break;
++    }
++    if (1 - (1 - r.risk) * (1 - p.risk) > 0.75) {
++      r.stop = "Risk limit";
++      break;
++    }
++    if (health !== undefined && health + (p.health ?? 0) <= 0) {
++      r.stop = "Predicted health loss";
++      break;
++    }
++    if (health !== undefined)
++      health = Math.min(20, Math.max(0, health + (p.health ?? 0)));
++    if (food !== undefined)
++      food = Math.min(20, Math.max(0, food + (p.food ?? 0)));
++    const delta: Record<string, number> = {};
++    for (const [k, n] of Object.entries(step.needs))
++      if (k !== "shears") delta[k] = -n;
++    if (["MINE", "RETRIEVE", "SMELT", "CRAFT"].includes(step.skill))
++      delta[step.item] = step.quantity;
++    for (const [k, v] of Object.entries(p.inventory)) delta[k] = Math.round(v);
++    for (const [k, n] of Object.entries(delta)) {
++      const applied = initial ? Math.max(-(stock[k] ?? 0), n) : n;
++      stock[k] = (stock[k] ?? 0) + applied;
++      r.inventoryDelta[k] = (r.inventoryDelta[k] ?? 0) + applied;
++    }
+     r.duration += p.seconds;
+     r.success *= p.success;
+     r.risk = 1 - (1 - r.risk) * (1 - p.risk);
+     r.uncertainty += p.uncertainty;
+     r.steps++;
+   }
+-  return r;
++  return { ...r, health, food };
+ }
+ 
+ export function generatePlans(
+@@ -195,6 +308,7 @@ export function generatePlans(
+       needs: Record<string, number> = {},
+       why = "Required by objective",
+       reason?: string,
++      station?: string,
+     ) {
+       const id = String(steps.length + 1);
+       const base = {
+@@ -206,39 +320,72 @@ export function generatePlans(
+         target: target?.id,
+         needs,
+         why,
++        station,
+       };
+       const key = failureKey(base);
+       const blocked =
+         reason ??
+         ((m.failures[key] ?? 0) >= m.retries
+           ? "Retry budget exhausted"
+-          : skill !== "MINE" && skill !== "AIM"
++          : skill !== "MINE" &&
++              skill !== "AIM" &&
++              !(
++                m.previewMode === "skills" &&
++                [
++                  "CRAFT",
++                  "SMELT",
++                  "STORE",
++                  "RETRIEVE",
++                  "PLACE",
++                  "TRAVEL",
++                  "EXPLORE",
++                  "OPEN",
++                  "INSPECT",
++                ].includes(skill)
++              )
+             ? "Requires " + skill + " controller"
+             : undefined);
+       steps.push({
+         ...base,
+         blocked,
+-        prediction: (learned && m.learned?.[key]) || forecast(m, base, history),
++        prediction: forecast(m, base, history),
+         ...(skill === "TRAVEL" && target
+           ? { waypoints: route(map, target) }
+           : {}),
+       });
+     }
+-    function need(item: string, amount: number, path: string[] = []) {
++    function need(
++      item: string,
++      amount: number,
++      path: string[] = [],
++      exact = false,
++    ) {
+       if (++expanded > 2000 || path.length >= 32 || path.includes(item))
+         throw Error("Dependency cycle or search limit");
+       const parent = path.at(-1),
+         next = [...path, item];
++      const choicesForItem = exact ? [item] : variants(item);
+       const count = () =>
+-        variants(item).reduce((n, k) => n + (stock[k] ?? 0), 0);
++        choicesForItem.reduce((n, k) => n + (stock[k] ?? 0), 0);
+       let missing = amount - count();
+       if (missing <= 0) return;
+       const options: { cost: number; run: () => void }[] = [];
+-      for (const box of m.goal?.storage ?? []) {
+-        const stack = box.slots.find((s) =>
+-          variants(item).includes(s.item.replace(/^minecraft:/, "")),
++      for (const box of m.operation === "STORE" && path.length === 0
++        ? []
++        : (m.goal?.storage ?? [])) {
++        const selected = choicesForItem.find(
++          (k) =>
++            !used.has(box.id + "|" + k) &&
++            box.slots.some(
++              (s) => s.item.replace(/^minecraft:/, "") === k && s.count > 0,
++            ),
++        );
++        if (!selected) continue;
++        const total = box.slots.reduce(
++          (n, s) =>
++            n + (s.item.replace(/^minecraft:/, "") === selected ? s.count : 0),
++          0,
+         );
+-        if (!stack || used.has(box.id + item)) continue;
+         const place = locations.find(
+           (l) =>
+             l.kind === "container" &&
+@@ -248,9 +395,11 @@ export function generatePlans(
+         options.push({
+           cost: box.accessible ? 0 : 3,
+           run: () => {
+-            used.add(box.id + item);
+-            const n = Math.min(missing, stack.count);
+-            if (!box.accessible)
++            used.add(box.id + "|" + selected);
++            const n = Math.min(missing, total);
++            if (place && dist(place) > 4)
++              add("TRAVEL", selected, 1, item, place, {}, "Reach storage");
++            if (!box.accessible && m.previewMode !== "skills")
+               add(
+                 "OPEN",
+                 item,
+@@ -260,15 +409,24 @@ export function generatePlans(
+                 {},
+                 "Recheck remembered container",
+               );
+-            add("RETRIEVE", item, n, parent, place, {}, "Use stored supplies");
+-            stock[item] = (stock[item] ?? 0) + n;
++            add(
++              "RETRIEVE",
++              selected,
++              n,
++              parent,
++              place,
++              {},
++              "Use stored supplies",
++              place ? undefined : "Container position unknown",
++            );
++            stock[selected] = (stock[selected] ?? 0) + n;
+           },
+         });
+       }
+       for (const l of sites
+         .filter(
+           (l) =>
+-            variants(item).includes(l.item) &&
++            choicesForItem.includes(l.item) &&
+             !used.has(l.id) &&
+             (m.failures["MINE|" + l.item + "|" + l.id] ?? 0) < m.retries,
+         )
+@@ -315,7 +473,21 @@ export function generatePlans(
+           },
+         });
+       }
+-      const recipe = Object.hasOwn(recipes, item) ? recipes[item] : undefined;
++      const product =
++        (!exact && item === "oak_planks"
++          ? (choicesForItem.find(
++              (k) => (stock[Object.keys(recipes[k][1])[0]] ?? 0) > 0,
++            ) ??
++            choicesForItem.find((k) =>
++              sites.some(
++                (l) =>
++                  !used.has(l.id) && l.item === Object.keys(recipes[k][1])[0],
++              ),
++            ))
++          : undefined) ?? item;
++      const recipe = Object.hasOwn(recipes, product)
++        ? recipes[product]
++        : undefined;
+       if (recipe)
+         options.push({
+           cost: 4,
+@@ -328,8 +500,12 @@ export function generatePlans(
+               : item === "iron_ingot"
+                 ? "furnace"
+                 : undefined;
++            const place = station
++              ? locations
++                  .filter((l) => l.kind === "workstation" && l.item === station)
++                  .sort((a, b) => dist(a) - dist(b))[0]
++              : undefined;
+             if (station && !stations.has(station)) {
+-              const place = locations.find((l) => l.item === station);
+               if (!place) {
+                 need(station, 1, next);
+                 stock[station]--;
+@@ -344,7 +520,7 @@ export function generatePlans(
+                 );
+               } else if (dist(place) > 4 || m.at - place.at > 1500)
+                 add(
+-                  "INSPECT",
++                  dist(place) > 4 ? "TRAVEL" : "INSPECT",
+                   station,
+                   1,
+                   item,
+@@ -357,9 +533,16 @@ export function generatePlans(
+             for (const [ingredient, units] of Object.entries(inputs)) {
+               if (ingredient === station) continue;
+               const reusable = ingredient === "shears";
+-              let left = units * (reusable ? 1 : batches);
+-              need(ingredient, left, next);
+-              for (const k of variants(ingredient)) {
++              let left =
++                units *
++                (reusable
++                  ? 1
++                  : product === "iron_ingot" && ingredient === "coal"
++                    ? Math.ceil(batches / 8)
++                    : batches);
++              const specific = product.endsWith("_planks");
++              need(ingredient, left, next, specific);
++              for (const k of specific ? [ingredient] : variants(ingredient)) {
+                 const n = Math.min(left, stock[k] ?? 0);
+                 if (!n) continue;
+                 needs[k] = n;
+@@ -375,14 +558,16 @@ export function generatePlans(
+                   : "CRAFT";
+             add(
+               skill,
+-              item,
++              product,
+               batches * output,
+               parent,
+-              undefined,
++              place,
+               needs,
+               bDescription(batches, output),
++              undefined,
++              station,
+             );
+-            stock[item] = (stock[item] ?? 0) + batches * output;
++            stock[product] = (stock[product] ?? 0) + batches * output;
+           },
+         });
+       if (
+@@ -391,7 +576,7 @@ export function generatePlans(
+           item,
+         ) &&
+         !sites.some(
+-          (l) => variants(item).includes(l.item) && !used.has(l.id),
++          (l) => choicesForItem.includes(l.item) && !used.has(l.id),
+         ) &&
+         !options.length
+       ) {
+@@ -417,6 +602,7 @@ export function generatePlans(
+             next,
+           );
+       }
++      const hasSource = options.length > 0;
+       if (!recipe || !options.length)
+         options.push({
+           cost: 30,
+@@ -429,7 +615,9 @@ export function generatePlans(
+               undefined,
+               {},
+               "Find an unconfirmed source",
+-              "Source unknown",
++              m.previewMode === "skills" && map.frontiers.length && !hasSource
++                ? undefined
++                : "Source unknown",
+             );
+             stock[item] = (stock[item] ?? 0) + missing;
+           },
+@@ -446,7 +634,7 @@ export function generatePlans(
+           });
+         }
+       (options[selection] ?? options[0]).run();
+-      if (count() < amount) need(item, amount, path);
++      if (count() < amount) need(item, amount, path, exact);
+     }
+     try {
+       if (m.objective === "survival_complete" && completed.has("return-end")) {
+@@ -482,7 +670,49 @@ export function generatePlans(
+             ? milestones[id]
+             : undefined;
+           if (!step) {
+-            need(id.replace(/^item:/, ""), m.amount);
++            const item = id.replace(/^item:/, "");
++            if (m.operation) {
++              const remaining = m.amount - (m.transferred ?? 0);
++              if (remaining <= 0) continue;
++              if (m.operation === "STORE" || m.operation === "RETRIEVE") {
++                const store = m.operation === "STORE";
++                const box = locations
++                  .filter(
++                    (l) =>
++                      l.kind === "container" &&
++                      (m.failures[[m.operation, item, l.id].join("|")] ?? 0) <
++                        m.retries,
++                  )
++                  .sort((a, b) => dist(a) - dist(b))[0];
++                if (store) need(item, remaining, [], true);
++                if (box && dist(box) > 4)
++                  add("TRAVEL", item, 1, item, box, {}, "Reach storage");
++                add(
++                  m.operation,
++                  item,
++                  remaining,
++                  undefined,
++                  box,
++                  store ? { [item]: remaining } : {},
++                  "Verify transfer from the inventory change",
++                  box ? undefined : "No known container",
++                );
++                continue;
++              }
++              const removal = ["STORE", "PLACE", "EAT", "EQUIP"].includes(
++                m.operation,
++              );
++              if (removal) need(item, m.amount, [], true);
++              add(
++                m.operation,
++                item,
++                m.amount,
++                undefined,
++                undefined,
++                removal ? { [item]: m.amount } : {},
++                "Verify the requested operation and inventory change",
++              );
++            } else need(item, m.amount, [], true);
+             continue;
+           }
+           if (completed.has(id)) continue;
+@@ -515,9 +745,14 @@ export function generatePlans(
+         "Dependency cycle or search limit",
+       );
+     }
+-    const signature = steps.map(failureKey).join(";");
++    const signature = steps.map(predictionKey).join(";");
+     if (plans.has(signature)) continue;
+-    const simulation = simulate(steps),
++    if (learned && m.learned) {
++      steps.slice(0, 5).forEach((s, i) => {
++        s.prediction = m.learned?.[pathKey(steps, i)] ?? s.prediction;
++      });
++    }
++    const simulation = simulate(steps, m),
+       first = steps[0];
+     const status = !first
+       ? "completed"
+@@ -530,8 +765,8 @@ export function generatePlans(
+     const factors = p
+       ? [
+           p.progress,
+-          p.success,
+-          1 - p.risk,
++          Math.min(p.success, simulation.success),
++          1 - Math.max(p.risk, simulation.risk),
+           1 / (1 + steps.reduce((n, s) => n + s.prediction.seconds, 0) / 30),
+           1 /
+             (1 +
+@@ -546,8 +781,26 @@ export function generatePlans(
+       factors.reduce((t, n, i) => t + m.weights[i] * clamp(n), 0) /
+       m.weights.reduce((a, b) => a + b, 0);
+     if (learned && p?.utility !== undefined) score = 0.5 * (score + p.utility);
+-    const preferred = first && m.recommendation?.endsWith(":" + first.item);
+-    if (preferred) score = Math.min(1, score + 0.02);
++    const preferred =
++      !!first && !!m.recommendation && goalLabel(first) === m.recommendation;
++    if (preferred)
++      score = clamp(
++        score +
++          0.02 +
++          (m.goalEstimate?.feasibility ?? 0.5) * 0.06 +
++          (m.goalEstimate?.progress ?? 0.5) * 0.06 -
++          0.06,
++      );
++    if (first)
++      score = clamp(
++        score -
++          0.08 * simulation.uncertainty -
++          (0.15 * steps.filter((s) => s.blocked).length) / steps.length -
++          (simulation.stop === "Risk limit" ||
++          simulation.stop === "Predicted health loss"
++            ? 0.3
++            : 0),
++      );
+     plans.set(signature, {
+       id: String(plans.size + 1),
+       objective: m.objective,
+@@ -560,6 +813,13 @@ export function generatePlans(
+         ? [
+             first.blocked ?? "Supported first step",
+             first.why,
++            status +
++              " · " +
++              simulation.steps +
++              " projected · " +
++              Math.round(simulation.risk * 100) +
++              "% cumulative risk",
++            steps.find((s) => s.blocked)?.blocked ?? "",
+             preferred ? "Goal model agrees" : "",
+             p.samples + " comparable attempts",
+             Math.round(p.uncertainty * 100) + "% uncertainty",
+@@ -569,10 +829,9 @@ export function generatePlans(
+         : "Objective already satisfied",
+     });
+   }
++  const priority = { completed: 0, ready: 1, partial: 2, blocked: 3 };
+   return [...plans.values()].sort(
+-    (a, b) =>
+-      Number(a.status === "blocked") - Number(b.status === "blocked") ||
+-      b.score - a.score,
++    (a, b) => priority[a.status] - priority[b.status] || b.score - a.score,
+   );
+ }
+ function bDescription(batches: number, output: number) {
+diff --git a/apps/control/src/planning-control.ts b/apps/control/src/planning-control.ts
+index f3703f1..32ff6c3 100644
+--- a/apps/control/src/planning-control.ts
++++ b/apps/control/src/planning-control.ts
+@@ -1,7 +1,7 @@
+ import type { FastifyInstance } from "fastify";
+ import { randomUUID, createHash } from "node:crypto";
+ import { createReadStream, existsSync } from "node:fs";
+-import { appendFile } from "node:fs/promises";
++import { readFile, appendFile } from "node:fs/promises";
+ import { join } from "node:path";
+ import { z } from "zod";
+ import type {
+@@ -22,7 +22,27 @@ import {
+   coord,
+   nearbyRisk,
+ } from "./spatial-memory.js";
+-import { features, failureKey, generatePlans, milestones } from "./planner.js";
++import { previewAllowed } from "../../../packages/core/src/preview.js";
++import {
++  validateSelector,
++  type SelectorModel,
++} from "../../../packages/core/src/skill-selector.js";
++import {
++  requestFor,
++  verifyStep,
++  recentOutcomes,
++  objectiveProgress,
++  choosePreview,
++} from "./preview-planning.js";
++import {
++  projectedInputs,
++  actionContext,
++  goalLabel,
++  features,
++  failureKey,
++  generatePlans,
++  milestones,
++} from "./planner.js";
+ import { progressionInput } from "./goal-validation.js";
+ 
+ const uuid = z.uuid(),
+@@ -34,6 +54,9 @@ const uuid = z.uuid(),
+     );
+ const settings = z.object({
+   objective: item,
++  operation: z.enum(["STORE", "RETRIEVE"]).optional(),
++  previewMode: z.enum(["mining", "skills"]).default("mining"),
++  selector: uuid.optional(),
+   amount: z.int().min(1).max(4096).default(1),
+   retries: z.int().min(1).max(8).default(2),
+   weights: z
+@@ -108,6 +131,25 @@ export function registerPlanning(
+     root,
+     python,
+   );
++  const selectors = new Map<string, SelectorModel>();
++  async function loadSelector(id?: string) {
++    if (!id || selectors.has(id)) return;
++    const job = store
++      .curriculumRecords<{ id: string; status: string; hash?: string }>(
++        "selector",
++      )
++      .find((j) => j.id === id && j.status === "completed");
++    if (!job?.hash) throw Error("Select a completed Phase 7 selector");
++    const bytes = await readFile(
++      join(artifacts, "arbitration", id, "model.json"),
++    );
++    if (createHash("sha256").update(bytes).digest("hex") !== job.hash)
++      throw Error("Selector changed");
++    const model = JSON.parse(bytes.toString()) as SelectorModel;
++    if (model.version !== 2) throw Error("Select a Phase 7 skill classifier");
++    validateSelector(model);
++    selectors.set(id, model);
++  }
+   const active = new Map<string, AgentMemory>(),
+     busy = new Set<string>();
+   const lastPrediction = new Map<string, number>();
+@@ -147,23 +189,28 @@ export function registerPlanning(
+     }
+     return h;
+   }
+-  async function attempt(m: AgentMemory, s: PlanStep) {
+-    const place = m.map.locations.find((l) => l.id === s.target);
++  async function attempt(
++    m: AgentMemory,
++    s: PlanStep,
++    goalInput?: Record<string, unknown>,
++    observedAt = m.at,
++  ) {
++    const request = requestFor(m, s, Date.now());
++    const origin = m.map.position;
+     if (
+-      s.blocked ||
+-      s.skill !== "MINE" ||
+-      !place?.block ||
+-      place.depleted ||
+-      nearbyRisk(m, place) > 0.75 ||
+-      Date.now() - place.at > 1500 ||
+-      m.map.dimension !== place.dimension ||
+-      !m.known
++      !request ||
++      !origin ||
++      !m.watch ||
++      !m.pilot ||
++      (m.pilotSteps ?? 0) >= 32
+     ) {
+       m.pilot = false;
+       m.execution.state = "paused";
+       event(m, "Pilot paused for evidence or unsupported skill");
+       return;
+     }
++    m.pilotSteps = (m.pilotSteps ?? 0) + 1;
++    const context = actionContext(m, s);
+     const id = randomUUID(),
+       before = m.inventory,
+       health = m.health,
+@@ -175,20 +222,14 @@ export function registerPlanning(
+     m.execution = { state: "executing", step: s, attempt: id, since: start };
+     event(m, "Attempt " + s.item);
+     save(m);
+-    const result = await scheduler.pilot(m.runId, m.username, {
+-      skill: "MINE",
+-      target: {
+-        block: place.block,
+-        position: { x: place.x, y: place.y, z: place.z },
+-      },
+-    });
++    const result = await scheduler.pilot(m.runId, m.username, request);
+     if (closing) return;
+     if (m.pilot) m.execution.state = "verifying";
+     save(m);
+     // A successful block break can precede the inventory pickup by several ticks.
+     const deadline = Date.now() + 2000;
+     let observed = false,
+-      gain = 0;
++      confirmed = false;
+     do {
+       const frame = await scheduler.observeAgent(m.runId, m.username);
+       if (closing) return;
+@@ -197,23 +238,38 @@ export function registerPlanning(
+         .find((a) => a.username === m.username);
+       if (!agent) break;
+       if (observeMemory(m, frame, agent, m.episode, m.goal?.milestones ?? [])) {
+-        observed = m.known && m.map.dimension === place.dimension;
++        observed =
++          m.known &&
++          m.map.dimension === request.dimension &&
++          (frame.channels["self.inventory"]?.sampledAt ?? 0) > start;
+         if (observed) {
+-          gain = (m.inventory[s.item] ?? 0) - (before[s.item] ?? 0);
+-          if (gain > 0 || result.status !== "SUCCESS") break;
++          confirmed = verifyStep(m, s, before, origin, request, result);
++          if (confirmed || result.status !== "SUCCESS") break;
+         }
+       }
+       if (!m.watch || Date.now() >= deadline) break;
+       await new Promise((resolve) => setTimeout(resolve, 200));
+       if (closing) return;
+     } while (Date.now() < deadline);
+-    if (!observed) throw Error("Missing postcondition observation");
+     const verified =
++      observed &&
+       result.status !== "TIMEOUT" &&
+       result.status !== "INTERRUPTED" &&
+-      (result.status !== "SUCCESS" || gain > 0);
++      (result.status !== "SUCCESS" || confirmed);
++    if (!observed) event(m, "Missing postcondition observation");
+     const success = verified && result.status === "SUCCESS";
++    const progress = objectiveProgress(m, s, before, success);
++    if (success && m.operation === s.skill)
++      m.transferred = (m.transferred ?? 0) + s.quantity;
+     const record: Experience = {
++      context,
++      goalInput,
++      observedAt,
++      goalLabel: goalLabel(s),
++      memoryInput:
++        m.model && m.embedding
++          ? { model: m.model, features: m.embedding }
++          : undefined,
+       id,
+       at: m.at,
+       episode: m.episode,
+@@ -223,7 +279,7 @@ export function registerPlanning(
+       item: s.item,
+       target: s.target,
+       result,
+-      progress: Number(success),
++      progress,
+       before,
+       after: m.inventory,
+       health,
+@@ -234,7 +290,12 @@ export function registerPlanning(
+       map,
+       source: m.runId,
+       checkpoint: m.model,
+-      utility: Math.max(0, Number(success) - result.duration_ms / 120000),
++      utility: Math.max(
++        0,
++        progress -
++          result.duration_ms / 120000 -
++          Math.max(0, (health ?? 20) - (m.health ?? health ?? 20)) / 20,
++      ),
+       healthDelta:
+         health !== undefined && m.health !== undefined
+           ? m.health - health
+@@ -250,7 +311,7 @@ export function registerPlanning(
+       m,
+       verified
+         ? result.status + " · " + (result.reason ?? s.item)
+-        : "Unconfirmed collection · reobserve",
++        : "Unconfirmed action · reobserve",
+     );
+     if (!verified || m.failures[key] >= m.retries) {
+       m.pilot = false;
+@@ -263,6 +324,9 @@ export function registerPlanning(
+     )
+       m.execution.state = "replanning";
+     delete m.learned;
++    delete m.recommendation;
++    delete m.goalScores;
++    delete m.goalEstimate;
+     delete m.embedding;
+     delete m.retrieved;
+     lastPrediction.delete(m.id);
+@@ -337,60 +401,36 @@ export function registerPlanning(
+         m.history.push(features(m, first));
+         m.history = m.history.slice(-128);
+       }
+-      if (m.pilot) {
+-        if (
+-          !run.spec.preview ||
+-          run.spec.backend !== "mineflayer" ||
+-          !first ||
+-          first.blocked ||
+-          first.prediction.risk > 0.75
+-        ) {
+-          m.pilot = false;
+-          event(m, "Pilot stopped at plan boundary");
+-        } else await attempt(m, first);
+-      } else if (Date.now() - (lastPrediction.get(m.id) ?? 0) > 5000) {
++      const goalInput =
++        m.known &&
++        m.goal &&
++        (Object.hasOwn(milestones, m.objective) ||
++          m.objective === "survival_complete")
++          ? progressionInput(
++              frame,
++              agent,
++              m.objective,
++              m.goal,
++              recentOutcomes(m, history),
++            )
++          : undefined;
++      if (m.pilot || Date.now() - (lastPrediction.get(m.id) ?? 0) > 5000) {
+         lastPrediction.set(m.id, Date.now());
+-        if (
+-          m.goalModel &&
+-          m.goal &&
+-          m.known &&
+-          (Object.hasOwn(milestones, m.objective) ||
+-            m.objective === "survival_complete")
+-        ) {
+-          const example = progressionInput(
+-            frame,
+-            agent,
+-            m.objective,
+-            m.goal,
+-            [],
+-          );
+-          m.recommendation =
+-            (
+-              await goals.predict(m.goalModel, {
+-                example: {
+-                  ...example,
+-                  memory:
+-                    m.model && m.embedding
+-                      ? { model: m.model, features: m.embedding }
+-                      : undefined,
+-                },
+-              })
+-            ).goal ?? undefined;
+-        }
+         if (m.model && first && !closing && m.watch) {
+           const memories = compare(m, history);
+           const steps = [
+             ...new Map(
+               m.plans
+-                .flatMap((p) => p.steps.slice(0, 5))
+-                .map((s) => [failureKey(s), s]),
++                .flatMap((p) => projectedInputs(m, p.steps))
++                .map((row) => [row.key, row] as const),
+             ).values(),
+           ];
+           const values = (await jobs.predict(
+             m.model,
+-            steps.map((s) => ({
++            steps.map(({ s, x, context }) => ({
+               item: s.item,
+-              features: features(m, s),
++              features: x,
++              context,
+               sequence: m.history.slice(-8),
+               map: local(m),
+               memories: memories.map((v) => v.e.features),
+@@ -403,10 +443,10 @@ export function registerPlanning(
+           if (closing || !m.watch) return;
+           m.embedding = values[0].embedding;
+           m.learned = Object.fromEntries(
+-            steps.map((s, i) => {
++            steps.map(({ s, key }, i) => {
+               const { embedding, similarity, ...value } = values[i];
+               return [
+-                failureKey(s),
++                key,
+                 {
+                   ...s.prediction,
+                   ...value,
+@@ -426,8 +466,91 @@ export function registerPlanning(
+             }))
+             .sort((a, b) => b.score - a.score)
+             .map((v) => v.id);
++        }
++        delete m.recommendation;
++        delete m.goalEstimate;
++        delete m.goalScores;
++        if (m.goalModel && goalInput && m.watch && !closing) {
++          const decision = await goals.predict(m.goalModel, {
++            example: {
++              ...goalInput,
++              memory:
++                m.model && m.embedding
++                  ? { model: m.model, features: m.embedding }
++                  : undefined,
++            },
++          });
++          if (closing || !m.watch) return;
++          m.recommendation = decision.goal ?? undefined;
++          m.goalScores = decision.probabilities;
++          if (
++            decision.feasibility !== undefined &&
++            decision.expected_progress !== undefined
++          )
++            m.goalEstimate = {
++              feasibility: decision.feasibility,
++              progress: decision.expected_progress,
++            };
++        }
++        refresh(m);
++      }
++      if (m.pilot && m.watch && !closing) {
++        if (Date.now() - m.at > 1000) {
++          const before = JSON.stringify([
++            m.inventory,
++            m.health,
++            m.food,
++            m.map.dimension,
++            m.map.position,
++          ]);
++          const fresh = await scheduler.observeAgent(m.runId, m.username);
++          if (closing || !m.watch || !m.pilot) return;
++          if (
++            !observeMemory(
++              m,
++              fresh,
++              agent,
++              episode,
++              m.goal?.milestones ?? [],
++            ) ||
++            !m.known ||
++            JSON.stringify([
++              m.inventory,
++              m.health,
++              m.food,
++              m.map.dimension,
++              m.map.position,
++            ]) !== before
++          ) {
++            delete m.learned;
++            delete m.embedding;
++            delete m.recommendation;
++            delete m.goalEstimate;
++            refresh(m);
++            save(m);
++            return;
++          }
+           refresh(m);
+         }
++        const selected = choosePreview(
++          m,
++          m.selector ? selectors.get(m.selector) : undefined,
++          local(m),
++          Date.now(),
++        );
++        if (
++          !previewAllowed(run.spec) ||
++          !selected ||
++          store.getRun(m.runId)?.episode !== run.episode
++        ) {
++          m.pilot = false;
++          m.execution.state = "paused";
++          event(m, "Pilot stopped at plan boundary or stale observation");
++        } else {
++          if (selected !== m.plans[0])
++            event(m, "Arbitration selected plan " + selected.id);
++          await attempt(m, selected.steps[0], goalInput, frame.at);
++        }
+       }
+       if (!closing) save(m);
+     } catch (err) {
+@@ -455,6 +578,18 @@ export function registerPlanning(
+       .memorySessions()
+       .map((m) => ({ ...m, watch: active.has(String(m.id)) })),
+     jobs: jobs.snapshot().jobs,
++    selectors: store
++      .curriculumRecords<{
++        id: string;
++        status: string;
++        kind?: string;
++        hash?: string;
++      }>("selector")
++      .filter(
++        (j) =>
++          j.kind === "skill-selector" && j.status === "completed" && j.hash,
++      )
++      .map((j) => j.id),
+   }));
+   app.post("/planning/watch", async (req) => {
+     const p = settings
+@@ -490,6 +625,9 @@ export function registerPlanning(
+       run.world.generationId,
+       profile,
+     );
++    await loadSelector(p.selector);
++    if (p.operation && !p.objective.startsWith("item:"))
++      throw Error("Storage operations need an item objective");
+     if (p.link) {
+       const old = get(p.link),
+         prior = store.getRun(old.runId);
+@@ -578,6 +716,16 @@ export function registerPlanning(
+         if (!l) throw Error("Unknown location");
+         l.label = body.label || undefined;
+       } else if (body.action === "plan") {
++        if (body.operation && !body.objective.startsWith("item:"))
++          throw Error("Storage operations need an item objective");
++        await loadSelector(body.selector);
++        if (busy.has(m.id)) throw Error("Observation in progress");
++        m.previewMode = body.previewMode;
++        m.selector = body.selector;
++        m.operation = body.operation;
++        delete m.transferred;
++        delete m.goalEstimate;
++        delete m.goalScores;
+         m.objective = body.objective;
+         m.amount = body.amount;
+         m.retries = body.retries;
+@@ -594,17 +742,21 @@ export function registerPlanning(
+       } else {
+         const run = store.getRun(m.runId);
+         if (
++          m.pilot ||
+           !active.has(m.id) ||
+           run?.status !== "running" ||
+-          !run.spec.preview ||
+-          run.spec.backend !== "mineflayer" ||
+-          m.plans[0]?.steps[0]?.skill !== "MINE" ||
+-          m.plans[0].steps[0].blocked ||
+-          m.plans[0].steps[0].prediction.risk > 0.75
++          !previewAllowed(run.spec) ||
++          !choosePreview(
++            m,
++            m.selector ? selectors.get(m.selector) : undefined,
++            local(m),
++            Date.now(),
++          )
+         )
+           throw Error(
+-            "Pilot requires a supported mining step on a Mineflayer preview",
++            "Pilot requires a fresh, supported step in an idle Mineflayer preview",
+           );
++        m.pilotSteps = 0;
+         m.execution.state = "ready";
+         m.pilot = true;
+       }
+@@ -624,6 +776,8 @@ export function registerPlanning(
+             if (
+               !run?.world ||
+               run.spec.component === "evaluation" ||
++              run.spec.simulation ||
++              !["skill", "interaction"].includes(run.spec.stage) ||
+               run.status !== "completed" ||
+               !existsSync(join(artifacts, id, "skill-results.jsonl"))
+             )
+diff --git a/apps/control/src/preview-planning.ts b/apps/control/src/preview-planning.ts
+new file mode 100644
+index 0000000..0cea745
+--- /dev/null
++++ b/apps/control/src/preview-planning.ts
+@@ -0,0 +1,257 @@
++import type {
++  AgentMemory,
++  PlanStep,
++  Experience,
++  Point,
++} from "../../../packages/core/src/planning.js";
++import type { PreviewRequest } from "../../../packages/core/src/preview.js";
++import type { SkillResult } from "../../../packages/core/src/interaction.js";
++import {
++  classifySkill,
++  encodeSkillState,
++  type SelectorModel,
++} from "../../../packages/core/src/skill-selector.js";
++import type { NetworkId } from "../../../packages/core/src/phase3.js";
++import { distance, nearbyRisk } from "./spatial-memory.js";
++import { goalLabel, milestones } from "./planner.js";
++
++export function recentOutcomes(m: AgentMemory, history: Experience[]) {
++  const grouped = new Map<
++    string,
++    { goal: string; failures: number; succeeded: boolean; at: number }
++  >();
++  for (const e of [...history].sort((a, b) => a.at - b.at)) {
++    if (
++      !e.verified ||
++      e.source !== m.runId ||
++      e.episode !== m.episode ||
++      e.objective !== m.objective ||
++      m.at - e.at > 30000 ||
++      e.at > m.at
++    )
++      continue;
++    const goal = e.goalLabel ?? goalLabel(e);
++    if (!goal) continue;
++    const succeeded = e.result.status === "SUCCESS";
++    grouped.set(goal, {
++      goal,
++      succeeded,
++      at: e.at,
++      failures: succeeded ? 0 : 1 + (grouped.get(goal)?.failures ?? 0),
++    });
++  }
++  return [...grouped.values()];
++}
++export function requestFor(
++  m: AgentMemory,
++  s: PlanStep,
++  now: number,
++): PreviewRequest | undefined {
++  const { position, dimension } = m.map;
++  if (
++    !m.known ||
++    !position ||
++    !dimension ||
++    now - m.at > 1500 ||
++    s.blocked ||
++    s.prediction.risk > 0.75 ||
++    !Number.isFinite(s.prediction.risk)
++  )
++    return;
++  if (m.previewMode !== "skills" && s.skill !== "MINE") return;
++  if (
++    ![
++      "MINE",
++      "CRAFT",
++      "PLACE",
++      "TRAVEL",
++      "EXPLORE",
++      "OPEN",
++      "RETRIEVE",
++      "STORE",
++      "SMELT",
++      "INSPECT",
++    ].includes(s.skill)
++  )
++    return;
++  const place = m.map.locations.find((l) => l.id === s.target);
++  if (s.target && !place) return;
++  const waypoint =
++    s.skill === "TRAVEL"
++      ? s.waypoints?.find((p) => distance(position, p) > 1.25)
++      : undefined;
++  const destination =
++    s.skill === "EXPLORE"
++      ? m.map.frontiers.find((p) => nearbyRisk(m, p) <= 0.75)
++      : (waypoint ?? place);
++  const moving = s.skill === "TRAVEL" || s.skill === "EXPLORE";
++  if (
++    (!destination &&
++      s.skill !== "PLACE" &&
++      !(s.skill === "CRAFT" && !s.station)) ||
++    (place &&
++      (place.depleted ||
++        dimension !== place.dimension ||
++        (!moving && now - place.at > 1500))) ||
++    (destination &&
++      (nearbyRisk(m, destination) > 0.75 ||
++        (!moving && distance(position, destination) > 4.4))) ||
++    (s.skill === "MINE" && !place?.block) ||
++    Object.entries(s.needs).some(([k, n]) => (m.inventory[k] ?? 0) < n)
++  )
++    return;
++  const point = destination && {
++    x: destination.x,
++    y: destination.y,
++    z: destination.z,
++  };
++  return {
++    skill: s.skill as PreviewRequest["skill"],
++    dimension,
++    until: m.at + 1500,
++    needs: s.needs,
++    station: s.station,
++    target: {
++      position: point,
++      item: s.item,
++      block: moving ? undefined : place?.block,
++      recipe: s.skill === "CRAFT" ? s.item : undefined,
++    },
++    parameters: { quantity: s.quantity },
++  };
++}
++export function verifyStep(
++  m: AgentMemory,
++  s: PlanStep,
++  before: Record<string, number>,
++  origin: Point,
++  request: PreviewRequest,
++  result: SkillResult,
++) {
++  const delta = (m.inventory[s.item] ?? 0) - (before[s.item] ?? 0);
++  switch (s.skill) {
++    case "TRAVEL":
++    case "EXPLORE": {
++      const to = request.target.position;
++      return (
++        !!to &&
++        !!m.map.position &&
++        distance(m.map.position, to) + 0.1 < distance(origin, to)
++      );
++    }
++    case "PLACE":
++      return delta <= -1 && !!result.state_delta.targetPlaced;
++    case "STORE":
++      return delta <= -s.quantity;
++    case "RETRIEVE":
++      return delta >= s.quantity;
++    case "OPEN":
++    case "INSPECT":
++      return m.map.locations.some(
++        (l) => l.id === s.target && !l.depleted && l.at > request.until! - 1500,
++      );
++    case "SMELT":
++      return delta >= Math.min(8, s.quantity);
++    case "MINE":
++    case "CRAFT":
++      return delta > 0;
++    default:
++      return false;
++  }
++}
++export function objectiveProgress(
++  m: AgentMemory,
++  s: PlanStep,
++  before: Record<string, number>,
++  success: boolean,
++) {
++  if (!success) return 0;
++  if (m.objective === "return_waypoint")
++    return m.map.position &&
++      m.map.locations.some(
++        (l) =>
++          l.label &&
++          l.dimension === m.map.dimension &&
++          distance(m.map.position!, l) <= 1,
++      )
++      ? 1
++      : 0;
++  const required = milestones[m.objective]?.requires ?? {
++    [m.objective.replace(/^item:/, "")]: m.amount,
++  };
++  if (m.operation === "STORE" || m.operation === "RETRIEVE")
++    return s.skill === m.operation ? Math.min(1, s.quantity / m.amount) : 0;
++  const cover = (inv: Record<string, number>) =>
++    Object.entries(required).reduce(
++      (sum, [k, n]) => sum + Math.min(1, (inv[k] ?? 0) / n),
++      0,
++    ) / Math.max(1, Object.keys(required).length);
++  const gain = Math.max(0, cover(m.inventory) - cover(before));
++  return gain || Math.min(0.5, 1 / Math.max(1, m.plans[0]?.steps.length ?? 1));
++}
++
++const controller: Record<string, NetworkId> = {
++  MINE: "3C.1",
++  PLACE: "3F.1",
++  TRAVEL: "3B.1",
++  EXPLORE: "3B.1",
++  CRAFT: "3E.1",
++  OPEN: "3G.1",
++  STORE: "3G.1",
++  RETRIEVE: "3G.1",
++  SMELT: "3G.1",
++  INSPECT: "3C.1",
++};
++// Arbitration chooses only between feasible first steps of equal readiness.
++export function choosePreview(
++  m: AgentMemory,
++  model: SelectorModel | undefined,
++  map: number[],
++  now: number,
++) {
++  const best = m.plans[0];
++  if (!best || best.status === "completed" || best.status === "blocked") return;
++  const options = m.plans.filter(
++    (p) => p.status === best.status && requestFor(m, p.steps[0], now),
++  );
++  const plan = options[0];
++  if (!plan || !model) return plan;
++  const step = plan.steps[0];
++  const target = m.map.locations.find((l) => l.id === step.target);
++  const state = encodeSkillState(
++    {
++      objective:
++        m.operation === "STORE"
++          ? "storage"
++          : m.operation === "RETRIEVE"
++            ? "supplies"
++            : m.objective
++                .replace(/^item:/, "")
++                .replace(/^oak_log$/, "wood")
++                .replace(/^oak_planks$/, "planks"),
++      health: m.health ?? 20,
++      food: m.food ?? 20,
++      air: 20,
++      burning: false,
++      threat: !!m.map.position && nearbyRisk(m, m.map.position) > 0.5,
++      progress: step.prediction.progress,
++      inventory: m.inventory,
++      locations: m.map.locations.length,
++      goals: m.goalScores,
++      memory: m.embedding,
++      localMap: map,
++      distance:
++        target && m.map.position ? distance(m.map.position, target) : undefined,
++      recentPlans: m.history.slice(-8),
++      forecast: step.prediction,
++      proposed: plan.steps.slice(0, 5).map((s) => s.skill + " " + s.item),
++    },
++    model.schema,
++  );
++  const choice = classifySkill(
++    model,
++    state,
++    options.map((p) => controller[p.steps[0].skill]),
++  );
++  return options.find((p) => controller[p.steps[0].skill] === choice.selected);
++}
+diff --git a/apps/control/src/scheduler.ts b/apps/control/src/scheduler.ts
+index 5a2488e..47a5a5e 100644
+--- a/apps/control/src/scheduler.ts
++++ b/apps/control/src/scheduler.ts
+@@ -30,14 +30,15 @@ import { initialPlayback, changePlayback } from "./playback.js";
+ import { DEFAULT_AGENT_SETUP } from "@mlcraft/core";
+ import { arenaSpawn } from "../../../packages/core/src/arenas.js";
+ import { agentSetupSchema } from "./agent-setup.js";
++import {previewAllowed,type PreviewRequest} from "../../../packages/core/src/preview.js";
+ export class Scheduler {
+  private pilotCalls=new Map<string,{run:string;finish:(m:Extract<WorkerMessage,{type:"pilot-result"}>)=>void}>();
+- pilot(id:string,username:string,pilot:import("../../../packages/core/src/interaction.js").SkillRequest){
++ pilot(id:string,username:string,pilot:PreviewRequest){
+    const child=this.workers.get(id),run=this.store.getRun(id);
+-   if(!child?.connected||run?.status!=="running"||!run.spec.preview||run.spec.backend!=="mineflayer"||this.pilotCalls.size)throw Error("Preview unavailable or pilot busy");
++   if(!child?.connected||run?.status!=="running"||!previewAllowed(run.spec)||this.pilotCalls.size)throw Error("Preview unavailable or pilot busy");
+    const requestId=randomUUID();
+    return new Promise<import("../../../packages/core/src/interaction.js").SkillResult>((accept,reject)=>{
+-     const timer=setTimeout(()=>{this.pilotCalls.delete(requestId);reject(Error("Pilot outcome unconfirmed"))},30000);
++     const timer=setTimeout(()=>{this.pilotCalls.delete(requestId);reject(Error("Pilot outcome unconfirmed"))},pilot.skill==="SMELT"?105000:30000);
+      this.pilotCalls.set(requestId,{run:id,finish:m=>{
+        clearTimeout(timer);this.pilotCalls.delete(requestId);
+        if(m.result)accept(m.result);else reject(Error(m.error||"Pilot unavailable"));
+diff --git a/apps/control/src/spatial-memory.ts b/apps/control/src/spatial-memory.ts
+index 8faa8be..51f073e 100644
+--- a/apps/control/src/spatial-memory.ts
++++ b/apps/control/src/spatial-memory.ts
+@@ -105,6 +105,10 @@ export function observeMemory(
+   if (m.at && m.episode !== episode) {
+     delete m.goal;
+     delete m.recommendation;
++    delete m.goalEstimate;
++    delete m.goalScores;
++    delete m.transferred;
++    delete m.pilotSteps;
+     delete m.embedding;
+     delete m.learned;
+     delete m.retrieved;
+diff --git a/apps/control/src/worker.ts b/apps/control/src/worker.ts
+index 1a2317f..6c5b1ca 100644
+--- a/apps/control/src/worker.ts
++++ b/apps/control/src/worker.ts
+@@ -10,6 +10,7 @@ import { publishPhase3Checkpoint } from "./phase3-checkpoint.js";
+ import { stageSkillCommit, stageCombatCommit, finishCombatCommit } from "./combat-commit.js";
+ import {runArbitrated,readSelector} from "./arbitration-runner.js";
+ import {loadCombatSkill} from "../../../packages/agents/src/combat-neat.js";
++import {previewAllowed,type PreviewRequest} from "../../../packages/core/src/preview.js";
+ import {frozenInference} from "./curriculum-inference.js";
+ import {randomSurvival} from "./random-survival.js";
+ import {buildScenario,verifyDelta} from "../../../packages/core/src/curriculum-fixtures.js";
+@@ -301,7 +302,7 @@ process.on(
+   "message",
+   async (m: {
+     type: string;
+-    pilot?: import("../../../packages/core/src/interaction.js").SkillRequest;
++    pilot?: PreviewRequest;
+     username?: string;
+     frame?: CaptureFrame;
+     layer?: import("@mlcraft/core").TerrainLayer;
+@@ -314,13 +315,13 @@ process.on(
+   }) => {
+     if (m.type === "pilot-request") {
+       const member=members.find(a=>a.state.username===m.username);
+-      if(!spec.preview||!member?.env.executeSkill||!m.pilot||!["MINE","AIM"].includes(m.pilot.skill)||pilotBusy||stopping||paused||member.state.status!=="active"){
++      if(!previewAllowed(spec)||!member?.env.executePreview||!m.pilot||pilotBusy||stopping||paused||member.state.status!=="active"){
+         send({type:"pilot-result",requestId:m.requestId!,error:"Pilot requires an active, idle Mineflayer preview"});
+         return;
+       }
+       pilotBusy=true;
+       try {
+-        const result=await member.env.executeSkill(m.pilot);
++        const result=await member.env.executePreview(m.pilot);
+         send({type:"pilot-result",requestId:m.requestId!,result});
+       } catch(err){send({type:"pilot-result",requestId:m.requestId!,error:(err as Error).message})}
+       finally {pilotBusy=false}
+diff --git a/apps/dashboard/components/architecture-explorer.tsx b/apps/dashboard/components/architecture-explorer.tsx
+index e1ecc92..d612146 100644
+--- a/apps/dashboard/components/architecture-explorer.tsx
++++ b/apps/dashboard/components/architecture-explorer.tsx
+@@ -401,7 +401,7 @@ function ComponentDetails({
+             {stage.id === "phase0"
+               ? "Open preview"
+               : flow?.mode === "Automatic"
+-                ? "Open memory"
++                ? stage.phase<5?"Open planner":"Open memory"
+               : progress
+                 ? "Open training"
+                 : "View plan"}{" "}
+@@ -473,7 +473,7 @@ function ComponentDetails({
+               <div className={styles.memoryTrace}>
+                 {sources.length > 0 && (
+                   <>
+-                    <h4>Memory inputs</h4>
++                    <h4>Inputs from other stages</h4>
+                     <div>{sources.map(({ id }) => stageLink(id))}</div>
+                   </>
+                 )}
+@@ -488,7 +488,7 @@ function ComponentDetails({
+                     ))}
+                     <p>{flow.note}</p>
+                     <strong>
+-                      {flow.mode === "Automatic"
++                      {flow.mode === "Goal model" ? "Independent goal model" : flow.mode === "Automatic"
+                         ? "Automatic · No training required"
+                         : flow.mode === "Optional model"
+                           ? "Works without a checkpoint · Optional shared training"
+@@ -498,17 +498,6 @@ function ComponentDetails({
+                 )}
+               </div>
+             )}
+-            {isWorkspaceStage(stageId) && !flow && (
+-                <>
+-                  <h4>Goals &amp; Planning flow</h4>
+-                  <div className="arch-network">
+-                    <div>2 · Goal selection</div>
+-                    <div style={{fontWeight: stage.phase === 3 ? 750 : 400}}>3 · Outcome prediction · 2 × 256</div>
+-                    <div style={{fontWeight: stage.phase === 4 ? 750 : 400}}>4 · Search + ranking · 2 × 128</div>
+-                  </div>
+-                  <p>Planning works without a checkpoint. Select the shared model to compare predictions. The optional mining pilot runs in Mineflayer previews.</p>
+-                </>
+-            )}
+             {stageId === "phase1e" && <EncoderDiagram />}
+             {networkPath[stageId] && (
+               <>
+diff --git a/apps/dashboard/components/architecture-map.tsx b/apps/dashboard/components/architecture-map.tsx
+index eb7987a..c209788 100644
+--- a/apps/dashboard/components/architecture-map.tsx
++++ b/apps/dashboard/components/architecture-map.tsx
+@@ -351,6 +351,15 @@ function PhasePanel({
+         {section.name}
+         <span>{section.label}</span>
+       </h2>
++      {!memory && (
++        <div className={styles.memoryGuide}>
++          <details>
++            <summary>How goals become actions</summary>
++            <p>Choose one of five goal models. The planner expands the objective, compares predicted outcomes and passes ranked steps to skill arbitration.</p>
++            <p>Verified results update Memory and guide replanning. Predictions and learned ranking share a checkpoint with Memory. Select a result arrow to trace it.</p>
++          </details>
++        </div>
++      )}
+       {memory && (
+         <div className={styles.memoryGuide}>
+           <p>Expand a phase and select a result arrow to see where the data goes.</p>
+diff --git a/apps/dashboard/components/planning-workspace.tsx b/apps/dashboard/components/planning-workspace.tsx
+index 607dc74..eae4a8c 100644
+--- a/apps/dashboard/components/planning-workspace.tsx
++++ b/apps/dashboard/components/planning-workspace.tsx
+@@ -34,12 +34,23 @@ type Snapshot = AgentMemory & {
+     duration: number;
+   }[];
+ };
++type DatasetReadiness = Record<
++  string,
++  {
++    worlds: number;
++    bothClasses: boolean;
++    outcomes: Record<string, number>;
++    missingSkills: string[];
++    missingLabels: string[];
++  }
++>;
+ type Index = {
+   sessions: Pick<
+     Snapshot,
+     "id" | "username" | "world" | "runId" | "objective" | "watch" | "at"
+   >[];
+   jobs: Job[];
++  selectors?: string[];
+ };
+ const endpoint = "/api/control/planning";
+ const percent = (n: number) => Math.round(n * 100) + "%";
+@@ -356,19 +367,26 @@ function Plans({ m, action }: { m: Snapshot; action: Action }) {
+           disabled={
+             !m.watch ||
+             m.pilot ||
+-            m.plans[0]?.steps[0]?.skill !== "MINE" ||
++            !m.plans[0]?.steps[0] ||
++            (m.previewMode !== "skills" &&
++              m.plans[0]?.steps[0]?.skill !== "MINE") ||
+             !!m.plans[0]?.steps[0]?.blocked
+           }
+           onClick={() => action("start")}
+         >
+-          Start mining pilot
++          {m.previewMode === "skills"
++            ? "Start skill preview"
++            : "Start mining pilot"}
+         </button>
+         <button onClick={() => action("pause")}>Pause pilot</button>
+         <button onClick={() => action("stop")}>Stop pilot</button>
+       </div>
+       <p>
+-        The pilot can break observed blocks in a Mineflayer preview. Pause and
+-        stop prevent the next dispatch. An in-flight action may finish.
++        {m.previewMode === "skills"
++          ? "This preview may move, mine, place workstations, use containers, craft and smelt for up to 32 steps."
++          : "The mining pilot can break observed blocks in a Mineflayer preview."}{" "}
++        Pause and stop prevent the next dispatch. An in-flight action may
++        finish.
+       </p>
+       {m.plans.map((plan, i) => (
+         <details key={plan.id} open={i === 0}>
+@@ -380,7 +398,10 @@ function Plans({ m, action }: { m: Snapshot; action: Action }) {
+           <p>
+             Simulation · {plan.simulation.steps} steps ·{" "}
+             {plan.simulation.duration.toFixed(1)} s ·{" "}
+-            {percent(plan.simulation.success)} success · {plan.simulation.stop}
++            {percent(plan.simulation.success)} success ·{" "}
++            {percent(plan.simulation.risk)} risk ·{" "}
++            {percent(plan.simulation.uncertainty)} uncertainty ·{" "}
++            {plan.simulation.stop}
+           </p>
+           {plan.steps.length > 0 && (
+             <DependencyTree steps={plan.steps} objective={plan.objective} />
+@@ -595,6 +616,9 @@ export function PlanningWorkspace({
+     [busy, wait] = useState(false);
+   const [objective, goal] = useState("stone-pick"),
+     [amount, quantity] = useState(1),
++    [previewMode, preview] = useState("mining"),
++    [selector, selectModel] = useState(""),
++    [operation, transfer] = useState(""),
+     [link, source] = useState(""),
+     [model, choose] = useState(""),
+     [goalModel, network] = useState(""),
+@@ -612,6 +636,21 @@ export function PlanningWorkspace({
+     [report, inspect] = useState(""),
+     [sessions, samples] = useState<string[]>([]),
+     [runIds, imports] = useState<string[]>([]);
++  const [readiness, showReadiness] = useState<DatasetReadiness>();
++  useEffect(() => {
++    let live = true;
++    if (!dataset || !online) return;
++    void read("/" + dataset + "/artifacts/dataset.json")
++      .then((v) => {
++        if (live) showReadiness(v.readiness);
++      })
++      .catch(() => {
++        if (live) warn("Cannot load dataset coverage");
++      });
++    return () => {
++      live = false;
++    };
++  }, [dataset, online]);
+   const available = agents.filter(
+     (a) =>
+       a.status === "active" &&
+@@ -672,8 +711,25 @@ export function PlanningWorkspace({
+       wait(false);
+     }
+   }
++  const worlds = new Set(
++    [
++      ...data.sessions
++        .filter((s) => sessions.includes(s.id))
++        .map((s) => s.world),
++      ...runs
++        .filter((r) => runIds.includes(r.id))
++        .map((r) => r.world?.generationId),
++    ].filter(Boolean),
++  ).size;
+   const config = {
+     objective,
++    previewMode: planning ? previewMode : "mining",
++    selector:
++      planning && previewMode === "skills" ? selector || undefined : undefined,
++    operation:
++      planning && objective.startsWith("item:")
++        ? operation || undefined
++        : undefined,
+     amount,
+     weights,
+     retries,
+@@ -725,6 +781,45 @@ export function PlanningWorkspace({
+                   onChange={(e) => goal(e.target.value)}
+                 />
+               </label>
++              <label>
++                Preview controls
++                <select
++                  value={previewMode}
++                  onChange={(e) => preview(e.target.value)}
++                >
++                  <option value="mining">Mining only</option>
++                  <option value="skills">Multiple skills</option>
++                </select>
++              </label>
++              {previewMode === "skills" && (
++                <label>
++                  Skill arbitration
++                  <select
++                    value={selector}
++                    onChange={(e) => selectModel(e.target.value)}
++                  >
++                    <option value="">Planner ranking</option>
++                    {data.selectors?.map((id) => (
++                      <option key={id} value={id}>
++                        Phase 7 · {short(id)}
++                      </option>
++                    ))}
++                  </select>
++                </label>
++              )}
++              {objective.startsWith("item:") && (
++                <label>
++                  Item objective
++                  <select
++                    value={operation}
++                    onChange={(e) => transfer(e.target.value)}
++                  >
++                    <option value="">Have in inventory</option>
++                    <option value="STORE">Store in a container</option>
++                    <option value="RETRIEVE">Retrieve from a container</option>
++                  </select>
++                </label>
++              )}
+               <datalist id="objectives">
+                 {[
+                   "survival_complete",
+@@ -844,7 +939,9 @@ export function PlanningWorkspace({
+             }}
+           >
+             {m && !data.sessions.some((s) => s.id === m.id) && (
+-              <option value={m.id}>{m.username} · {short(m.id)}</option>
++              <option value={m.id}>
++                {m.username} · {short(m.id)}
++              </option>
+             )}
+             {data.sessions.map((s) => (
+               <option key={s.id} value={s.id}>
+@@ -952,7 +1049,9 @@ export function PlanningWorkspace({
+           <>
+             <p>
+               Choose verified sessions or completed interaction runs from four
+-              or more world generations.
++              or more world generations. Selected {worlds} of 4 required worlds.
++              Each must contain usable outcomes. Check the dataset report for
++              skill coverage, missing labels, successes and failures.
+             </p>
+             <div className={styles.form}>
+               <select
+@@ -964,9 +1063,11 @@ export function PlanningWorkspace({
+                 }
+               >
+                 {m && !data.sessions.some((s) => s.id === m.id) && (
+-              <option value={m.id}>{m.username} · {short(m.id)}</option>
+-            )}
+-            {data.sessions.map((s) => (
++                  <option value={m.id}>
++                    {m.username} · {short(m.id)}
++                  </option>
++                )}
++                {data.sessions.map((s) => (
+                   <option key={s.id} value={s.id}>
+                     {s.username} · world {short(s.world)}
+                   </option>
+@@ -984,6 +1085,8 @@ export function PlanningWorkspace({
+                   .filter(
+                     (r) =>
+                       r.status === "completed" &&
++                      r.spec.component !== "evaluation" &&
++                      !r.spec.simulation &&
+                       ["skill", "interaction"].includes(r.spec.stage),
+                   )
+                   .map((r) => (
+@@ -996,7 +1099,7 @@ export function PlanningWorkspace({
+           </>
+         )}
+         <button
+-          disabled={!online || busy}
++          disabled={!online || busy || (mode !== "synthetic" && worlds < 4)}
+           onClick={() =>
+             submit("/datasets", {
+               mode,
+@@ -1015,7 +1118,10 @@ export function PlanningWorkspace({
+             Training set
+             <select
+               value={dataset}
+-              onChange={(e) => datasetFor(e.target.value)}
++              onChange={(e) => {
++                showReadiness(undefined);
++                datasetFor(e.target.value);
++              }}
+             >
+               <option value="">Choose dataset</option>
+               {datasets.map((j) => (
+@@ -1049,6 +1155,36 @@ export function PlanningWorkspace({
+             </select>
+           </label>
+         </div>
++        {readiness && (
++          <details open>
++            <summary>Recorded data coverage</summary>
++            {Object.entries(readiness).map(([split, r]) => (
++              <p key={split}>
++                <strong>{split}</strong> · {r.worlds} worlds ·{" "}
++                {Object.entries(r.outcomes)
++                  .map(([key, n]) => n + " " + key.toLowerCase())
++                  .join(" · ")}
++                {r.worlds === 0
++                  ? "Synthetic examples only"
++                  : !r.bothClasses
++                    ? " · Missing successes or failures"
++                    : ""}
++                {r.missingSkills.length > 0 && (
++                  <>
++                    <br />
++                    Missing skills · {r.missingSkills.join(", ")}
++                  </>
++                )}
++                {r.missingLabels.length > 0 && (
++                  <>
++                    <br />
++                    Missing labels · {r.missingLabels.join(", ")}
++                  </>
++                )}
++              </p>
++            ))}
++          </details>
++        )}
+         <button
+           disabled={!dataset || busy || !online}
+           onClick={() =>
+diff --git a/apps/dashboard/lib/memory-flow.ts b/apps/dashboard/lib/memory-flow.ts
+index 56b2cd1..80629b0 100644
+--- a/apps/dashboard/lib/memory-flow.ts
++++ b/apps/dashboard/lib/memory-flow.ts
+@@ -3,7 +3,7 @@ import { trainingStages, type TrainingStageId } from "./training-stages";
+ 
+ type MemoryId = Extract<MemoryStage, `phase${5 | 6}${string}`>;
+ type Flow = {
+-  mode: "Automatic" | "Optional model" | "Shared model";
++  mode: "Goal model" | "Automatic" | "Optional model" | "Shared model";
+   inputs: string;
+   outputs: string;
+   evaluation: string;
+@@ -59,8 +59,8 @@ const flows: Record<MemoryId, Flow> = {
+     outputs: "Up to four nearby exploration targets ranked by score.",
+     evaluation:
+       "Compare the selected boundary with safer unexplored alternatives.",
+-    uses: [],
+-    note: "The map displays these scores. Random survival simulation can use the top frontier when a step lacks a target. The live planner does not use this ranking to drive exploration.",
++    uses: [{ result: "Exploration targets", targets: ["phase8d"] }],
++    note: "The optional skill preview can approach a low-risk frontier when no source is known. Each movement is followed by a new observation.",
+   },
+   phase5e: {
+     mode: "Automatic",
+@@ -156,8 +156,110 @@ const flows: Record<MemoryId, Flow> = {
+   },
+ };
+ 
++const planning: Partial<Record<TrainingStageId, Flow>> = {};
++function connect(
++  id: TrainingStageId,
++  mode: Flow["mode"],
++  result: string,
++  targets: TrainingStageId[],
++  note: string,
++) {
++  const stage = trainingStages.find((s) => s.id === id)!;
++  planning[id] = {
++    mode,
++    inputs: stage.inputs,
++    outputs: stage.outputs,
++    evaluation: stage.evaluation,
++    uses: [{ result, targets }],
++    note,
++  };
++}
++for (const id of [
++  "phase1a",
++  "phase1c",
++  "phase1d",
++  "phase1e",
++  "phase1f",
++] as const)
++  connect(
++    id,
++    "Goal model",
++    "Goal scores",
++    ["phase8c", "phase4b"],
++    "Choose one Phase 2 model. The planner compares its recommendation with each proposed action. Skill selection can use the goal probabilities.",
++  );
++for (const [id, label] of [
++  ["phase7a", "State changes"],
++  ["phase7b", "Feasibility"],
++  ["phase7c", "Duration"],
++  ["phase7d", "Risk"],
++  ["phase7e", "Progress"],
++] as const)
++  connect(
++    id,
++    "Optional model",
++    label,
++    ["phase7f", "phase8c"],
++    "Forecasts use previous verified attempts when a shared checkpoint or a trained output is unavailable.",
++  );
++connect(
++  "phase7f",
++  "Automatic",
++  "Simulated outcomes",
++  ["phase8c"],
++  "Roll forward up to five supported steps. Risk, uncertainty and missing prerequisites can stop the simulation early.",
++);
++connect(
++  "phase8a",
++  "Automatic",
++  "Requirements",
++  ["phase8b"],
++  "Expand the requested quantity into resources, tools and workstations.",
++);
++connect(
++  "phase8b",
++  "Automatic",
++  "Candidate steps",
++  outcomes,
++  "Compare up to eight alternatives. Each proposed step receives a forecast.",
++);
++connect(
++  "phase8c",
++  "Automatic",
++  "Ranked steps",
++  ["phase4b", "phase8d"],
++  "Rank executable plans first. An optional selector can choose between supported first steps.",
++);
++connect(
++  "phase8d",
++  "Automatic",
++  "Observed results",
++  ["phase6b", "phase8e", "phase8g"],
++  "Only an explicitly started preview can dispatch actions. Recheck the outcome before recording progress.",
++);
++connect(
++  "phase8e",
++  "Automatic",
++  "Revised constraints",
++  ["phase8b"],
++  "Retry eligible targets and stop for fresh observations after an uncertain outcome.",
++);
++connect(
++  "phase8f",
++  "Shared model",
++  "Learned utility",
++  ["phase8c"],
++  "A trained utility head can adjust the deterministic score when labelled examples are available.",
++);
++connect(
++  "phase8g",
++  "Automatic",
++  "Next milestone",
++  ["phase8a"],
++  "Use observed milestone evidence to skip completed objectives. Some milestones still require unsupported actions.",
++);
+ export function memoryFlow(id: TrainingStageId): Flow | undefined {
+-  return Object.hasOwn(flows, id) ? flows[id as MemoryId] : undefined;
++  return Object.hasOwn(flows, id) ? flows[id as MemoryId] : planning[id];
+ }
+ 
+ export function memorySources(id: TrainingStageId) {
+diff --git a/docs/memory-planning.md b/docs/memory-planning.md
+index a2ca2cb..14ab4b4 100644
+--- a/docs/memory-planning.md
++++ b/docs/memory-planning.md
+@@ -19,21 +19,27 @@ Phases 3–6 use the same observer, sessions and optional shared checkpoint. The
+ 
+ ### Preview controls
+ 
+-**Start mining pilot** permits real block changes in an active Mineflayer preview. The pilot only dispatches supported mining steps with fresh evidence in the current dimension. It stops for high risk, missing observations, unsupported actions, exhausted retries or an unconfirmed result. A successful break requires a subsequent inventory gain. The service allows two seconds for delayed pickup. Pause and stop prevent subsequent dispatches. An accepted action can finish.
++The default **Mining only** pilot runs only after you start it in a Mineflayer environment preview. Observing or generating a plan never dispatches an action. Training, evaluation, simulation and Fabric workers reject preview requests.
+ 
+-Travel, crafting, storage, smelting and long-horizon milestones are recommendations. Their controllers remain blocked. A complete dependency list does not demonstrate autonomous survival. No pilot starts automatically on service restart.
++Choose **Multiple skills**, then **Generate / replan**, to opt into broader preview controls. Check the plan before selecting **Start skill preview**. A pilot can change blocks, move the player, craft, transfer inventory and use a furnace. It attempts at most 32 steps per start. Pause and stop prevent the next dispatch. An accepted action may finish. Restarting the service leaves pilots off.
++
++- Movement follows observed waypoints or approaches a frontier by one level, clear, supported cell at a time. Climbing, swimming, jumping and obstacle detours can require a different controller.
++- For an item objective, choose whether to obtain, store or retrieve the requested amount. Transfers use the nearest eligible observed container. A quantity already carried cannot prove a transfer. Make sure the preview world and the container contents can be changed.
++- The preview can place a crafting table or furnace, craft one batch and smelt up to eight iron ingots per action. It rejects a furnace that already contains items. An interruption can leave items in the furnace. Inspect the world before resuming.
++- Optional Phase 7 arbitration selects between feasible first steps of equally ready plans. It uses the trained selector with deterministic Mineflayer actions. Milestone actions without a controller remain blocked.
++- Check fresh inventory changes, movement and placement evidence after dispatch. Missing evidence stops the pilot. Verified outcomes inform goal recovery and update episodic memory. The next step receives fresh forecasts.
+ 
+ ## Data and isolation
+ 
+ - Phase 5 keeps a sparse 33 × 17 × 33 local map. Missing blocks remain unknown. Distinct locations are scoped to a dimension. The graph records observed directed movement. Routes and frontier scores are suggestions, with no guarantee of traversability.
+ - Phase 6 keeps 128 working events, 4,096 locations, 8,192 edges and up to 10,000 attempts per session. SQLite stores snapshots, episodes and aggregate outcomes. Rare outcomes, deaths and verified progress receive higher retention priority. Pilot attempts are also written to `planner-experiences.jsonl` in the run directory.
+ - Reset episodes clear working state. Independent sessions start empty. Continuing a saved preview requires explicit selection, the same world generation, backend, input profile and agent slot in another preview. Generated usernames include the run prefix, so the slot identifies the agent across previews. Previous locations and experiences are historical evidence. Live inventory and accessible containers must be observed again.
+-- Phase 3 estimates success, failure cause, time, risk, progress, inventory change, health, hunger and utility. Estimates can use prior verified attempts or a selected checkpoint. Simulation accumulates up to five predictions and stops at unsupported steps, risk above 0.75 or cumulative uncertainty above 0.95. It is an approximation using the current observations.
+-- Phase 4 expands recipes, material substitutes, storage, tools, workstations and milestone requirements. Search compares up to eight candidates with a depth limit of 32 and a budget of 2,000 expansions. It reserves ingredients, reuses workstations and respects batch sizes. Unsupported prerequisites remain visible. The learned score blends predicted first-step utility with the deterministic score.
++- Phase 3 estimates success, failure cause, time, risk, progress, inventory change, health, hunger and utility. Estimates can use prior verified attempts or a selected checkpoint. Simulation projects inventory, ingredients, health and food for up to five steps. It stops for missing prerequisites, unsupported actions, lethal health loss, cumulative risk above 0.75 or uncertainty above 0.95. New models use validation error and ensemble spread to estimate uncertainty. This remains an approximation of the world.
++- Phase 4 expands recipes, material substitutes, storage, tools, workstations and milestone requirements. Search compares up to eight candidates with a depth limit of 32 and a budget of 2,000 expansions. It reserves ingredients, reuses workstations and respects batch sizes. Unsupported prerequisites remain visible. Ranking prefers complete and executable routes. The deterministic score includes cumulative risk, success, cost and uncertainty. A trained utility head and a matching operation and item can adjust the score. Phase 2 models are alternative predictors.
+ 
+ ## Train and compare
+ 
+-For **Prepare dataset**, choose spatial, retrieval or retention in Memory. Choose transition, plans or recovery in Goals & Planning. Both sections share the training set list, checkpoints and job history. These families vary the synthetic scenarios. Recorded rows come from selected sessions and completed skill or interaction runs. The importer excludes held-out trials, evaluation runs, interrupted and unconfirmed outcomes. It deduplicates linked attempts. Missing labels are masked. The importer needs usable records from at least four world generations for separate training, validation, test and OOD partitions. A held-out world alone does not guarantee a different terrain distribution. Hybrid datasets add synthetic examples only to training.
++For **Prepare dataset**, choose spatial, retrieval or retention in Memory. Choose transition, plans or recovery in Goals & Planning. Both sections share the training set list, checkpoints and job history. These families vary the synthetic scenarios. Recorded rows come from selected sessions and completed skill or interaction runs. The importer excludes held-out trials and evaluation runs. A completed timed trial that exceeds its budget counts as a failure. Interrupted and unverified attempts are logged separately in `censored.jsonl` and excluded from fitting. It deduplicates linked attempts. Missing labels are masked. The importer needs usable records from at least four world generations for separate training, validation, test and OOD partitions. A held-out world alone does not guarantee a different terrain distribution. Hybrid datasets add synthetic examples only to training.
+ 
+ Choose a dataset, device, seed, epochs and one or three models. Training uses PyTorch. The shared model combines 5³ occupancy patches, two neighbour aggregation layers, a 128-unit GRU, retrieval over up to eight earlier examples, two four-head attention layers, a 256-unit prediction backbone and a utility head. Ensemble spread contributes to the uncertainty estimate. Heads without training labels fall back to historical estimates. Inspect target counts in `config.json`, split coverage in `dataset.json` and held-out metrics in `evaluation.json`. Artifacts live under `memory-models/<job-id>/output` in the artifact directory.
+ 
+@@ -41,6 +47,18 @@ For a structured Phase 2 goal model, an optional `memory-train.jsonl` next to th
+ 
+ Compare the history-only planner and learned planner on the same held-out worlds before enabling any pilot. Check success calibration, Brier score against the constant baseline, cost error, retrieval recall, missing target coverage and verified progress. Synthetic results only exercise the training pipeline.
+ 
++### Recorded goal links
++
++Prepare a recorded or hybrid memory dataset with verified preview decisions for milestone objectives in each world partition. Run the following command using the prepared output and the dataset parent directory for the intended installation.
++
++```powershell
++python scripts/learning/planning_links.py data/runs/memory-models/<dataset-id>/output data/runs/datasets
++```
++
++The command creates a new version and publishes its job record after validation. It keeps worlds separate, labels pre-action states with the current teacher and writes training links only for matching rows. Synthetic examples, duplicate attempts, missing objective inputs and unknown results cannot supply a verified label. Legal attempts include measured progress and success. A frozen memory reading is linked when present. To include perception, pass `--perception readings.jsonl` containing one record per matched training attempt with `attempt_id`, `world`, `source`, `observedAt`, checkpoint UUID `model` and 32 finite `features` captured at that decision. Mismatched timestamps, mixed encoders and held-out readings prevent publication.
++
++The training workspace shows recorded label, skill and outcome coverage by split. Check both successes and failures and confirm the utility head has labels. Version 2 checkpoints learn a vocabulary from training context only. Version 1 checkpoints keep their original 16 input features and uncertainty fallback.
++
+ ## Checks
+ 
+ Run `npm test`, `python -m unittest discover -s tests -p "*_test.py"` and `npm run build`. The planning integration test uses an in-memory store and a simulated worker. Live Minecraft performance needs a separate preview trial.
+diff --git a/packages/agents/src/backends/mineflayer.ts b/packages/agents/src/backends/mineflayer.ts
+index 7026839..24c94ca 100644
+--- a/packages/agents/src/backends/mineflayer.ts
++++ b/packages/agents/src/backends/mineflayer.ts
+@@ -14,6 +14,8 @@ import { defaultInputs, inputCatalog } from "@mlcraft/core";
+ import { combatMobTypes } from "../../../core/src/combat.js";
+ import { chooseMiningTool, INTERACTION_TARGET_LOAD_TIMEOUT_MS, skillAffordance } from "../../../core/src/interaction.js";
+ import type { InteractionTargetState, SkillRequest, SkillResult } from "../../../core/src/interaction.js";
++import { runPreview } from "./preview.js";
++import type { PreviewRequest } from "../../../core/src/preview.js";
+ import { Vec3 } from "vec3";
+ import { MinecraftInputs } from "../inputs/minecraft.js";
+ import { sampleTerrain } from "../terrain.js";
+@@ -535,6 +537,10 @@ export class MinecraftEnvironment implements Environment {
+       aimErrorDegrees: Math.acos(Math.max(-1, Math.min(1, dot))) * 180 / Math.PI,
+     };
+   }
++  async executePreview(request:PreviewRequest) {
++    if(this.failure || !this.bot) throw this.failure??Error("Preview disconnected");
++    return runPreview(this.bot,request, (r)=>this.executeSkill(r));
++  }
+   async executeSkill(request: SkillRequest): Promise<SkillResult> {
+     if (this.failure) throw this.failure;
+     const started = Date.now();
+diff --git a/packages/agents/src/backends/preview.ts b/packages/agents/src/backends/preview.ts
+new file mode 100644
+index 0000000..6fbe12e
+--- /dev/null
++++ b/packages/agents/src/backends/preview.ts
+@@ -0,0 +1,223 @@
++import type { Bot } from "mineflayer";
++import { Vec3 } from "vec3";
++import type { PreviewRequest } from "../../../core/src/preview.js";
++import type {
++  SkillRequest,
++  SkillResult,
++} from "../../../core/src/interaction.js";
++
++const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
++const air = (name?: string) =>
++  !!name && ["air", "cave_air", "void_air"].includes(name);
++const hazard = /lava|fire|magma|cactus|powder_snow|campfire|berry_bush/;
++const directions = [
++  [1, 0],
++  [-1, 0],
++  [0, 1],
++  [0, -1],
++];
++// Move a single observed cell, then hand control back to the observer.
++function nextCell(bot: Bot, target: Vec3) {
++  const origin = bot.entity.position.floored();
++  return directions
++    .map(([x, z]) => origin.offset(x, 0, z))
++    .filter((p) => {
++      const floor = bot.blockAt(p.offset(0, -1, 0));
++      return (
++        floor?.boundingBox === "block" &&
++        !hazard.test(floor.name) &&
++        air(bot.blockAt(p)?.name) &&
++        air(bot.blockAt(p.offset(0, 1, 0))?.name) &&
++        p.distanceTo(target) < origin.distanceTo(target)
++      );
++    })
++    .sort((a, b) => a.distanceTo(target) - b.distanceTo(target))[0];
++}
++export async function runPreview(
++  bot: Bot,
++  r: PreviewRequest,
++  mine: (r: SkillRequest) => Promise<SkillResult>,
++): Promise<SkillResult> {
++  const start = Date.now(),
++    pos = r.target.position,
++    item = r.target.item ?? "",
++    n = r.parameters?.quantity ?? 1;
++  const point = pos && new Vec3(pos.x, pos.y, pos.z);
++  const inventory = () => {
++    const counts: Record<string, number> = {};
++    for (const stack of bot.inventory.items())
++      counts[stack.name] = (counts[stack.name] ?? 0) + stack.count;
++    return counts;
++  };
++  const before = inventory();
++  let actions = 0;
++  const result = (
++    status: SkillResult["status"],
++    reason?: SkillResult["reason"],
++  ): SkillResult => {
++    const after = inventory(),
++      delta: Record<string, number> = {};
++    for (const key of new Set([
++      ...Object.keys(before),
++      ...Object.keys(after),
++    ])) {
++      const v = (after[key] ?? 0) - (before[key] ?? 0);
++      if (v) delta[key] = v;
++    }
++    return {
++      status,
++      reason,
++      duration_ms: Date.now() - start,
++      metrics: { actions },
++      state_delta: { inventory: delta },
++    };
++  };
++  const fail = (reason: SkillResult["reason"] = "INTERACTION_FAILED") =>
++    result("FAILURE", reason);
++  if (
++    !r.until ||
++    start > r.until ||
++    !r.dimension ||
++    String(bot.game.dimension).replace(/^minecraft:/, "") !==
++      r.dimension.replace(/^minecraft:/, "") ||
++    !Number.isInteger(n) ||
++    n < 1 ||
++    n > 4096
++  )
++    return fail("TARGET_LOST");
++  if (r.skill === "MINE") return mine({ ...r, skill: "MINE" });
++  if (
++    Object.entries(r.needs ?? {}).some(
++      ([key, count]) => (before[key] ?? 0) < count,
++    )
++  )
++    return fail("MISSING_INGREDIENT");
++  const block = point ? bot.blockAt(point) : null;
++  const id = (name: string) => bot.registry.itemsByName[name]?.id;
++  const reachable = (p: Vec3) =>
++    bot.entity.position
++      .offset(0, 1.62, 0)
++      .distanceTo(p.offset(0.5, 0.5, 0.5)) <= 4.4;
++  if (
++    point &&
++    !["TRAVEL", "EXPLORE"].includes(r.skill) &&
++    (!reachable(point) ||
++      !block ||
++      (r.target.block && r.target.block !== block.name))
++  )
++    return fail("TARGET_LOST");
++  switch (r.skill) {
++    case "TRAVEL":
++    case "EXPLORE": {
++      if (!point) return fail("TARGET_LOST");
++      const next = nextCell(bot, point.floored());
++      if (!next) return fail("TARGET_UNREACHABLE");
++      await bot.lookAt(next.offset(0.5, 1.62, 0.5), true);
++      try {
++        bot.setControlState("forward", true);
++        actions++;
++        for (let i = 0; i < 12; i++) {
++          await sleep(50);
++          if (bot.entity.position.floored().equals(next))
++            return result("SUCCESS");
++        }
++        return result("TIMEOUT", "TIMEOUT");
++      } finally {
++        bot.setControlState("forward", false);
++      }
++    }
++    case "INSPECT":
++      if (!point || !block) return fail("TARGET_LOST");
++      await bot.lookAt(point.offset(0.5, 0.5, 0.5), true);
++      actions++;
++      break;
++    case "PLACE": {
++      if (!["crafting_table", "furnace"].includes(item)) return fail();
++      const stack = bot.inventory.items().find((s) => s.name === item);
++      if (!stack) return fail("MISSING_INGREDIENT");
++      const p = bot.entity.position.floored();
++      for (const [x, z] of directions) {
++        const dest = p.offset(x, 0, z),
++          floor = bot.blockAt(dest.offset(0, -1, 0));
++        if (
++          !floor ||
++          floor.boundingBox !== "block" ||
++          hazard.test(floor.name) ||
++          !air(bot.blockAt(dest)?.name)
++        )
++          continue;
++        await bot.equip(stack, "hand");
++        await bot.placeBlock(floor, new Vec3(0, 1, 0));
++        actions++;
++        if (bot.blockAt(dest)?.name !== item) return fail();
++        const res = result("SUCCESS");
++        res.state_delta.targetPlaced = true;
++        return res;
++      }
++      return fail("TARGET_UNREACHABLE");
++    }
++    case "CRAFT": {
++      if (r.station && block?.name !== r.station)
++        return fail("MISSING_WORKSTATION");
++      const recipe = bot
++        .recipesFor(id(item), null, 1, block ?? null)
++        .find((v) => v.result.id === id(item));
++      if (!recipe) return fail("MISSING_INGREDIENT");
++      await bot.craft(recipe, 1, block ?? undefined);
++      actions++;
++      break;
++    }
++    case "OPEN":
++    case "STORE":
++    case "RETRIEVE": {
++      if (
++        !block ||
++        !["chest", "barrel", "trapped_chest", "shulker_box"].includes(
++          block.name,
++        )
++      )
++        return fail("CONTAINER_UNAVAILABLE");
++      const box = await bot.openContainer(block);
++      try {
++        if (r.skill === "STORE") await box.deposit(id(item), null, n);
++        if (r.skill === "RETRIEVE") await box.withdraw(id(item), null, n);
++        actions++;
++      } finally {
++        box.close();
++      }
++      break;
++    }
++    case "SMELT": {
++      if (block?.name !== "furnace" || item !== "iron_ingot")
++        return fail("MISSING_WORKSTATION");
++      const furnace = await bot.openFurnace(block);
++      try {
++        if (furnace.inputItem() || furnace.outputItem() || furnace.fuelItem())
++          return fail("BLOCKED");
++        const fuel = before.coal ? "coal" : "charcoal";
++        const batch = Math.min(8, n);
++        if ((before.raw_iron ?? 0) < batch || !before[fuel])
++          return fail("MISSING_INGREDIENT");
++        await furnace.putInput(id("raw_iron"), null, batch);
++        actions++;
++        await furnace.putFuel(id(fuel), null, 1);
++        for (let i = 0; i < batch * 55 + 16; i++) {
++          if (
++            furnace.outputItem()?.name === "iron_ingot" &&
++            furnace.outputItem().count === batch
++          ) {
++            await furnace.takeOutput();
++            return result("SUCCESS");
++          }
++          await sleep(200);
++        }
++        return result("TIMEOUT", "TIMEOUT");
++      } finally {
++        furnace.close();
++      }
++    }
++    default:
++      return fail();
++  }
++  return result("SUCCESS");
++}
+diff --git a/packages/agents/src/backends/registry.ts b/packages/agents/src/backends/registry.ts
+index a37c6fd..9cb024f 100644
+--- a/packages/agents/src/backends/registry.ts
++++ b/packages/agents/src/backends/registry.ts
+@@ -284,6 +284,10 @@ export async function loadBackendRegistry(
+     {
+       descriptor,
+       source,
++      preview: await readFile(
++        fileURLToPath(new URL("./preview.ts", import.meta.url)),
++        "utf8",
++      ),
+       progression: await readFile(
+         fileURLToPath(new URL("../progression.ts", import.meta.url)),
+         "utf8",
+diff --git a/packages/agents/src/backends/selected.ts b/packages/agents/src/backends/selected.ts
+index 025ccb7..d9cf9d0 100644
+--- a/packages/agents/src/backends/selected.ts
++++ b/packages/agents/src/backends/selected.ts
+@@ -29,6 +29,9 @@ export function selectedEnvironment(
+     ...(environment.interrupt ? { interrupt: environment.interrupt.bind(environment) } : {}),
+     ...(environment.survival ? { survival: environment.survival.bind(environment) } : {}),
+     ...(environment.createSkillTrial ? {createSkillTrial: environment.createSkillTrial.bind(environment)} : {}),
++    ...(environment.executePreview
++      ? { executePreview: environment.executePreview.bind(environment) }
++      : {}),
+     ...(environment.executeSkill
+       ? { executeSkill: (request: Parameters<NonNullable<Environment["executeSkill"]>>[0]) => environment.executeSkill!(request) }
+       : {}),
+diff --git a/packages/core/src/index.ts b/packages/core/src/index.ts
+index cf3f149..0c1f852 100644
+--- a/packages/core/src/index.ts
++++ b/packages/core/src/index.ts
+@@ -961,6 +961,7 @@ export interface Environment {
+   terrain?(layer: TerrainLayer): Promise<TerrainFrame | undefined>;
+   /** Execute a requested Phase 3C skill through normal client controls. */
+   createSkillTrial?(fixture: import("./phase3.js").SkillFixture, index: number): Promise<import("./phase3.js").SkillTrial>;
++  executePreview?(request: import("./preview.js").PreviewRequest): Promise<import("./interaction.js").SkillResult>;
+   executeSkill?(request: import("./interaction.js").SkillRequest): Promise<import("./interaction.js").SkillResult>;
+   prepareInteraction?(request: import("./interaction.js").SkillRequest): Promise<void>;
+   inspectInteraction?(request: import("./interaction.js").SkillRequest): Promise<import("./interaction.js").InteractionTargetState>;
+diff --git a/packages/core/src/planning.ts b/packages/core/src/planning.ts
+index fbe3c48..94665ec 100644
+--- a/packages/core/src/planning.ts
++++ b/packages/core/src/planning.ts
+@@ -133,7 +133,23 @@ export type SpatialMap = {
+   dimension?: string;
+   frontiers: (Point & { score: number })[];
+ };
++export type ActionContext = {
++  item: string;
++  objective: string;
++  skill: string;
++  quantity: number;
++  tool?: string;
++  workstation?: string;
++  stationReady: boolean;
++  needs: Record<string, number>;
++  inventory: Record<string, number>;
++};
+ export type Experience = {
++  context?: ActionContext;
++  goalLabel?: string;
++  observedAt?: number;
++  goalInput?: Record<string, unknown>;
++  memoryInput?: { model: string; features: number[] };
+   id: string;
+   at: number;
+   world: string;
+@@ -190,6 +206,7 @@ export type PlanStep = {
+   blocked?: string;
+   prediction: OutcomePrediction;
+   waypoints?: Point[];
++  station?: string;
+ };
+ export type Plan = {
+   id: string;
+@@ -199,6 +216,8 @@ export type Plan = {
+   explanation: string;
+   status: "ready" | "partial" | "blocked" | "completed";
+   simulation: {
++    health?: number;
++    food?: number;
+     inventoryDelta: Record<string, number>;
+     duration: number;
+     success: number;
+@@ -254,6 +273,13 @@ export type AgentMemory = {
+   retries: number;
+   goalModel?: string;
+   recommendation?: string;
++  goalEstimate?: { feasibility: number; progress: number };
++  previewMode?: "mining" | "skills";
++  operation?: string;
++  selector?: string;
++  goalScores?: Record<string, number>;
++  transferred?: number;
++  pilotSteps?: number;
+   model?: string;
+   embedding?: number[];
+   learned?: Record<string, OutcomePrediction>;
+diff --git a/packages/core/src/preview.ts b/packages/core/src/preview.ts
+new file mode 100644
+index 0000000..5c153da
+--- /dev/null
++++ b/packages/core/src/preview.ts
+@@ -0,0 +1,32 @@
++import type { RunSpec } from "./index.js";
++import type { SkillRequest } from "./interaction.js";
++
++export type PreviewRequest = Omit<SkillRequest, "skill"> & {
++  skill:
++    | "MINE"
++    | "TRAVEL"
++    | "EXPLORE"
++    | "INSPECT"
++    | "PLACE"
++    | "CRAFT"
++    | "OPEN"
++    | "RETRIEVE"
++    | "STORE"
++    | "SMELT";
++  station?: string;
++  needs?: Record<string, number>;
++  dimension?: string;
++  until?: number;
++};
++export function previewAllowed(spec: RunSpec) {
++  return (
++    spec.preview === true &&
++    spec.backend === "mineflayer" &&
++    spec.mode === "minecraft" &&
++    spec.stage === "movement" &&
++    spec.component === "environment" &&
++    !spec.skill &&
++    !spec.interaction &&
++    !spec.simulation
++  );
++}
+diff --git a/scripts/learning/memory.py b/scripts/learning/memory.py
+index c4f34d1..794118c 100644
+--- a/scripts/learning/memory.py
++++ b/scripts/learning/memory.py
+@@ -54,7 +54,12 @@ def synthetic(rng, family, ood):
+ 
+ def measured(row):
+     result = row["result"]
+-    if not row.get("verified") or result["status"] not in ("SUCCESS", "FAILURE"):
++    # A bounded trial reaching its deadline is a failed attempt within budget.
++    # Disconnections, manual stops and unknown postconditions stay censored.
++    if (not row.get("verified") or result.get("status") not in ("SUCCESS", "FAILURE", "TIMEOUT")
++            or not isinstance(result.get("duration_ms"), (int, float))
++            or not math.isfinite(result["duration_ms"]) or result["duration_ms"] < 0
++            or not isinstance(result.get("state_delta"), dict)):
+         return None
+     won = float(result["status"] == "SUCCESS")
+     dt = result["duration_ms"]/1000
+@@ -64,9 +69,12 @@ def measured(row):
+     amount = change.get(row["item"], 0) if change is not None and row.get("item") else None
+     if row.get("item") and "before" in row and "after" in row:
+         amount = row["after"].get(row["item"], 0)-row["before"].get(row["item"], 0)
++    reason = "TIMEOUT" if result["status"] == "TIMEOUT" else result.get("reason")
++    if reason not in FAILURES[1:]:
++        reason = "AGENT_DIED" if reason == "DEATH" else "INTERACTION_FAILED"
+     return {**row, "targets": [won, dt, danger, row.get("progress"), health,
+                                row.get("foodDelta"), amount, row.get("utility")],
+-            "failure": "SUCCESS" if won else result.get("reason") or "INTERACTION_FAILED"}
++            "failure": "SUCCESS" if won else reason}
+ 
+ 
+ def prepare(out, opt, records):
+@@ -74,6 +82,8 @@ def prepare(out, opt, records):
+     groups = {k: [] for k in SPLITS}
+     root = out.parents[2]
+     seen = set()
++    excluded = Counter()
++    censored = []
+     for run in opt.get("runs", []):
+         if run["id"] in seen:
+             continue
+@@ -90,14 +100,24 @@ def prepare(out, opt, records):
+                     continue
+                 skill = request.get("skill") or request.get("network", "unknown")
+                 skill = {"3C.1":"AIM","3C.2":"MINE","3C.3":"MINE","3E.1":"CRAFT","3G.2":"SMELT",
+-                         "3B.1":"TRAVEL","3B.2":"TRAVEL","3B.3":"TRAVEL","3G.1":"RETRIEVE",
++                         "3F.1":"PLACE","3B.1":"TRAVEL","3B.2":"TRAVEL","3B.3":"TRAVEL","3G.1":"RETRIEVE",
+                          "3H.1":"USE","3H.2":"USE","3J.1":"EXPLORE"}.get(skill,skill)
+-                if skill not in SKILLS:
++                if request.get("network") == "3G.1" and request.get("step") not in (1, 2) and not request.get("skill"):
++                    excluded["unsupported_storage_operation"] += 1
+                     continue
+-                target = request.get("target", {})
++                if not request.get("skill") and request.get("network") == "3G.1" and request.get("step") == 2:
++                    skill = "STORE"
++                if skill not in SKILLS and skill not in ("STORE","PLACE","OPEN"):
++                    excluded["unsupported_skill"] += 1
++                    continue
++                target = request.get("target") or {}
+                 x = [row.get("beforeHealth", 0)/20, row.get("beforeFood", 0)/20, 0, 0, 0, 0, 0, 0]
+                 rec = dict(row, world=run["world"], source=run["id"], skill=skill,
+-                           verified=True, item=target.get("item"), features=x+[float(skill == k) for k in SKILLS])
++                           verified=row.get("verified", True), item=target.get("item"), features=x+[float(skill == k) for k in SKILLS])
++                if "context" not in rec:
++                    rec["context"] = dict(skill=skill, item=target.get("item") or target.get("block"),
++                                          quantity=(request.get("parameters") or {}).get("quantity"),
++                                          objective=row.get("objective"), inventory=row.get("before") or {})
+                 for label in ("Health", "Food"):
+                     if "after"+label in row and "before"+label in row:
+                         rec[label.lower()+"Delta"] = row["after"+label]-row["before"+label]
+@@ -109,13 +129,19 @@ def prepare(out, opt, records):
+         for i, row in enumerate(records):
+             if row.get("heldOut"):
+                 continue
++            key = row.get("origin", row.get("id", i))
+             record = measured(row)
+             if record:
+-                unique.setdefault(row.get("origin", row.get("id", i)), record)
++                unique.setdefault(key, record)
++            else:
++                reason = row.get("result", {}).get("status", "unknown")
++                excluded[reason] += 1
++                censored.append(dict(id=key, world=row.get("world"), skill=row.get("skill"),
++                                     source=row.get("source"), result=row.get("result")))
+         records = sorted(unique.values(), key=lambda r: r.get("at", 0))
+         worlds = sorted({r["world"] for r in records})
+         if len(worlds) < 4:
+-            raise ValueError("Recorded training requires four independent world generations including OOD")
++            raise ValueError(f"Recorded training requires four independent world generations including OOD. Found {len(worlds)} with {len(records)} usable rows. Excluded {dict(excluded)}")
+         assignment = {w: (SPLITS[i] if i < 4 else "train") for i, w in enumerate(worlds)}
+         for row in records:
+             groups[assignment[row["world"]]].append(row)
+@@ -125,24 +151,58 @@ def prepare(out, opt, records):
+         for i in range(opt["size"]):
+             key = "train" if opt["mode"] == "hybrid" or i % 10 < 7 else SPLITS[i % 10 - 6]
+             groups[key].append(synthetic(rng, opt["family"], key == "ood"))
+-    summary = {"version": 1, **opt, "counts": {}, "coverage": {}, "preview": {}}
++    with (out/"censored.jsonl").open("w", encoding="utf8") as f:
++        for record in censored:
++            print(json.dumps(record), file=f)
++    summary = {"version": 2, **opt, "counts": {}, "coverage": {}, "preview": {},
++               "excluded": excluded, "readiness": {}}
+     for split, rows in groups.items():
+         with (out / (split+".jsonl")).open("w", encoding="utf8") as f:
+             for row in rows:
+                 print(json.dumps(row), file=f)
+         summary["counts"][split] = len(rows)
+         summary["coverage"][split] = Counter(r["skill"] for r in rows)
++        real = [r for r in rows if r.get("source") != "synthetic"]
++        counts = Counter(r["failure"] for r in real)
++        missing = [key for i,key in enumerate(TARGETS) if not any(r["targets"][i] is not None for r in real)]
++        summary["readiness"][split] = {
++            "worlds": len({r["world"] for r in real}), "outcomes": counts,
++            "missingSkills": sorted((set(SKILLS)|{"STORE","PLACE"})-{r["skill"] for r in real}),
++            "missingLabels": missing, "bothClasses": 0 < counts["SUCCESS"] < len(real)}
+         summary["preview"][split] = {k: rows[0].get(k) for k in ("skill", "features", "targets", "source")}
+     (out / "dataset.json").write_text(json.dumps(summary))
+ 
+ 
++def context_values(row):
++    """Only decision-time observations. Never encode outcomes or subsequent inventory."""
++    c = row.get("context") or {}
++    values = {field+"="+str(c[field]): 1. for field in ("item","objective","tool","workstation","skill") if c.get(field)}
++    for field in ("inventory","needs"):
++        for key,n in (c.get(field) or {}).items():
++            if isinstance(n,(int,float)) and 0 < n < math.inf:
++                values[field+"="+key] = math.log1p(min(n,4096))/9
++    if "stationReady" in c:
++        values["stationReady"] = float(c["stationReady"])
++    if c.get("quantity"):
++        values["amount"] = math.log1p(max(0,min(c["quantity"],4096)))/9
++    return values
++
++
++def context_vocab(rows):
++    counts = Counter()
++    for row in rows:
++        counts.update(context_values(row).keys())
++    return sorted(sorted(counts, key=lambda k: (-counts[k], k))[:4096])
++
++
+ class MemoryNetwork(nn.Module):
+-    def __init__(self):
++    def __init__(self, vocabulary=()):
+         super().__init__()
++        self.vocabulary = vocabulary
+         self.local = nn.Sequential(nn.Conv3d(1, 4, 3, padding=1), nn.ReLU(), nn.Flatten(), nn.Linear(500, 64))
+         self.graph = nn.ModuleList([nn.Linear(64, 64) for _ in range(2)])
+         self.recurrent = nn.GRU(16, 128, batch_first=True)
+-        self.query = nn.Linear(16, 128)
++        self.query = nn.Linear(16+len(vocabulary), 128)
+         self.memory = nn.Linear(16, 128)
+         self.attention = nn.ModuleList([nn.MultiheadAttention(128, 4, batch_first=True) for _ in range(2)])
+         self.shared = nn.Sequential(nn.Linear(320, 256), nn.LayerNorm(256), nn.ReLU(), nn.Dropout(.1),
+@@ -172,7 +232,7 @@ class MemoryNetwork(nn.Module):
+         return values, raw[:, 7:], scores, fused[:, 0]
+ 
+ 
+-def batch(rows, device):
++def batch(rows, device, vocabulary=()):
+     def tensor(v):
+         return torch.tensor(v, dtype=torch.float32, device=device)
+     def pad(values):
+@@ -180,7 +240,10 @@ def batch(rows, device):
+     def patches(r):
+         grid = tensor(r.get("map", [-1.]*125)).reshape(5, 5, 5)
+         return torch.stack([grid, *[grid.roll(i, d) for i in [-1, 1] for d in [0, 2]]])
+-    return (tensor([r["features"] for r in rows]), torch.stack([patches(r) for r in rows]),
++    def query(row):
++        values = context_values(row)
++        return row["features"] + [values.get(key, 0.) for key in vocabulary]
++    return (tensor([query(r) for r in rows]), torch.stack([patches(r) for r in rows]),
+             tensor([pad(r.get("sequence", [r["features"]])) for r in rows]),
+             tensor([pad(r.get("memories", [])) for r in rows]))
+ 
+@@ -195,7 +258,7 @@ def run(model, rows, device, optimizer=None):
+         y = torch.tensor([[float("nan") if v is None else v for v in r["targets"]] for r in chunk], device=device)
+         labels = torch.tensor([FAILURES.index(r["failure"]) for r in chunk], device=device)
+         with torch.set_grad_enabled(bool(optimizer)):
+-            pred, failure, scores, _ = model(*batch(chunk, device))
++            pred, failure, scores, _ = model(*batch(chunk, device, model.vocabulary))
+             known = y.isfinite()
+             diff = pred-y.nan_to_num()
+             loss = F.smooth_l1_loss(pred[known], y[known]) + F.cross_entropy(failure, labels)
+@@ -257,9 +320,10 @@ def train(out, opt):
+         data[split] = rows
+     device = torch.device(opt["device"])
+     models = []
++    vocabulary = context_vocab(data["train"])
+     for seed in range(opt["ensemble"]):
+         torch.manual_seed(opt["seed"]+seed)
+-        model = MemoryNetwork().to(device)
++        model = MemoryNetwork(vocabulary).to(device)
+         optimizer = torch.optim.AdamW(model.parameters(), lr=.001)
+         best = math.inf
+         for epoch in range(opt["epochs"]):
+@@ -278,8 +342,7 @@ def train(out, opt):
+     torch.save(models, out/"checkpoint.pt")
+     coverage = {key: sum(row["targets"][i] is not None for row in data["train"])
+                 for i, key in enumerate(TARGETS)}
+-    summary = {"version":1, **opt, "target_counts": coverage, "architecture": str(model), "parameters": sum(p.numel() for p in model.parameters())}
+-    (out/"config.json").write_text(json.dumps(summary))
++    summary = {"version":2, **opt, "context_vocabulary":vocabulary, "target_counts": coverage, "architecture": str(model), "parameters": sum(p.numel() for p in model.parameters())}
+     metrics = {}
+     base = sum(r["targets"][0] for r in data["train"])/len(data["train"])
+     for split in SPLITS[1:]:
+@@ -288,28 +351,35 @@ def train(out, opt):
+             model.load_state_dict(state)
+             reports.append(run(model, data[split], device))
+         metrics[split] = {"members":reports, "baseline_brier":sum((r["targets"][0]-base)**2 for r in data[split])/len(data[split])}
++    # Use only validation residuals to estimate a typical success error.
++    validation = metrics["validation"]["members"]
++    summary["uncertainty"] = sum(math.sqrt(r["brier"]) for r in validation)/len(validation)
++    (out/"config.json").write_text(json.dumps(summary))
+     (out/"evaluation.json").write_text(json.dumps(metrics))
+ 
+ 
+ @torch.inference_mode()
+ def predict(out, rows):
+-    coverage = json.loads((out/"config.json").read_text()).get("target_counts", {})
+-    model = MemoryNetwork().eval()
++    config = json.loads((out/"config.json").read_text())
++    coverage = config.get("target_counts", {})
++    vocabulary = config.get("context_vocabulary", [])
++    model = MemoryNetwork(vocabulary).eval()
+     outputs = []
+     for state in torch.load(out/"checkpoint.pt", map_location="cpu", weights_only=True):
+         model.load_state_dict(state)
+-        outputs.append(model(*batch(rows, "cpu")))
++        outputs.append(model(*batch(rows, "cpu", vocabulary)))
+     values, failures, scores, embeddings = [torch.stack(t) for t in zip(*outputs)]
+     result = []
+     for i, r in enumerate(rows):
+         pred = dict(zip(TARGETS, values[:, i].mean(0).tolist()))
+-        pred["uncertainty"] = min(1., float(values[:, i, 0].std(unbiased=False))+.25)
++        pred["uncertainty"] = min(1., math.hypot(float(values[:, i, 0].std(unbiased=False)), config.get("uncertainty",.25)))
+         pred["failures"] = dict(zip(FAILURES, failures[:, i].softmax(-1).mean(0).tolist()))
+         for target, count in coverage.items():
+             if not count:
+                 pred.pop(target, None)
+-        if "quantity" in pred:
++        if "quantity" in pred and r.get("item") and (r.get("context") or {}).get("skill") not in ("TRAVEL","EXPLORE","INSPECT","OPEN"):
+             pred["inventory"] = {r["item"]:pred.pop("quantity")}
++        pred.pop("quantity", None)
+         pred["embedding"] = embeddings[:, i].mean(0).tolist()
+         pred["similarity"] = scores[:, i].mean(0).tolist()
+         result.append(pred)
+diff --git a/scripts/learning/planning_links.py b/scripts/learning/planning_links.py
+new file mode 100644
+index 0000000..11e4213
+--- /dev/null
++++ b/scripts/learning/planning_links.py
+@@ -0,0 +1,125 @@
++"""Publish a new goal dataset from world-separated, recorded planner attempts."""
++import argparse
++import hashlib
++import json
++import math
++from collections import Counter
++from pathlib import Path
++import runpy
++import time
++import uuid
++
++
++def digest(path):
++    with path.open("rb") as stream:
++        return hashlib.file_digest(stream, "sha256").hexdigest()
++
++
++def build(source, destination, perception=None):
++    teacher_path = Path(__file__).resolve().parents[1]/"datasets"/"progression.py"
++    teacher = runpy.run_path(str(teacher_path))
++    meta = json.loads((source/"dataset.json").read_text())
++    if meta["mode"] not in ("recorded", "hybrid"):
++        raise ValueError("Select a world-separated recorded or hybrid dataset")
++    key = str(uuid.uuid4())
++    target = destination/key
++    out = target/"output"
++    out.mkdir(parents=True)
++    worlds, attempts, versions = {}, set(), {}
++    sizes, hashes, counts = {}, {}, {}
++    links = {"verified": [], "memory": [], "perception": []}
++    images = {}
++    if perception:
++        with perception.open(encoding="utf8") as stream:
++            for line in stream:
++                p = json.loads(line)
++                if p["attempt_id"] in images:
++                    raise ValueError("Duplicate perception observation")
++                images[p["attempt_id"]] = p
++
++    def link(kind, row, width, number):
++        features = row["features"]
++        model = str(uuid.UUID(row["model"]))
++        if (versions.setdefault(kind, model) != model or len(features) != width
++                or not all(math.isfinite(v) for v in features)):
++            raise ValueError("Mixed checkpoints or invalid "+kind+" features")
++        links[kind].append(dict(model=model, features=features, train_line=number))
++
++    for split in teacher["SPLITS"]:
++        original = "ood" if split == "ood_test" else split
++        offsets, counts[split], sizes[split] = [], Counter(), 0
++        path = out/(split+".jsonl")
++        with (source/(original+".jsonl")).open(encoding="utf8") as rows, path.open("xb") as output:
++            for line in rows:
++                row = json.loads(line)
++                if (row.get("source") == "synthetic" or row.get("heldOut") or not row.get("verified")
++                        or not row.get("goalInput") or row["result"]["status"] not in ("SUCCESS", "FAILURE")):
++                    continue
++                world = row["world"]
++                identity = row.get("origin") or row["id"]
++                if not world or worlds.setdefault(world, split) != split or identity in attempts:
++                    raise ValueError("World or attempt appears more than once across partitions")
++                attempts.add(identity)
++                example = {k:row["goalInput"][k] for k in ("objective","inventory","context","storage_inventories","outcomes") if k in row["goalInput"]}
++                example.update(schema_version=3, diagnostics={"sampling_family":"recorded",
++                    "world_scenario":"planner", "attempt_id":identity})
++                label = example["target"] = teacher["teach"](example)
++                counts[split][label["goal"] or "BLOCKED"] += 1
++                if sizes[split] % 256 == 0:
++                    offsets.append(output.tell())
++                output.write((json.dumps(example, allow_nan=False)+"\n").encode())
++                sizes[split] += 1
++                if split != "train":
++                    continue
++                n = sizes[split]
++                if row.get("memoryInput"):
++                    link("memory",row["memoryInput"],128,n)
++                if identity in images:
++                    p = images.pop(identity)
++                    if not row.get("observedAt") or (p["world"],p["source"],p["observedAt"]) != (world,row["source"],row["observedAt"]):
++                        raise ValueError("Perception does not match the pre-action observation")
++                    link("perception",p,32,n)
++                goal = row.get("goalLabel")
++                if goal in label["valid_goals"] and 0 <= row.get("progress", -1) <= 1:
++                    links["verified"].append(dict(train_line=n,attempt_id=identity,goal=goal,
++                        status="succeeded" if row["result"]["status"]=="SUCCESS" else "attempted_failed",
++                        progress=row["progress"]))
++        if not sizes[split]:
++            raise ValueError("Missing verified goal observations for "+split)
++        hashes[split] = digest(path)
++        (out/(split+".index.json")).write_text(json.dumps(dict(stride=256,rows=sizes[split],offsets=offsets)))
++    if images:
++        raise ValueError("Perception links must belong to unique training attempts")
++    for kind, rows in links.items():
++        if rows:
++            with (out/(kind+"-train.jsonl")).open("x", encoding="utf8") as stream:
++                for row in rows:
++                    print(json.dumps(dict(row,train_hash=hashes["train"]),allow_nan=False), file=stream)
++    catalog = {name.lower():teacher[name] for name in ("OBJECTIVES","GOALS","MILESTONES","WORLD_FIELDS")}
++    (out/"catalog.json").write_text(json.dumps(catalog))
++    checksum = digest(teacher_path)
++    metadata = dict(catalog, generator="progression", generator_version=teacher["VERSION"], schema_version=3,
++        source_hash=checksum, split_sizes=sizes, split_hashes=hashes, goal_counts=counts,
++        items=teacher["ITEMS"], item_catalog=teacher["ITEM_CATALOG"], context_keys=teacher["CONTEXT_KEYS"],
++        minecraft_version="1.18.1", seed=meta["seed"], planning_dataset=source.parent.name,
++        linked_rows={k:len(v) for k,v in links.items()}, sampling_policy={"scope":"Verified preview observations in independent worlds"})
++    (out/"metadata.json").write_text(json.dumps(metadata))
++    now = int(time.time()*1000)
++    job = dict(id=key,generatorId="progression",generatorVersion=teacher["VERSION"],sourceHash=checksum,
++               status="completed",createdAt=now,finishedAt=now,planningDataset=source.parent.name,
++               logs=["Recorded planning decisions"],artifacts=[p.name for p in out.iterdir()],
++               parameters={"seed":meta["seed"], **{("ood" if k=="ood_test" else k)+"Size":v for k,v in sizes.items()}})
++    # Discovery is atomic. A failed validation never publishes a partial dataset.
++    tmp = target/"job.tmp"
++    tmp.write_text(json.dumps(job))
++    tmp.replace(target/"job.json")
++    return out
++
++
++if __name__ == "__main__":
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("source", type=Path, help="Prepared memory dataset output directory")
++    parser.add_argument("destination", type=Path, help="New dataset parent directory")
++    parser.add_argument("--perception", type=Path, help="Optional frozen readings for training observations")
++    args = parser.parse_args()
++    print(build(args.source, args.destination, args.perception))
+diff --git a/tests/architecture-sections.test.ts b/tests/architecture-sections.test.ts
+index 5698fd1..8d9afac 100644
+--- a/tests/architecture-sections.test.ts
++++ b/tests/architecture-sections.test.ts
+@@ -238,7 +238,8 @@ test("all memory stages explain their results and distinguish optional and share
+     const flow = memoryFlow(id);
+     assert.equal(
+       !!flow,
+-      memory.some((stage) => stage.id === id),
++      memory.some((stage) => stage.id === id) ||
++        trainingStages.some((s) => s.id === id && s.phase >= 2 && s.phase <= 4),
+     );
+     if (!flow) continue;
+     assert.ok(flow.inputs && flow.outputs && flow.evaluation && flow.note);
+@@ -255,7 +256,7 @@ test("all memory stages explain their results and distinguish optional and share
+     memory.filter((s) => memoryFlow(s.id)?.mode === mode).map((s) => s.code);
+   assert.deepEqual(stagesWith("Shared model"), ["5F", "6F"]);
+   assert.deepEqual(stagesWith("Optional model"), ["6A", "6D"]);
+-  assert.deepEqual(memoryFlow("phase5d")?.uses, []);
++  assert.deepEqual(memoryFlow("phase5d")?.uses[0].targets, ["phase8d"]);
+ });
+ 
+ test("consolidation influences retrieval through retention and never feeds summaries into fusion", () => {
+diff --git a/tests/planner-review.test.ts b/tests/planner-review.test.ts
+new file mode 100644
+index 0000000..79b28a8
+--- /dev/null
++++ b/tests/planner-review.test.ts
+@@ -0,0 +1,333 @@
++import { test } from "node:test";
++import assert from "node:assert/strict";
++import type { RunSpec } from "@mlcraft/core";
++import { emptyMemory } from "../apps/control/src/spatial-memory.js";
++import {
++  generatePlans,
++  simulate,
++  projectedInputs,
++  predictionKey,
++} from "../apps/control/src/planner.js";
++import { curriculumPlan } from "../apps/control/src/curriculum-inference.js";
++import { previewAllowed } from "../packages/core/src/preview.js";
++import {
++  requestFor,
++  verifyStep,
++  recentOutcomes,
++  choosePreview,
++} from "../apps/control/src/preview-planning.js";
++import type { Experience } from "../packages/core/src/planning.js";
++import { runPreview } from "../packages/agents/src/backends/preview.js";
++import { generalistIds } from "../packages/core/src/phase3.js";
++import {
++  selectorSchema,
++  contextWidth,
++  type SelectorModel,
++} from "../packages/core/src/skill-selector.js";
++import { selectedEnvironment } from "../packages/agents/src/backends/selected.js";
++import type { Environment } from "@mlcraft/core";
++import { Vec3 } from "vec3";
++const now = Date.now();
++const position = { x: 0, y: 64, z: 0 };
++function state(
++  objective = "item:oak_log",
++  inventory: Record<string, number> = {},
++  amount = 1,
++) {
++  const m = emptyMemory("s", "r", "u", "w", "profile");
++  Object.assign(m, {
++    known: true,
++    at: now,
++    inventory,
++    amount,
++    objective,
++    health: 20,
++    food: 20,
++  });
++  Object.assign(m.map, { position, dimension: "overworld" });
++  return m;
++}
++function site(
++  m: ReturnType<typeof state>,
++  item = "oak_log",
++  x = 1,
++  kind = "resource",
++) {
++  m.map.locations.push({
++    x,
++    y: 64,
++    z: 0,
++    dimension: "overworld",
++    confidence: 1,
++    risk: 0,
++    at: now,
++    item,
++    block: item,
++    kind,
++    id: item + x,
++  });
++}
++test("explicit objectives keep their item identity and named plank recipes", () => {
++  for (const [item, alternative] of [
++    ["oak_log", "birch_log"],
++    ["oak_planks", "birch_planks"],
++    ["coal", "charcoal"],
++    ["cobblestone", "cobbled_deepslate"],
++  ]) {
++    const m = state("item:" + item, { [alternative]: 1 });
++    site(m, alternative);
++    assert.notEqual(generatePlans(m)[0].status, "completed");
++  }
++  assert.equal(
++    generatePlans(state("wood", { birch_log: 1 }))[0].status,
++    "completed",
++  );
++  const m = state("item:oak_planks", { birch_log: 1 });
++  const plan = generatePlans(m)[0];
++  assert.equal(plan.steps[0].item, "oak_log");
++  assert.deepEqual(plan.steps.at(-1)?.needs, { oak_log: 1 });
++  const generic = generatePlans(state("item:stick", { birch_log: 1 }))[0];
++  assert.equal(generic.steps[0].item, "birch_planks");
++  assert.deepEqual(generic.steps[1].needs, { birch_planks: 2 });
++});
++test("allocate one coal per eight ingots, reserve station once", () => {
++  const m = state("item:iron_ingot", { coal: 1, raw_iron: 8, furnace: 1 }, 8);
++  const p = generatePlans(m)[0];
++  assert.deepEqual(
++    p.steps.map((s) => s.skill),
++    ["PLACE", "SMELT"],
++  );
++  assert.deepEqual(p.steps[1].needs, { raw_iron: 8, coal: 1 });
++});
++test("candidate completeness takes precedence and operation match changes score", () => {
++  const m = state("item:oak_log", {}, 2);
++  site(m);
++  site(m, "oak_log", 2);
++  const plans = generatePlans(m);
++  assert.equal(plans[0].status, "ready");
++  assert.ok(plans.some((p) => p.status === "partial"));
++  m.recommendation = "retrieve:oak_log";
++  assert.equal(generatePlans(m)[0].score, plans[0].score);
++  m.recommendation = "acquire:oak_log";
++  assert.ok(generatePlans(m)[0].score > plans[0].score);
++  const s = plans[0].steps[0];
++  assert.notEqual(predictionKey(s), predictionKey({ ...s, quantity: 5 }));
++});
++test("curriculum requires a transfer or newly crafted output", () => {
++  const m = state("wood", { oak_log: 4, oak_planks: 1 });
++  const f = { item: "oak_log", quantity: 4, output: "" };
++  assert.equal(curriculumPlan(m, "deposit", f).steps[0].skill, "STORE");
++  assert.equal(curriculumPlan(m, "withdraw", f).steps[0].skill, "RETRIEVE");
++  const craft = curriculumPlan(m, "planks", { ...f, output: "oak_planks" });
++  assert.equal(craft.steps[0].skill, "CRAFT");
++  assert.equal(craft.steps[0].quantity, 4);
++});
++test("rollouts consume ingredients, stop on missing inputs, and bound horizon and risk", () => {
++  const m = state("item:stick", { oak_log: 1 });
++  const steps = generatePlans(m)[0].steps.map((s) => ({
++    ...s,
++    blocked: undefined,
++    prediction: {
++      ...s.prediction,
++      risk: 0,
++      success: 0.9,
++      uncertainty: 0.1,
++      health: -1,
++      food: -1,
++    },
++  }));
++  const sim = simulate(steps, m);
++  assert.equal(sim.health, 18);
++  assert.equal(sim.food, 18);
++  assert.equal(sim.inventoryDelta.stick, 4);
++  assert.equal(sim.inventoryDelta.oak_planks, 2);
++  assert.equal(
++    simulate([...steps, steps[0]], m).stop,
++    "Missing simulated prerequisite",
++  );
++  const projected = projectedInputs(m, steps);
++  assert.equal(projected[1].context.inventory.oak_log, 0);
++  assert.equal(projected[1].context.inventory.oak_planks, 4);
++  assert.deepEqual(m.inventory, { oak_log: 1 });
++  assert.equal(simulate(Array(6).fill(steps[0])).steps, 5);
++  assert.equal(
++    simulate(steps, { ...m, health: 2 }).stop,
++    "Predicted health loss",
++  );
++});
++test("preview boundary rejects evaluation, training, stale observations and implicit expanded actions", () => {
++  const spec = {
++    preview: true,
++    stage: "movement",
++    component: "environment",
++    backend: "mineflayer",
++    mode: "minecraft",
++  } as RunSpec;
++  assert.equal(previewAllowed(spec), true);
++  for (const changes of [
++    { preview: false },
++    { stage: "skill" },
++    { component: "pipeline" },
++    { component: "evaluation" },
++    { backend: "fabric" },
++    { simulation: true },
++  ]) {
++    assert.equal(previewAllowed({ ...spec, ...changes } as RunSpec), false);
++  }
++  const m = state();
++  site(m);
++  m.plans = generatePlans(m);
++  assert.ok(choosePreview(m, undefined, [], now));
++  assert.equal(choosePreview(m, undefined, [], now + 2000), undefined);
++  const craft = state("item:oak_planks", { oak_log: 1 });
++  assert.equal(
++    requestFor(craft, generatePlans(craft)[0].steps[0], now),
++    undefined,
++  );
++  craft.previewMode = "skills";
++  assert.ok(requestFor(craft, generatePlans(craft)[0].steps[0], now));
++});
++test("transfers require a matching inventory change and avoid repeated dispatch", () => {
++  const m = state("item:oak_log", { oak_log: 5 }, 4);
++  site(m, "barrel", 1, "container");
++  m.previewMode = "skills";
++  m.operation = "STORE";
++  const s = generatePlans(m)[0].steps[0],
++    req = requestFor(m, s, now)!;
++  const result = {
++    status: "SUCCESS" as const,
++    state_delta: {},
++    duration_ms: 1,
++    metrics: { actions: 1 },
++  };
++  assert.equal(verifyStep(m, s, { oak_log: 5 }, position, req, result), false);
++  m.inventory.oak_log = 1;
++  assert.equal(verifyStep(m, s, { oak_log: 5 }, position, req, result), true);
++  m.transferred = 4;
++  assert.equal(generatePlans(m)[0].status, "completed");
++});
++test("outcome feedback includes only recent verified attempts in the same run and objective", () => {
++  const m = state("wood");
++  const event = {
++    verified: true,
++    episode: 0,
++    at: now,
++    source: "r",
++    objective: "wood",
++    skill: "MINE",
++    item: "oak_log",
++    result: { status: "FAILURE" },
++  } as Experience;
++  const history = [
++    event,
++    event,
++    { ...event, verified: false },
++    { ...event, at: now - 31000 },
++    { ...event, source: "another" },
++  ];
++  assert.deepEqual(recentOutcomes(m, history), [
++    { goal: "acquire:oak_log", failures: 2, succeeded: false, at: now },
++  ]);
++});
++test("selector ranks only executable candidates and rejects an exhausted action", () => {
++  const m = state();
++  m.previewMode = "skills";
++  site(m);
++  site(m, "barrel", 2, "container");
++  m.goal = {
++    at: now,
++    episode: 0,
++    milestones: [],
++    sources: [],
++    storage: [
++      {
++        id: "overworld/2/64/0",
++        size: 27,
++        seenAt: now,
++        accessible: true,
++        slots: [{ slot: 0, item: "oak_log", count: 1 }],
++      },
++    ],
++  };
++  m.plans = generatePlans(m);
++  const model: SelectorModel = {
++    version: 2,
++    schema: selectorSchema,
++    hashes: {},
++    loss: [],
++    samples: 1,
++    vocabulary: ["acquire:oak_log"],
++    catalogue: generalistIds,
++    bias: Array(64).fill(0),
++    hidden: Array(64).fill(Array(contextWidth + 1).fill(0)),
++    head: generalistIds.map(() => Array(64).fill(0)),
++    offset: generalistIds.map((id) => (id === "3G.1" ? 9 : 0)),
++  };
++  assert.equal(
++    choosePreview(m, model, Array(125).fill(0), now)?.steps[0].skill,
++    "RETRIEVE",
++  );
++  m.failures["RETRIEVE|oak_log|barrel2"] = m.retries;
++  m.plans = generatePlans(m);
++  assert.equal(
++    choosePreview(m, model, Array(125).fill(0), now)?.steps[0].skill,
++    "MINE",
++  );
++});
++test("the selected environment forwards preview requests without exposing unsupported backends", async () => {
++  const env = {
++    executePreview: async () => ({
++      status: "SUCCESS",
++      state_delta: {},
++      metrics: { actions: 1 },
++      duration_ms: 1,
++    }),
++  } as unknown as Environment;
++  const wrapped = selectedEnvironment(env, {} as never);
++  assert.equal(
++    (await wrapped.executePreview!({ skill: "EXPLORE", target: {} })).status,
++    "SUCCESS",
++  );
++  assert.equal(
++    selectedEnvironment({} as Environment, {} as never).executePreview,
++    undefined,
++  );
++});
++test("mocked preview uses a real container delta and closes the window", async () => {
++  let count = 4,
++    closed = false;
++  const bot = {
++    game: { dimension: "overworld" },
++    entity: { position: new Vec3(0, 64, 0) },
++    inventory: { items: () => [{ name: "oak_log", count }] },
++    registry: { itemsByName: { oak_log: { id: 5 } } },
++    blockAt: () => ({ name: "barrel" }),
++    openContainer: async () => ({
++      deposit: async (_id: number, _meta: unknown, n: number) => {
++        count -= n;
++      },
++      close: () => {
++        closed = true;
++      },
++    }),
++  };
++  const result = await runPreview(
++    bot as never,
++    {
++      skill: "STORE",
++      dimension: "overworld",
++      until: Date.now() + 2000,
++      target: {
++        position: { x: 1, y: 64, z: 0 },
++        item: "oak_log",
++        block: "barrel",
++      },
++      parameters: { quantity: 4 },
++    },
++    async () => {
++      throw Error("Unexpected mining");
++    },
++  );
++  assert.equal(result.state_delta.inventory?.oak_log, -4);
++  assert.equal(closed, true);
++});
+diff --git a/tests/planning.test.ts b/tests/planning.test.ts
+index 8210ebf..219dae7 100644
+--- a/tests/planning.test.ts
++++ b/tests/planning.test.ts
+@@ -187,7 +187,13 @@ test("observer runs independently, only an opted-in preview may dispatch, and re
+     user = "rl_" + runId.slice(0, 6) + "_0";
+   const run = {
+     id: runId,
+-    spec: { mode: "minecraft", backend: "mineflayer", preview: false },
++    spec: {
++      mode: "minecraft",
++      backend: "mineflayer",
++      preview: false,
++      component: "environment",
++      stage: "movement",
++    },
+     episode: 1,
+     status: "running",
+     world: { generationId: "earth" },
+@@ -244,13 +250,24 @@ test("observer runs independently, only an opted-in preview may dispatch, and re
+     assert.ok((await command("start")).statusCode >= 400);
+     assert.equal(calls, 0);
+     run.spec.preview = true;
++    run.spec.component = "evaluation";
++    db.saveRun(run);
++    assert.ok((await command("start")).statusCode >= 400);
++    run.spec.component = "environment";
+     db.saveRun(run);
+     assert.equal((await command("start")).statusCode, 200);
++    assert.equal((await command("pause")).statusCode, 200);
++    await new Promise((resolve) => setTimeout(resolve, 550));
++    assert.equal(calls, 0);
++    assert.equal((await command("start")).statusCode, 200);
+     for (let i = 0; i < 30 && !db.experiences(id, 0).length; i++)
+       await new Promise((r) => setTimeout(r, 100));
+     assert.equal(calls, 1);
+     assert.ok(checks >= 2);
+     assert.equal(db.experiences(id, 0)[0]?.verified, true);
++    assert.equal(db.experiences(id, 0)[0].context?.item, "oak_log");
++    assert.equal(db.experiences(id, 0)[0].goalLabel, "acquire:oak_log");
++    assert.equal(db.experiences(id, 0)[0].progress, 1);
+     const view = (await app.inject({ url })).json();
+     assert.equal(view.plans[0].status, "completed");
+     await command("unwatch");
+diff --git a/tests/planning_review_test.py b/tests/planning_review_test.py
+new file mode 100644
+index 0000000..c91d713
+--- /dev/null
++++ b/tests/planning_review_test.py
+@@ -0,0 +1,70 @@
++import json
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]/"scripts/learning"))
++import memory
++import planning_links
++
++
++class ReviewTests(unittest.TestCase):
++    def test_censoring(self):
++        row = dict(verified=True, result=dict(status="TIMEOUT", duration_ms=900, state_delta={}))
++        label = memory.measured(row)
++        self.assertEqual(label["failure"], "TIMEOUT")
++        self.assertEqual(label["targets"][:2], [0, .9])
++        self.assertIsNone(memory.measured(dict(row,verified=False)))
++        row["result"]["status"]="INTERRUPTED"
++        self.assertIsNone(memory.measured(row))
++        row["result"].update(status="FAILURE",reason="FALL")
++        self.assertIn(memory.measured(row)["failure"], memory.FAILURES)
++
++    def test_versioned_queries_and_legacy_reload(self):
++        memory.torch.set_num_threads(1)
++        row = dict(item="oak_log",features=[0.]*16,context={"item":"oak_log","tool":"pickaxe",
++            "needs":{"planks":2},"inventory":{"stick":3},"objective":"wood","stationReady":False})
++        vocabulary=memory.context_vocab([row])
++        self.assertIn("item=oak_log",vocabulary)
++        self.assertNotIn("after",memory.context_values(dict(row,after={"oak_log":3})))
++        with tempfile.TemporaryDirectory() as d:
++            root=Path(d)
++            for keys in [[],vocabulary]:
++                config = {"version":2,"context_vocabulary":keys,"uncertainty":.08} if keys else {"version":1}
++                (root/"config.json").write_text(json.dumps(config))
++                memory.torch.save([memory.MemoryNetwork(keys).state_dict()],root/"checkpoint.pt")
++                res=memory.predict(root,[row])[0]
++                self.assertEqual(len(res["embedding"]),128)
++                self.assertAlmostEqual(res["uncertainty"],.08 if keys else .25)
++
++    def test_recorded_links_and_leakage(self):
++        with tempfile.TemporaryDirectory() as d:
++            root=Path(d)
++            out=root/"source"/"output"
++            out.mkdir(parents=True)
++            model="7025c238-16fd-45ee-9c17-215b6d0ac8cd"
++            rows=[dict(verified=True,id=str(i),source="run",world=str(i),observedAt=10,skill="MINE",item="oak_log",
++                       features=[0.]*16,goalInput={"objective":"wood","inventory":{"size":41,"slots":[]},"context":{"source:oak_log":True}},
++                       memoryInput={"model":model,"features":[0.]*128},goalLabel="acquire:oak_log",
++                       progress=1,result=dict(status="SUCCESS",duration_ms=100,state_delta={})) for i in range(4)]
++            rows.extend([dict(rows[0],id="a",result=dict(status="TIMEOUT",duration_ms=100,state_delta={})),
++                         dict(rows[0],id="b",result=dict(status="INTERRUPTED",duration_ms=99,state_delta={}))])
++            memory.prepare(out, dict(seed=4,family="transition",mode="recorded",size=100),rows)
++            summary=json.loads((out/"dataset.json").read_text())
++            self.assertTrue(summary["readiness"]["train"]["bothClasses"])
++            self.assertEqual(summary["excluded"]["INTERRUPTED"],1)
++            frozen=root/"readings.jsonl"
++            reading=dict(world="0",source="run",observedAt=10,attempt_id="0",model=model,features=[0.]*32)
++            frozen.write_text(json.dumps(reading))
++            target=planning_links.build(out,root/"datasets",frozen)
++            meta=json.loads((target/"metadata.json").read_text())
++            self.assertEqual(meta["linked_rows"],{"memory":1,"verified":1,"perception":1})
++            for kind in meta["linked_rows"]:
++                link=json.loads((target/(kind+"-train.jsonl")).read_text())
++                self.assertEqual(link["train_hash"],meta["split_hashes"]["train"])
++                self.assertEqual(link["train_line"],1)
++            frozen.write_text(json.dumps(dict(reading,attempt_id="1")))
++            with self.assertRaises(ValueError):
++                planning_links.build(out,root/"datasets",frozen)
++            self.assertEqual(len(list((root/"datasets").glob("*/job.json"))),1)
