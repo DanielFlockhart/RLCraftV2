@@ -10,7 +10,6 @@ import { fullRunController, controlFullRun, scheduleRetry, activeRun, segmentSta
 import type {SkillPlan} from "../../../packages/core/src/skill-plan.js";
 import {locomotionSessions} from "../../../packages/core/src/locomotion.js";
 import {retiredStage,retiredTraining,retiredMessage} from "./retired-training.js";
-import { eligibleAttempt } from "../../../packages/core/src/speedrun.js";
 import { combatRecords } from "../../../packages/core/src/combat-lineage.js";
 import {curriculumSession,skillGeneralistIds} from "../../../packages/core/src/phase3.js";
 import { correctiveLayout } from "../../../packages/core/src/skill-sampling.js";
@@ -20,7 +19,7 @@ import {registerCurriculum} from "./curriculum-control.js";
 import {buildScenario} from "../../../packages/core/src/curriculum-fixtures.js";
 import {registerPlanning} from "./planning-control.js";
 import { registerAnalytics } from "./analytics.js";
-import { assessDuels, beginReview, duelTarget, leagueOpponents, panelScore, nextPractice, priorChampion, remember, reviewTask } from "./combat-review.js";
+import { assessDuels, beginReview, duelTarget, protectedTransfer, panelScore, nextPractice, priorChampion, remember, reviewTask } from "./combat-review.js";
 import {defaultGate,newCourse,skillCourse,skillAgentLimit,savedSession,currentVersions} from "../../../packages/core/src/skill-course.js";
 import {validLesson} from "../../../packages/core/src/generalist.js";
 import {createSkillPlan, skillTask, acceptSkillRun, resumeSkillReview, nextSkillLesson} from "./skill-plan.js";
@@ -136,10 +135,13 @@ const skillSchema = z
     candidate:z.number().int().nonnegative().optional(),
     panel:z.enum(["screen","confirmA","confirmB","reference","regression"]).optional(),
     recall:z.object({runId:z.uuid(),slot:z.number().int().nonnegative().optional()}).optional(),
+    neatRevision:z.literal(2).optional(),
+    screenSlots:z.array(z.number().int().nonnegative()).length(3).optional(),
     skillVersion:z.union([z.literal(1),z.literal(2)]).optional(),
     motorVersion:z.union([z.literal(1),z.literal(2)]).optional(),
     rebatch:z.boolean().optional(), diagnostics:z.boolean().optional(),
     revisionStart:z.number().int().nonnegative().optional(),
+    repairs:z.array(z.number().int().min(0).max(95)).max(96).optional(),
     rehearsal:z.array(z.number().int().min(0).max(95)).max(96).optional(),
     travelVersion:z.union([z.literal(1),z.literal(2)]).optional(),
     generalist:z.literal(true),mixed:z.boolean().optional(),
@@ -191,6 +193,7 @@ export const runSchema = z
     combatPractice: z.object({session:z.enum(combatSessions.map(s=>s.id) as [CombatSession,...CombatSession[]]),
       fromGeneration:z.number().int().nonnegative()}).optional(),
     combatCandidate: z.number().int().min(0).max(MAX_COMBAT_POPULATION - 1).optional(),
+    combatNeatRevision:z.literal(2).optional(),
     combatMirroredFrom: z.number().int().nonnegative().optional(),
     combatRecall: z.object({runId:z.uuid(), slot:z.number().int().min(0).max(MAX_COMBAT_POPULATION - 1).optional(),
       session:z.enum(combatSessions.map(s=>s.id) as [CombatSession,...CombatSession[]])}).optional(),
@@ -303,6 +306,11 @@ export const runSchema = z
         path: ["motor"],
         message: "Motor session requires the motor stage",
       });
+    if(spec.skill?.screenSlots && (spec.stage!=="skill" || spec.component!=="evaluation" ||
+      !spec.skill.source || spec.skill.panel!=="screen" || spec.agents%3!==0 ||
+      spec.skill.candidate!==spec.skill.screenSlots[0] || new Set(spec.skill.screenSlots).size!==3 ||
+      spec.skill.screenSlots.some(slot=>slot>=spec.skill!.population)))
+      ctx.addIssue({code:"custom",path:["skill","screenSlots"],message:"Shared screens require three distinct frozen candidates and equal cell counts"});
     if (spec.combatOpponent || spec.combatPanel === "league" || spec.combatPanel === "historical") {
       if (!spec.combatOpponent || !spec.combatDuel || !spec.combatSource || spec.component !== "evaluation" ||
           !["league","historical"].includes(spec.combatPanel ?? "") || spec.episodes % 2 ||
@@ -545,13 +553,7 @@ export function createApp(
     (message) =>
       store.log({ at: Date.now(), level: "info", source: "worlds", message }),
   );
-  function speedrunStatus() {
-    return {
-      ...store.speedrunHistory(),
-      trainerAvailable: stages.some(s => s.id === "survival" && s.policy !== "placeholder"),
-    };
-  }
-  app.get("/speedruns", async () => speedrunStatus());
+
   async function enqueue(
     spec: ReturnType<typeof runSchema.parse>,
     expectedGeneration?: string,
@@ -559,9 +561,7 @@ export function createApp(
     assignment?: import("../../../packages/core/src/curriculum.js").Assignment,
   ) {
     if (spec.speedrun) {
-      const status = speedrunStatus();
-      if (!status.ready) throw Error("Consistent full-game finishes are required for speedrunning");
-      if (!status.trainerAvailable) throw Error("Full-game training is unavailable");
+      throw Error("Consistent full-game finishes are required. Select a qualified agent in Phase 12 to start speed training");
     }
     if (spec.mode === "minecraft")
       assertPlanOwner(spec.skill?.planId, spec.stage === "pvp" ? spec.combatFullRunId : undefined);
@@ -769,12 +769,6 @@ export function createApp(
       throw new Error("World change in progress");
     if (spec.mode === "minecraft" && preparation.running)
       throw new Error("Server preparation in progress");
-    if (spec.speedrun) {
-      if (!world || !eligibleAttempt(spec, world) || store.generationUsed(world.generationId))
-        throw Error("Speedrunning requires one unassisted survival attempt in a fresh world");
-      if (config.MC_VERSION !== "1.18.1" || backend.descriptor.id !== "mineflayer")
-        throw Error("Speedrunning requires verified Mineflayer progression events");
-    }
     if (expectedGeneration && world?.generationId !== expectedGeneration)
       throw new Error(
         "Select this run's recorded world generation before rerunning it",
@@ -842,11 +836,12 @@ export function createApp(
   } else {
     app.get("/phase3/rotation", async () => rotation.status());
     app.post("/phase3/rotation", async req => {
-      const {action, settings}=z.object({
-        action:z.enum(["start","pause","resume","next","stop","configure"]),
+      const {action, settings, phase}=z.object({
+        action:z.enum(["start","pause","resume","next","stop","configure","retry"]),
+        phase:z.enum(rotationPhases).optional(),
         settings:z.object({minutes:z.number().int().min(1).max(1440),parallel:z.union([z.literal(1),z.literal(2)])}).optional(),
       }).strict().parse(req.body);
-      return rotation.command(action,settings);
+      return rotation.command(action,settings,phase);
     });
   }
   app.setErrorHandler((err, _req, reply) => {
@@ -865,7 +860,8 @@ export function createApp(
     return {
       phase7aCheckpoint: models.find(j => j.method !== "reinforce")?.id,
       phase7bCheckpoint: models.find(j => j.stage === "7B")?.id,
-      phase10Checkpoint: models.find(j => j.method === "reinforce" && j.stage !== "7B")?.id,
+      phase12Checkpoint: models.find(j => j.stage === "12")?.id,
+      phase10Checkpoint: models.find(j => j.method === "reinforce" && j.stage !== "7B" && j.stage !== "12")?.id,
     };
   }
   const snapshot = (): Snapshot => ({
@@ -1560,6 +1556,10 @@ export function createApp(
     })().finally(() => { interactionWorldPreparation = undefined; });
     return interactionWorldPreparation;
   }
+  let gameReserved=false;
+  const simulations = registerSimulations(
+    app,store,simulation.scheduler,config.artifactDir,simulation.adapter,()=>gameReserved,
+  );
   const closeCurriculum = registerCurriculum(
     app,
     store,
@@ -1629,9 +1629,8 @@ export function createApp(
         reason: state.ready ? "" : "Prepare the dedicated curriculum world",
       };
     },
-  );
-  const simulations = registerSimulations(
-    app, store, simulation.scheduler, config.artifactDir, simulation.adapter,
+    {adapter:simulation.adapter,scheduler:simulation.scheduler,busy:simulations.busy,
+      reserve:value=>{gameReserved=value;}},
   );
   app.get("/phase3c/world", async()=>interactionWorldState());
   app.get("/phase3c/sessions", async () => interactionSessions);
@@ -1730,6 +1729,8 @@ export function createApp(
       ...(evaluation ? { combatSource: evaluation.sourceRunId, combatBaseline: evaluation.baseline,
         combatCandidate: evaluation.slot, combatPanel: evaluation.panel, combatOpponent:evaluation.opponent } : {}),
       ...(settings.duel ? {combatMirroredFrom:0} : {}),
+      ...(!evaluation && !fullRun ? {combatNeatRevision:source && !transfer
+        ? source.spec.combatNeatRevision : 2} : {}),
       combatObjective: settings.objective,
       combatDuel: settings.duel,
       combatPopulation: evaluation ? undefined : settings.population,
@@ -1891,11 +1892,14 @@ export function createApp(
     const revisionStart = input.revising ? correctiveLayout(Math.ceil(base / rounds)) : undefined;
     const skill = {
       network,
+      // A partial segment keeps its saved feature and scoring contract.
+      neatRevision: evaluate || base % rounds ? prior?.spec.skill?.neatRevision : 2 as const,
       diagnostics: true, rebatch: rebatch || undefined,
-      skillVersion,motorVersion,rehearsal:input.rehearsal,revisionStart,travelVersion, generalist:input.generalist,mixed:input.mixed,
+      skillVersion,motorVersion,rehearsal:input.rehearsal,repairs:input.repairs,revisionStart,travelVersion, generalist:input.generalist,mixed:input.mixed,
       planId: input.planId,
       segment: input.segment,
       candidate: input.slot,
+      screenSlots: input.screenSlots,
       panel: input.panel,
       recall: input.recall,
       step,
@@ -2300,6 +2304,8 @@ export function createApp(
       combatFullRunId: undefined,
       combatFullRunStage: undefined,
       combatResume: runId,
+      combatNeatRevision: completed % combatTrialPlan(1, source.spec.agents, source.spec.combatPopulation).episodesPerEvolution
+        ? source.spec.combatNeatRevision : 2,
       combatSource: undefined,
       combatTransfer: false,
       combatRebatch: false,
@@ -2435,11 +2441,10 @@ export function createApp(
           scheduler.hasMinecraftWorkers()
         )
           return;
-        const sourceId = await latestFullRunPopulation(
-          plan.stages,
-          "pvp",
-          plan.sourceRunId,
-        );
+        const protectedId=protectedTransfer(plan);
+        const sourceId = protectedId
+          ? await latestFullRunPopulation([], "pvp", protectedId)
+          : await latestFullRunPopulation(plan.stages, "pvp", plan.sourceRunId);
         if (!sourceId) {
           plan.error =
             "Finish at least one NEAT generation before changing stages; no transferable population checkpoint is available.";
@@ -2906,10 +2911,13 @@ export function createApp(
         transfer,
         { id: plan.id, stage: plan.stageIndex },
       );
+      spec.combatNeatRevision=base%length ? source?.spec.combatNeatRevision : 2;
       if (stage.duel) spec.combatMirroredFrom = firstMirror;
       const teacher =
         catalog && stage.duel
-          ? leagueOpponents(plan).at(-1)
+          // League opponents may descend from a rejected branch, with
+          // incompatible innovation IDs. Use the mob teacher for breeding.
+          ? previousStage?.champion
           : transfer && previousStage?.champion
             ? previousStage.champion
             : priorChampion(plan);
@@ -3461,7 +3469,7 @@ export function createApp(
     clearInterval(sample);
     clearInterval(prune);
     lag.disable();
-    closeCurriculum();
+    await closeCurriculum();
     await simulations.close();
     await simulation.scheduler.close();
     await simulation.server.stop();

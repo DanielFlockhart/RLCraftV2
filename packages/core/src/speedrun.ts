@@ -57,12 +57,15 @@ export function speedrunReward(finishMs?: number) {
 }
 
 export function eligibleAttempt(spec: RunSpec, world?: WorldRunContext) {
+  return spec.component === "pipeline" && !spec.simulation && standardSurvival(spec, world);
+}
+
+export function standardSurvival(spec: RunSpec, world?: WorldRunContext) {
   const setup = spec.setup,
     rules = spec.rules;
   return (
     spec.stage === "survival" &&
     spec.mode === "minecraft" &&
-    spec.component === "pipeline" &&
     !spec.preview &&
     !spec.arena &&
     !spec.curriculum &&

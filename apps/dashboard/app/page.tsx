@@ -37,7 +37,8 @@ import {
   TrainingStages,
   PlannedTrainingStage,
 } from "../components/training-stages";
-import { trainingDestination, trainingStages, type TrainingStageId } from "../lib/training-stages";
+import { TrainingRoles } from "../components/training-roles";
+import { sections as trainingSections, trainingDestination, trainingStages, type TrainingStageId } from "../lib/training-stages";
 import { InputEditor, isConnectedAgent } from "../components/inputs";
 import { AgentFleet } from "../components/agent-fleet";
 import { BackendSelector } from "../components/backends";
@@ -46,6 +47,7 @@ import { defaultInputs } from "@mlcraft/core";
 import { MinecraftIcon } from "../components/minecraft-icon";
 import { AgentDetails } from "../components/agent-details";
 import { AgentMinimap } from "../components/agent-minimap";
+import { StickingPoints } from "../components/sticking-points";
 import { SpeedrunWorkspace } from "../components/speedrun-workspace";
 import {SelectorPretraining} from "../components/selector-pretraining";
 import {SelectorReinforcement} from "../components/selector-reinforcement";
@@ -109,9 +111,10 @@ export default function Dashboard() {
     section: "",
   });
   const [manualStages, setCompletedStages] = useState<TrainingStageId[]>([]);
-  const completedStages: TrainingStageId[] = manualStages.filter(id => id !== "phase10" && id !== "phase4r" && id !== "phase4b");
+  const completedStages: TrainingStageId[] = manualStages.filter(id => id !== "phase12" && id !== "phase10" && id !== "phase4r" && id !== "phase4b");
   if (primary.data?.phase7aCheckpoint) completedStages.push("phase4b");
   if (primary.data?.phase7bCheckpoint) completedStages.push("phase4r");
+  if (primary.data?.phase12Checkpoint) completedStages.push("phase12");
   if (primary.data?.phase10Checkpoint) completedStages.push("phase10");
   const [minimapOpen, setMinimapOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -229,6 +232,9 @@ export default function Dashboard() {
     } else if (requested === "training") {
       setView(params.get("run") ? "overview" : "training");
       setSelected(params.get("run") ?? "");
+      if (!params.has("stage") && params.get("section") === "skills") {
+        setTrainingFilters({roadmap:false, search:"", section:trainingSections.skills.name});
+      }
       const next = trainingDestination(params);
       setDestination(next);
       const stage = trainingStages.find((entry) => entry.id === next.id);
@@ -539,15 +545,19 @@ export default function Dashboard() {
                   <label className="phase-check">
                     <input
                       type="checkbox"
-                      disabled={trainingStage === "phase10" || selectedTrainingStage?.phase === 7}
+                      disabled={trainingStage === "phase12" || trainingStage === "phase10" || selectedTrainingStage?.phase === 7}
                       checked={completedStages.includes(trainingStage)}
                       onChange={() => toggleStage(trainingStage)}
                     />
-                    Phase {selectedTrainingStage?.code} complete
+                    Phase {selectedTrainingStage?.code}{" "}
+                    {selectedTrainingStage?.phase === 7 || trainingStage === "phase12" || trainingStage === "phase10"
+                      ? "checkpoint saved"
+                      : selectedTrainingStage?.phase === 9 ? "reviewed" : "complete"}
                   </label>
                 </div>
               )}
               {selectedTrainingStage && <WorkspaceNav phase={selectedTrainingStage.phase} />}
+              {selectedTrainingStage && <TrainingRoles stage={selectedTrainingStage} />}
               {!trainingStage && (
                 <TrainingStages
                   runs={runs}
@@ -562,7 +572,8 @@ export default function Dashboard() {
               )}
               {trainingStage === "phase10" && <SelectorReinforcement physical={false} online={online} />}
               {trainingStage === "phase4b" && <SelectorPretraining online={online} />}
-              {trainingStage === "phase12" && <SpeedrunWorkspace online={online} runs={runs} />}
+              {trainingStage === "phase11" && <StickingPoints online={online} />}
+              {trainingStage === "phase12" && <SpeedrunWorkspace online={online} />}
               {(isCurriculum(trainingStage) || trainingStage === "phase4r") && (
                 <CurriculumWorkspace
                   key={[trainingStage, destination?.arena, destination?.configure, destination?.selector].join("/")}

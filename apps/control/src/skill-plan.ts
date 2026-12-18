@@ -5,6 +5,7 @@ import {
 } from "./skill-retention.js";
 import { playerExercise } from "../../../packages/core/src/player-lessons.js";
 import { motorStep } from "../../../packages/core/src/motor-lessons.js";
+import { miningExercise } from "../../../packages/core/src/skill-sampling.js";
 import { travelStep } from "../../../packages/core/src/travel-lessons.js";
 import {
   savedSession,
@@ -70,6 +71,7 @@ function nextTraining(p: SkillPlan) {
   p.repeatCheck = undefined;
   p.retentionStep = undefined;
   p.phase = "train";
+  p.sharedScreen=undefined;
   p.scores = [];
   p.slots = [];
   p.selected = undefined;
@@ -103,6 +105,7 @@ export function nextSkillLesson(p: SkillPlan, backwards = false) {
   } else if (p.step === skillCourse(p.settings).final) p.mixed = true;
   else p.step++;
   p.trained = 0;
+  p.reviewSpacing=undefined;
   p.revision = undefined;
   p.retentionStep = undefined;
   p.nextRequested = undefined;
@@ -139,7 +142,10 @@ export function skillTask(p: SkillPlan) {
     panel === "screen" ? p.slots[p.scores.length] : (ref?.slot ?? p.selected);
   const step = comparison ? prior!.step : p.step;
   const course = skillCourse(p.settings);
-  const correction = weak && (p.retention?.[weak.step]?.exercise ?? weak.step);
+  const track=weak && p.retention?.[weak.step];
+  const gaps=track?.exercises??[];
+  const correction = weak && ((gaps.length ? gaps[p.round%gaps.length] : undefined) ?? track?.exercise ?? weak.step);
+  const screenSlots=panel==="screen" && p.sharedScreen ? p.slots : undefined;
   const priority = correction ?? p.revision;
   const practice =
     (modernMotor(p) || p.adaptivePractice) && !panel && (!p.mixed || !!weak);
@@ -147,11 +153,15 @@ export function skillTask(p: SkillPlan) {
   return {
     ...savedSession(p.settings),
     generalist: true as const,
+    screenSlots,
+    agents:screenSlots ? Math.floor(p.settings.agents/screenSlots.length)*screenSlots.length : p.settings.agents,
     revising: practice && priority !== undefined,
+    repairs: practice && weak && correction !== undefined ? (gaps.length ? gaps : [correction]) : undefined,
     rehearsal: practice
       ? [
           ...new Set([
             ...(priority !== undefined ? [priority] : []),
+            ...gaps,
             ...(p.revision !== undefined ? [p.revision] : []),
             ...p.champions
               .filter(
@@ -176,11 +186,11 @@ export function skillTask(p: SkillPlan) {
         ? { runId: teacher.runId, slot: teacher.slot }
         : undefined,
     generations: panel
-      ? (course.examTrials(step) ?? reviewTrials(panel))
+      ? (screenSlots ? 8 : course.panelTrials(step) ?? reviewTrials(panel))
       : p.mixed
         ? 3
         : p.trained >= budget(p)
-          ? 1
+          ? (p.reviewSpacing??1)
           : Math.min(trainingBlock(p.trained), budget(p) - p.trained),
   };
 }
@@ -196,7 +206,18 @@ export function finishTraining(
   if (p.mixed && !p.champions.length) return;
   if (!p.mixed && p.trained >= 3 && p.trained < budget(p) && improving(rates))
     return;
+  // Use only the two scored scenarios for the plateau signal. Missing
+  // history or improving training results keep the normal review cadence.
+  const recent = rates.slice(-3);
+  p.trainingFlat = recent.length === 3 &&
+    Math.max(...recent) - Math.min(...recent) < .02 &&
+    Math.max(...recent) < skillCourse(p.settings).gate(p.step, p.threshold, p.settings.examThreshold);
   p.slots = finalists(slots).slice(0, 3);
+  // Freeze the format for the entire review, including restart/replay.
+  const course=skillCourse(p.settings);
+  p.sharedScreen=(!p.mixed && p.slots.length===3 && p.settings.agents>=30 &&
+    ["3B.1","3E.1","3H.1","3K.1"].includes(p.settings.network) &&
+    course.cumulative && !course.exam(p.step)) || undefined;
   p.round++;
   p.retentionStep = retentionTarget(p)?.step;
   p.phase = p.mixed ? "reference" : "screen";
@@ -208,7 +229,7 @@ export function finishPanel(p: SkillPlan, score: SkillScore) {
   if (
     score.slot !== task.slot ||
     score.panel !== task.panel ||
-    score.trials !== p.settings.agents * task.generations ||
+    score.trials !== task.agents / (task.screenSlots?.length??1) * task.generations ||
     !Number.isSafeInteger(score.wins) ||
     score.wins < 0 ||
     score.wins > score.trials
@@ -285,6 +306,13 @@ export function finishPanel(p: SkillPlan, score: SkillScore) {
       !decision.passed && !p.mixed && failed ? weakExercise(failed) : undefined;
   }
   p.retentionStep = undefined;
+  const previous=p.history.at(-1);
+  const best=(scores:SkillScore[])=>Math.max(0,...scores.filter(s=>s.panel==="screen").map(s=>s.wins/s.trials));
+  // Never stretch a confirmation or an active retention repair.
+  p.reviewSpacing=p.trainingFlat && p.trained>=budget(p) && !p.mixed && previous?.step===step &&
+    !p.champions.some(c=>c.step===step) && !retentionTarget(p,true) &&
+    best(p.scores)<gate && best(previous.scores)<gate &&
+    Math.abs(best(p.scores)-best(previous.scores))<.02 ? 2 : undefined;
   p.history.push({ source: p.source!, step, scores: p.scores });
   nextTraining(p);
 }
@@ -332,16 +360,22 @@ export async function acceptSkillRun(root: string, p: SkillPlan, run: Run) {
     if (
       spec.episodes !== task.generations ||
       skill.source !== task.sourceRunId ||
+      JSON.stringify(skill.screenSlots)!==JSON.stringify(task.screenSlots) ||
       skill.candidate !== task.slot ||
       skill.panel !== task.panel
     )
       throw Error("Wrong skill evaluation");
     const exercises: NonNullable<SkillScore["exercises"]> = {};
     const course = skillCourse(p.settings);
+    const hotbar: NonNullable<SkillScore["hotbar"]> = {};
+    const sweep =
+      task.network === "3G.1" && task.skillVersion === 2 && task.step === 0;
     const modules = course.modules.map(() => ({ wins: 0, trials: 0 }));
     let wins = 0,
       trials = 0;
     const rows = (await load("interaction-trials.jsonl")).trim().split("\n");
+    const shared=task.screenSlots?.map(slot=>({slot,wins:0,trials:0}));
+    if(rows.length!==task.generations)throw Error("Incomplete skill panel");
     for (const [i, line] of rows.entries()) {
       const row = JSON.parse(line);
       if (
@@ -354,6 +388,27 @@ export async function acceptSkillRun(root: string, p: SkillPlan, run: Run) {
         row.successes > row.trials
       )
         throw Error("Invalid skill trial");
+      if(shared) {
+        if(!Array.isArray(row.screen) || row.screen.length!==shared.length)
+          throw Error("Missing shared screen scores");
+        let successes=0;
+        for(const [j,total] of shared.entries()) {
+          const result=row.screen[j];
+          if(result?.slot!==total.slot || result.trials!==task.agents/shared.length ||
+            !Number.isSafeInteger(result.wins) || result.wins<0 || result.wins>result.trials)
+            throw Error("Invalid shared screen score");
+          total.wins+=result.wins;
+          total.trials+=result.trials;
+          successes+=result.wins;
+        }
+        if(successes!==row.successes)throw Error("Shared screen total mismatch");
+      }
+      if (sweep) {
+        const slot = (spec.seed + i) % 9;
+        if (row.player?.requestedSlot !== slot || hotbar[slot])
+          throw Error("Incorrect hotbar review position");
+        hotbar[slot] = { wins: row.successes, trials: row.trials };
+      }
       const travel = task.travelVersion === 2;
       const lesson = modernMotor(p)
         ? motorStep(task.step, i, spec.seed)
@@ -361,8 +416,18 @@ export async function acceptSkillRun(root: string, p: SkillPlan, run: Run) {
           ? playerExercise(task, i, spec.seed)
           : travel
             ? travelStep(task.step, i, spec.seed)
-            : undefined;
+            : task.network === "3C.1"
+              ? miningExercise(task.step, i, spec.seed)
+              : undefined;
       if (lesson !== undefined) {
+        // An already completed pre-upgrade practical has no variant field.
+        // Its single lesson is unambiguous. Exams must always prove coverage.
+        if (
+          task.network === "3C.1" &&
+          (course.exam(task.step) || row.mining?.variant !== undefined) &&
+          row.mining?.variant !== lesson
+        )
+          throw Error("Incorrect mining review exercise");
         if (modernMotor(p) && row.motorSkills?.lesson !== lesson)
           throw Error("Incorrect motor review exercise");
         if (
@@ -385,12 +450,20 @@ export async function acceptSkillRun(root: string, p: SkillPlan, run: Run) {
       wins += row.successes;
       trials += row.trials;
     }
-    finishPanel(p, {
+    if(shared) {
+      for(const total of shared) {
+        const score={wins:total.wins,trials:total.trials};
+        finishPanel(p,{runId:run.id,panel:"screen",...total,
+          exercises:{[task.step]:score},
+          modules:course.modules.map((_,i)=>Math.floor(task.step/course.size)===i ? score : {wins:0,trials:0})});
+      }
+    } else finishPanel(p, {
       runId: run.id,
       slot: task.slot!,
       panel: task.panel,
       wins,
       ...(course.cumulative ? { exercises, modules } : {}),
+      ...(sweep ? { hotbar } : {}),
       trials,
     });
   }

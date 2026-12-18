@@ -1,0 +1,59 @@
+{
+  "stone": {
+    "label": "Stone tools",
+    "bonus": 0.05,
+    "items": [
+      "stone_pickaxe",
+      "stone_axe",
+      "stone_shovel",
+      "stone_hoe",
+      "stone_sword"
+    ],
+    "milestone": "stone-pick",
+    "advancement": "minecraft:story/upgrade_tools"
+  },
+  "iron": {
+    "label": "Iron equipment",
+    "bonus": 0.05,
+    "items": [
+      "iron_pickaxe",
+      "iron_axe",
+      "iron_shovel",
+      "iron_hoe",
+      "iron_sword",
+      "iron_helmet",
+      "iron_chestplate",
+      "iron_leggings",
+      "iron_boots"
+    ],
+    "milestone": "armor",
+    "advancement": "minecraft:story/obtain_armor"
+  },
+  "nether": {
+    "label": "Nether entry",
+    "bonus": 0.1,
+    "milestone": "enter-nether",
+    "dimension": "the_nether"
+  },
+  "rod": {
+    "label": "Blaze rod",
+    "bonus": 0.1,
+    "items": [
+      "blaze_rod"
+    ],
+    "milestone": "rod",
+    "advancement": "minecraft:nether/obtain_blaze_rod"
+  },
+  "stronghold": {
+    "label": "Stronghold discovery",
+    "bonus": 0.1,
+    "milestone": "stronghold",
+    "advancement": "minecraft:story/follow_ender_eye"
+  },
+  "end": {
+    "label": "End entry",
+    "bonus": 0.2,
+    "milestone": "enter-end",
+    "dimension": "the_end"
+  }
+}

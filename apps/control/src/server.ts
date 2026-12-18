@@ -341,7 +341,7 @@ export class MinecraftServer {
     if (operation !== undefined && operation !== "release" &&
       !(Number.isInteger(operation) && typeof operation === "number" && operation >= 0 && operation < 128) &&
       !(typeof operation === "string" &&
-        (/^event:[0-7]:(hunger|fire|water|hostile|safe|obstruction)$/.test(operation) || /^tick:\d{1,10}$/.test(operation) || /^stream:\d{4,5}:[a-f0-9]{32}$/.test(operation))))
+        (/^course:[0-7]:[a-z]{2,16}:[01]$/.test(operation) || /^event:[0-7]:(hunger|fire|water|hostile|safe|obstruction)$/.test(operation) || /^tick:\d{1,10}$/.test(operation) || /^stream:\d{4,5}:[a-f0-9]{32}$/.test(operation))))
       throw new Error("Invalid combat arena status operation");
     return new Promise<CombatArenaSnapshot>((resolve, reject) => {
       const timeout = typeof operation === "string" && operation.startsWith("tick:") ? 60000 : 15000;

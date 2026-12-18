@@ -91,8 +91,8 @@ export const combatSessions = [
   },
   {
     id: "C6",
-    name: "Shield defence",
-    detail: "Use a shield and stone axe against a skeleton.",
+    name: "Shield-equipped skeleton fight",
+    detail: "Defeat a skeleton with a stone axe and shield available.",
     mob: "skeleton",
     weapon: "stone_axe",
     shield: true,
@@ -203,8 +203,8 @@ export const combatSessions = [
   },
   {
     id: "C18",
-    name: "Creeper fuse",
-    detail: "Approach and retreat from a creeper with a diamond sword.",
+    name: "Creeper encounter",
+    detail: "Survive and defeat a creeper with a diamond sword.",
     mob: "creeper",
     weapon: "diamond_sword",
     armor: [
@@ -324,8 +324,8 @@ export const combatSessions = [
   },
   {
     id: "C28",
-    name: "Trident throw",
-    detail: "Use a trident against a drowned.",
+    name: "Trident combat",
+    detail: "Defeat a drowned using a trident at melee or throwing range.",
     mob: "drowned",
     weapon: "trident",
     armor: [
@@ -733,6 +733,12 @@ export function combatValidationArena(id: CombatSession, seed: number, frozen = 
   // this row so validation cannot repeat a training spawn layout.
   blueprint.spawn = { x: 4 + Math.abs(seed) % 10, y: 0, z: frozen ? 17 : 16 };
   return arena;
+}
+
+// Only the training tie-break changes. Draws still count as zero wins.
+export function duelDrawCredit(health:number, opponentHealth:number) {
+  if(!(health>0 && opponentHealth>0))return 0;
+  return Math.max(-2,Math.min(2,(health-opponentHealth)/5));
 }
 
 export function combatReward(

@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import type { CombatFullRun, Run } from "@mlcraft/core";
@@ -131,8 +132,21 @@ export function createSlot(deps: {
       return segment?.spec.component === "pipeline" ? segment.id : p.source;
     }
     const stage = p.stages[p.stageIndex];
+    // A failed combat launch stays in runIds even if it never committed.
+    // Match combat recovery's source without skipping a damaged checkpoint.
+    for (const id of (
+      stage?.runIds.slice(stage.runStartIndex ?? 0) ?? []
+    ).reverse()) {
+      const run = store.getRun(id);
+      if (
+        run?.status !== "failed" ||
+        existsSync(resolve(deps.artifacts, id, "combat-commit.json")) ||
+        existsSync(resolve(deps.artifacts, id, "checkpoint.json")) ||
+        store.metrics(id, 1).length
+      )
+        return id;
+    }
     return (
-      stage?.runIds.at(-1) ??
       p.navigationSourceRunId ??
       p.stages[p.stageIndex - 1]?.runIds.at(-1) ??
       p.sourceRunId
@@ -220,6 +234,33 @@ export function createSlot(deps: {
     slot.saves[phase] = saved;
     persist();
   }
+  // Read history at worker boundaries, never on every two-second poll.
+  let sample: { key: string; gain?: number } | undefined;
+  function progress(plan: Plan) {
+    const skill = "settings" in plan;
+    const step = skill ? plan.step : plan.stageIndex;
+    const config = skill ? plan.settings : plan.stages[step];
+    const key = [
+      plan.id,
+      step,
+      skill ? plan.segment : plan.stages[step]?.runIds.length,
+    ].join("/");
+    if (sample?.key !== key) {
+      sample = {
+        key,
+        gain: config?.population
+          ? store.heldOutGain(
+              plan.id,
+              step,
+              !skill,
+              config.agents,
+              config.population,
+            )
+          : undefined,
+      };
+    }
+    return rotationProgress(plan, sample.gain);
+  }
   function report(status: SlotReport["status"], plan?: Plan): SlotReport {
     const saved: RotationStatus["saved"] = {};
     for (const [key, entry] of Object.entries(slot.saves))
@@ -228,7 +269,7 @@ export function createSlot(deps: {
       status,
       saved,
       error: plan?.error,
-      progress: plan && rotationProgress(plan),
+      progress: plan && progress(plan),
     };
   }
   function live() {
@@ -268,6 +309,7 @@ export function createSlot(deps: {
         if (p.status === "running" || prior?.id !== p.id || slot.id === p.id)
           await save(p);
       }
+      sample = undefined;
       slot.mode = "ready";
       slot.id = undefined;
       slot.phase = undefined;

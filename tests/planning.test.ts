@@ -179,86 +179,147 @@ import type { Scheduler } from "../apps/control/src/scheduler.js";
 import type { GoalModelManager } from "../apps/control/src/goal-models.js";
 import type { Run } from "@mlcraft/core";
 
-test("observer runs independently, only an opted-in preview may dispatch, and rechecks collection", async () => {
-  const db = new Store(":memory:"),
-    app = Fastify(),
-    root = mkdtempSync(join(tmpdir(), "planner-"));
-  const runId = randomUUID(),
-    user = "rl_" + runId.slice(0, 6) + "_0";
-  const run = {
-    id: runId,
-    spec: { mode: "minecraft", backend: "mineflayer", preview: false },
-    episode: 1,
-    status: "running",
-    world: { generationId: "earth" },
-  } as Run;
-  db.saveRun(run);
-  db.saveAgents([{ ...agent, id: runId + ":0", username: user, runId }]);
-  mkdirSync(join(root, runId));
-  let calls = 0,
-    checks = 0,
-    at = 0;
-  const scheduler = {
-    observeAgent: async () => {
-      const f = frame((at = Math.max(at + 1, Date.now())));
-      if (calls && ++checks >= 2)
-        f.channels["self.inventory"].data = {
-          slots: [{ slot: 36, item: { name: "oak_log", count: 1 } }],
-        };
-      return f;
+for (const chained of [false, true])
+  test(
+    chained
+      ? "one opt-in dispatches mining then crafting using fresh inventory evidence"
+      : "observer runs independently, only an opted-in preview may dispatch, and rechecks collection",
+    async () => {
+      const db = new Store(":memory:"),
+        app = Fastify(),
+        root = mkdtempSync(join(tmpdir(), "planner-"));
+      const runId = randomUUID(),
+        user = "rl_" + runId.slice(0, 6) + "_0";
+      const run = {
+        id: runId,
+        spec: {
+          mode: "minecraft",
+          backend: "mineflayer",
+          preview: false,
+          component: "environment",
+          stage: "movement",
+        },
+        episode: 1,
+        status: "running",
+        world: { generationId: "earth" },
+      } as Run;
+      db.saveRun(run);
+      db.saveAgents([{ ...agent, id: runId + ":0", username: user, runId }]);
+      mkdirSync(join(root, runId));
+      const actions: string[] = [];
+      let calls = 0,
+        checks = 0,
+        at = 0;
+      const scheduler = {
+        observeAgent: async () => {
+          const f = frame((at = Math.max(at + 1, Date.now())));
+          if (calls && ++checks >= 2)
+            f.channels["self.inventory"].data = {
+              slots: [
+                {
+                  slot: 36,
+                  item:
+                    calls === 2
+                      ? { name: "oak_planks", count: 4 }
+                      : { name: "oak_log", count: 1 },
+                },
+              ],
+            };
+          return f;
+        },
+        pilot: async (
+          _id: string,
+          _user: string,
+          request: { skill: string },
+        ) => {
+          actions.push(request.skill);
+          calls++;
+          return {
+            status: "SUCCESS",
+            state_delta: { targetRemoved: true },
+            metrics: { actions: 2 },
+            duration_ms: 20,
+          };
+        },
+      } as unknown as Scheduler;
+      const stop = registerPlanning(
+        app,
+        db,
+        scheduler,
+        {} as GoalModelManager,
+        process.cwd(),
+        root,
+        "python",
+      );
+      try {
+        const response = await app.inject({
+          method: "POST",
+          url: "/planning/watch",
+          payload: {
+            runId,
+            username: user,
+            ...(chained
+              ? {
+                  objective: "item:oak_planks",
+                  previewMode: "skills",
+                  amount: 4,
+                }
+              : { objective: "wood" }),
+          },
+        });
+        assert.equal(response.statusCode, 200, response.body);
+        const id = response.json().id,
+          url = "/planning/" + id;
+        assert.equal(
+          (await app.inject({ url: "/planning" })).json().sessions[0].id,
+          id,
+        );
+        const command = (action: string) =>
+          app.inject({
+            method: "POST",
+            url: url + "/action",
+            payload: { action },
+          });
+        assert.ok((await command("start")).statusCode >= 400);
+        assert.equal(calls, 0);
+        run.spec.preview = true;
+        run.spec.component = "evaluation";
+        db.saveRun(run);
+        assert.ok((await command("start")).statusCode >= 400);
+        run.spec.component = "environment";
+        db.saveRun(run);
+        assert.equal((await command("start")).statusCode, 200);
+        assert.equal((await command("pause")).statusCode, 200);
+        await new Promise((resolve) => setTimeout(resolve, 550));
+        assert.equal(calls, 0);
+        assert.equal((await command("start")).statusCode, 200);
+        for (let i = 0; i < 30 && !db.experiences(id, 0).length; i++)
+          await new Promise((r) => setTimeout(r, 100));
+        if (chained) {
+          for (let i = 0; i < 35 && db.experiences(id, 0).length < 2; i++)
+            await new Promise((r) => setTimeout(r, 100));
+          assert.deepEqual(actions, ["MINE", "CRAFT"]);
+          assert.ok(db.experiences(id, 0).every((e) => e.verified));
+          const view = (await app.inject({ url })).json();
+          assert.equal(view.plans[0].status, "completed");
+          assert.equal(view.pilot, false);
+          return;
+        }
+        assert.equal(calls, 1);
+        assert.ok(checks >= 2);
+        assert.equal(db.experiences(id, 0)[0]?.verified, true);
+        assert.equal(db.experiences(id, 0)[0].context?.item, "oak_log");
+        assert.equal(db.experiences(id, 0)[0].goalLabel, "acquire:oak_log");
+        assert.equal(db.experiences(id, 0)[0].progress, 1);
+        const view = (await app.inject({ url })).json();
+        assert.equal(view.plans[0].status, "completed");
+        await command("unwatch");
+        assert.equal((await app.inject({ url })).json().watch, false);
+      } finally {
+        await stop();
+        db.close();
+        await app.close();
+        rmSync(root, { recursive: true, force: true });
+      }
     },
-    pilot: async () => {
-      calls++;
-      return {
-        status: "SUCCESS",
-        state_delta: { targetRemoved: true },
-        metrics: { actions: 2 },
-        duration_ms: 20,
-      };
-    },
-  } as unknown as Scheduler;
-  const stop = registerPlanning(
-    app,
-    db,
-    scheduler,
-    {} as GoalModelManager,
-    process.cwd(),
-    root,
-    "python",
   );
-  try {
-    const response = await app.inject({
-      method: "POST",
-      url: "/planning/watch",
-      payload: { runId, username: user, objective: "wood" },
-    });
-    assert.equal(response.statusCode, 200, response.body);
-    const id = response.json().id,
-      url = "/planning/" + id;
-    assert.equal(
-      (await app.inject({ url: "/planning" })).json().sessions[0].id,
-      id,
-    );
-    const command = (action: string) =>
-      app.inject({ method: "POST", url: url + "/action", payload: { action } });
-    assert.ok((await command("start")).statusCode >= 400);
-    assert.equal(calls, 0);
-    run.spec.preview = true;
-    db.saveRun(run);
-    assert.equal((await command("start")).statusCode, 200);
-    for (let i = 0; i < 30 && !db.experiences(id, 0).length; i++)
-      await new Promise((r) => setTimeout(r, 100));
-    assert.equal(calls, 1);
-    assert.ok(checks >= 2);
-    assert.equal(db.experiences(id, 0)[0]?.verified, true);
-    const view = (await app.inject({ url })).json();
-    assert.equal(view.plans[0].status, "completed");
-    await command("unwatch");
-    assert.equal((await app.inject({ url })).json().watch, false);
-  } finally {
-    await stop();
-    db.close();
-    await app.close();
-    rmSync(root, { recursive: true, force: true });
-  }
-});

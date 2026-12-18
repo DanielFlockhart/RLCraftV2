@@ -17,6 +17,7 @@ import {
 import type { Metric, Run } from "@mlcraft/core";
 import {
   matchesPhase,
+  previousStageNames,
   trainingGroups,
   trainingGroup,
   trainingSections,
@@ -235,6 +236,7 @@ export function TrainingStages({
   const query = search.trim().toLowerCase();
   const matches = (stage: Stage) =>
     matchesPhase(stage, query) ?? [
+      previousStageNames(stage),
       stage.name,
       "phase " + stage.code,
       trainingGroup(stage).name,
@@ -368,7 +370,7 @@ export function TrainingStages({
         {showRoadmap && stages.length > 0 && (
           <p className={styles.hint}>
             {completedStages.length} of {trainingStages.length} stages marked
-            complete. Phases 7 and 10 are checked automatically as selector checkpoints are saved. Other checks are personal.
+            complete. A saved selector checks off 7A, 7B, 10 or 12. Other checks are personal. Phase 9 qualification comes from evaluation results.
           </p>
         )}
         {trainingGroups.map(({ phase, stages: members, name, parent, label }) => {
@@ -398,7 +400,12 @@ export function TrainingStages({
                             <MinecraftIcon name={stage.icon} size={31} />
                           </span>
                           <div>
-                            <span className={styles.code}>Phase {stage.code}</span>
+                            <span className={styles.code}>
+                              Phase {stage.code}
+                              {stage.phase === 9 ? " · Test only" :
+                                stage.phase === 8 ? " · Trains a skill" :
+                                stage.phase === 7 || stage.phase === 12 || stage.phase === 10 ? " · Trains the selector" : ""}
+                            </span>
                             <h3>{name}</h3>
                           </div>
                           <ArrowUpRight size={18} />
@@ -423,7 +430,7 @@ export function TrainingStages({
                   <input
                     type="checkbox"
                     aria-label={`Mark all of ${name} complete`}
-                    disabled={phase === 10 || phase === 7}
+                    disabled={phase === 12 || phase === 10 || phase === 7}
                     checked={members.every((stage) => completedStages.includes(stage.id))}
                     onChange={() => onTogglePhase(members.map((stage) => stage.id))}
                   />
@@ -439,7 +446,7 @@ export function TrainingStages({
                     <input
                       type="checkbox"
                       aria-label={`Mark ${stage.name} complete`}
-                      disabled={stage.id === "phase10" || stage.phase === 7}
+                      disabled={stage.id === "phase12" || stage.id === "phase10" || stage.phase === 7}
                       checked={completedStages.includes(stage.id)}
                       onChange={() => onToggleStage(stage.id)}
                     />

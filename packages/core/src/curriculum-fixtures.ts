@@ -1,3 +1,4 @@
+import { buildExpedition } from "./expeditions.js";
 import { skillFixture } from "./skill-arenas.js";
 import {
   allLessons as lessons,
@@ -32,6 +33,8 @@ export function buildScenario(
     job.heldOut,
   );
   const variant = job.difficulty === 1 ? 0 : scenarioSeed;
+  const expedition=buildExpedition(lesson,job,variant,agents);
+  if(expedition)return {...expedition,events:undefined,seed:scenarioSeed,replaySeed};
   const dynamicSurvival =
     !!job.composition.arbitration && ["9F.3", "9F.4"].includes(job.lesson);
   const steps = (dynamicSurvival ? lesson.steps.slice(1) : lesson.steps).map(

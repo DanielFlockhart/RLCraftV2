@@ -62,7 +62,7 @@ export function useSelectorTraining(
               ? catalog.selectorContextVersion === 2
               : phase === "7B"
                 ? catalog.skillScenarios === true
-                : catalog.requiredSelectorUpdate === true,
+                : catalog.requiredSelectorUpdate === true && catalog.fullGame === true,
           );
           history(models);
           load(configs);

@@ -47,6 +47,14 @@ export type Objective = {
   safe?: boolean;
   flow?: Point;
   portions?: boolean;
+  minHeight?: number;
+  submerged?: boolean;
+  exact?: boolean;
+  ordered?: boolean;
+  animalStart?: Point;
+  reacquire?: boolean;
+  hidden?: boolean;
+  separate?: boolean;
 };
 export type PlayerTask = {
   lesson: number;
@@ -74,6 +82,7 @@ export function playerFixture(
     lesson,
     sample.key(lesson),
     sample.partition,
+    (seed + sample.ordinal) % 9,
   );
 }
 
@@ -82,6 +91,7 @@ export function buildPlayerFixture(
   lesson: number,
   seed: number,
   partition: PlayerTask["partition"],
+  slot = seed % 9,
 ): SkillFixture {
   const stage = playerStage(session.network)!;
   const m = Math.floor(lesson / 8),
@@ -289,6 +299,7 @@ export function buildPlayerFixture(
         }
         craft("stick", 4, false);
         craft(i === 2 ? "wooden_axe" : "wooden_pickaxe");
+        if (i === 2) goal("equip", spawn, "wooden_axe");
       }
     }
     if (
@@ -403,7 +414,7 @@ export function buildPlayerFixture(
     } else if (m === 4) {
       spawn.y = 2;
       stone(p(-3, -1), p(3, 2, 1));
-      stone(p(-3, 7), p(3, 9, i === 6 ? 2 : 1));
+      stone(p(-3, 7), p(3, 9, i === 6 || i === 3 ? 2 : 1));
       if (i === 1) block("water", p(-3, 3), p(3, 6));
       if (i === 2) {
         stone(p(-2, 3), p(-1, 6));
@@ -415,6 +426,11 @@ export function buildPlayerFixture(
         if (i === 2 || i === 0) build(1, b, 1, material, point(dir, 0, 0));
         if ((i === 3 && b >= 5) || (i === 6 && b === 6)) build(0, b, 2);
         if (i === 2) build(1, b, 2, "oak_fence");
+      }
+      walk(p(0, 2, 2));
+      for (const b of [4, 6, 8]) {
+        const height = (i === 3 && b >= 5) || (i === 6 && b >= 6) ? 3 : 2;
+        goal("walk", p(0, b, height), "", 1, { safe: true, minHeight: 2 });
       }
     } else {
       if (i === 0) {
@@ -433,11 +449,17 @@ export function buildPlayerFixture(
         build(1, 3);
       }
       if (i === 3) {
-        for (let h = 0; h < 3; h++) {
-          build(-1, 3, h);
-          build(1, 3, h);
+        // Build the back first, then the two sides. Leave a two-high doorway
+        // and extend the roof towards the player from the back wall.
+        for (let b = 5; b >= 3; b--) {
+          for (let h = 0; h < 3; h++) {
+            build(-1, b, h);
+            if (b === 5) build(0, b, h);
+            build(1, b, h);
+          }
+          if (b !== 5) build(0, b, 2, material, point(0, 0, 1));
         }
-        build(0, 3, 2, material, point(dir, 0, 0));
+        walk(p(0, 4), true);
       }
       if (i === 4 || i === 5)
         for (let a = -2; a <= 2; a++)
@@ -448,7 +470,9 @@ export function buildPlayerFixture(
         build(1, 3, 0, "chest");
       }
     }
-    for (const name of new Set(objectives.map((a) => a.item)))
+    for (const name of new Set(
+      objectives.filter((o) => o.kind === "place").map((a) => a.item),
+    ))
       put(
         name,
         objectives.filter((a) => a.item === name).length +
@@ -477,7 +501,9 @@ export function buildPlayerFixture(
         put("stone_axe");
         put("iron_pickaxe");
       }
-      put(tool, 1, i === 1 ? 9 + rand(27) : 3 + rand(6));
+      put(tool, 1, i === 0 ? slot : i === 1 ? 9 + rand(27) : 3 + rand(6));
+      if (i === 0 && partition !== "train")
+        put("stone_axe", 1, (slot + 1 + rand(8)) % 9);
       goal("equip", spawn, tool);
       if (i === 6) {
         put("iron_pickaxe", 1, 12);
@@ -651,11 +677,17 @@ export function buildPlayerFixture(
         if (i === 2 || i === 5) basin(at);
         if (i === 5) stone(p(-1, 3), p(-1, 3, 2));
         if (i === 4) {
-          stone(p(0, 5));
-          block("water", p(0, 5, 1));
+          // A real pour creates a flowing decoy. Isolate the requested source.
+          stone(p(-1, -1), p(1, 0));
+          spawn.y = 1;
+          for (const a of [-1, 1]) stone(p(a, 1), p(a, 6));
+          put("water_bucket");
+          pour(p(0, 3), p(0, 5));
+          Object.assign(at, p(-3, 0, 1));
+          stone(p(-3, 0));
         }
         block("water", at);
-        put("bucket", 1, i === 6 ? 4 : 0);
+        if (i !== 4) put("bucket", 1, i === 6 ? 4 : 0);
         fill(at);
       } else if (m === 4) {
         put("water_bucket");
@@ -677,13 +709,15 @@ export function buildPlayerFixture(
         } else
           pour(
             at,
-            i === 3
-              ? p(0, 5)
-              : i === 4
-                ? p(0, 4)
-                : i === 5
-                  ? p(0, 4, 1)
-                  : undefined,
+            i === 1
+              ? p(0, 6)
+              : i === 3
+                ? p(0, 5)
+                : i === 4
+                  ? p(0, 4)
+                  : i === 5
+                    ? p(0, 4, 1)
+                    : undefined,
           );
       } else {
         if (i === 1 || i === 2 || i === 5) {
@@ -705,8 +739,13 @@ export function buildPlayerFixture(
           block("water", at);
           if (i === 4) {
             block("water", p(-3, 5), p(3, 6));
-            block("water", far);
-            fill(far);
+            stone(p(-3, 7), p(3, 8));
+            // Isolate the source beyond the channel from the crossing itself.
+            const pool = p(0, 10);
+            basin(pool);
+            block("water", pool);
+            walk(p(0, 8, 1), true, true);
+            fill(pool);
           } else {
             fill(at);
             if (i === 3) {
@@ -738,11 +777,23 @@ export function buildPlayerFixture(
       if (i === 6) stone(p(-4, 6), p(0, 6, depth + 1));
       const raised = i === 3 || i === 6;
       if (raised) stone(p(-4, 10, depth), p(4, 11, depth));
+      if (m === 0 && (i === 2 || i === 5)) {
+        goal("walk", p(0, i === 2 ? 4 : 6, depth - 2), "", 1, {
+          safe: true,
+          submerged: true,
+        });
+      }
       walk(p(side, 10, depth + Number(raised)), true, true);
+      if (raised) objectives.at(-1)!.minHeight = depth + 1;
     } else if (m === 1 || (m === 4 && i === 3)) {
       if (i === 0 || m === 4) {
+        stone(p(-2, -2), p(2, -2, 1));
+        for (const a of [-2, 2]) stone(p(a, -1), p(a, 2, 1));
         stone(p(-2, 2), p(2, 6));
-        walk(p(0, 5, 1));
+        stone(p(-2, 2, 1), p(-1, 2, 1));
+        stone(p(1, 2, 1), p(2, 2, 1));
+        walk(p(0, 5, 1), true);
+        objectives.at(-1)!.minHeight = 0;
       } else if (i === 1 || i === 5) {
         screen();
         stone(p(-2, 0), p(-2, 3, 2));
@@ -771,6 +822,7 @@ export function buildPlayerFixture(
         stone(p(-2, -1), p(2, 3));
         stone(p(-2, 6), p(2, 10));
         walk(p(0, 8, 1), true);
+        objectives.at(-1)!.minHeight = 1;
       } else {
         const hazard =
           m === 2
@@ -835,7 +887,7 @@ export function buildPlayerFixture(
         goal("consume", spawn, item, n);
       }
       if (setup.health < 20)
-        goal("heal", spawn, "", i === 5 ? 4 : i === 1 ? 3 : 1);
+        goal("heal", spawn, "", i === 5 ? 6 : i === 1 ? 3 : 1);
     }
   }
 
@@ -876,9 +928,13 @@ export function buildPlayerFixture(
       if (i === 1) {
         stone(p(-4, 4), p(-1, 4, 2));
         if (m === 2) stone(p(1, 4), p(4, 4, 2));
+        else block("stone_slab", p(0, 4));
         at = p(0, 8);
       }
-      if (i === 2) stone(p(2, 2), p(2, 7, 2));
+      if (i === 2) {
+        stone(p(2, 2), p(2, 7, 2));
+        if (m === 2) stone(p(-2, 2), p(-2, 7, 2));
+      }
       if (i === 4) {
         stone(at);
         at = { ...at, y: 1 };
@@ -886,7 +942,11 @@ export function buildPlayerFixture(
       if (i === 5) {
         spawn.y = 1;
         stone(p(-3, -1), p(3, 5));
-        if (m === 2) stone(p(-2, 10), p(2, 11));
+        if (m === 2) {
+          stone(p(-2, 10), p(2, 11));
+          for (const a of [-2, 2]) stone(p(a, 6), p(a, 9));
+          at = p(0, 8);
+        }
       }
       if (i === 6) {
         stone(p(-3, 3), p(0, 3, 2));
@@ -917,14 +977,24 @@ export function buildPlayerFixture(
       at = p(side, 7);
       block("water", p(side, 9, 1));
     }
-    if (m === 5 && i === 4) screen();
+    if (m === 5 && i === 4) {
+      // First see an item through a gap, then reach it from behind a barrier.
+      stone(p(-3, 4), p(-1, 4, 2));
+      stone(p(1, 4), p(3, 4, 2));
+      at = p(0, 8);
+    }
     if (m === 5 && i === 5) stone(p(-2, 1), p(-2, 6, 2));
     drop(at, item, n);
-    goal("pickup", at, item, n, { safe: m === 4 && i === 5 });
+    if (m === 3 && i === 4) drop(p(-4, 2), item, 2);
+    goal("pickup", at, item, n, {
+      safe: m === 4 && i === 5,
+      exact: m === 3 && i === 4,
+      reacquire: m === 5 && i === 4,
+    });
     if ((m === 3 && i >= 5) || (m === 5 && i >= 3)) {
       const name = i === 5 && m === 3 ? item : "diamond";
       drop(p(-4, 3), name);
-      goal("pickup", p(-4, 3), name);
+      goal("pickup", p(-4, 3), name, 1, { ordered: m === 5 && i === 5 });
       if (i === 6 && m === 5) {
         drop(p(4, 4), "stick", 2);
         goal("pickup", p(4, 4), "stick", 2);
@@ -950,7 +1020,7 @@ export function buildPlayerFixture(
       ? p(0, 7)
       : m === 0 && i === 4
         ? p(0, 6, 1)
-        : i === 0 || i === 2
+        : i === 0 || (i === 2 && m !== 4)
           ? near
           : far;
     if (at.y) stone(p(0, 6));
@@ -986,7 +1056,12 @@ export function buildPlayerFixture(
         1,
         { animal },
       );
-    if (m === 0) goal("focus", at, "", i === 2 ? 5 : 2, { animal });
+    if (m === 0)
+      goal("focus", at, "", i === 2 ? 5 : 2, {
+        animal,
+        hidden: i === 5 || i === 6,
+        reacquire: i === 6,
+      });
     if (m === 1) {
       milk();
       if (i === 6) milk();
@@ -1008,9 +1083,12 @@ export function buildPlayerFixture(
     if (m === 4) {
       if (i === 6) screen(4);
       if (i === 4 || i === 5) mob("sheep", p(3, 6));
+      if (i === 5) block("oak_fence", p(2, 3), p(2, 10));
       if ([1, 2, 5].includes(i))
         goal("lead", p(0, 1), animal === "pig" ? "carrot" : "wheat", 1, {
           animal,
+          animalStart: at,
+          separate: i === 5,
         });
       else feed();
     }
@@ -1031,6 +1109,8 @@ export function buildPlayerFixture(
         }
       }
     }
+    if (m === 1 && i === 3) objectives[0].animalStart = at;
+    if (m === 5 && i === 0) objectives[0].hidden = true;
     const stock = objectives.filter((o) => o.animal && o.item);
     if (m === 3 && i === 0) put("carrot");
     if (m === 2 && i === 5) put("wheat");
@@ -1059,7 +1139,13 @@ export function buildPlayerFixture(
     if (m === 0 && i === 2) stone(p(-3, 6), p(3, 6));
     if (m === 0 && i === 6) stone(p(-1, 2, deep), p(0, 2, deep + 1));
     const launch = p(
-      m === 0 && i === 6 ? 3 : m === 1 && i === 4 ? 2 : i === 4 ? 1 : side,
+      m === 0 && i === 6
+        ? 3
+        : m === 1 && i === 4
+          ? 2
+          : (m === 1 && i === 5) || i === 4
+            ? 1
+            : side,
       m === 1 && i === 1 ? 4 : 3,
       deep - 1,
     );
@@ -1072,6 +1158,10 @@ export function buildPlayerFixture(
     if ((m === 0 && i === 4) || (m === 1 && i === 5)) {
       pier(-3, 2, -1, 4);
       pier(3, 2, 4, 4);
+      if (m === 1) {
+        // Block direct boarding, never the launch water or the hull.
+        stone(p(0, 1, deep), p(0, 1, deep + 1));
+      }
     }
     const sail = (a: number, b: number, stop = false, reverse = false) =>
       goal("sail", p(a, b, deep), "", 1, { stop, reverse });
@@ -1086,7 +1176,11 @@ export function buildPlayerFixture(
         sail(0, 4, false, true);
       } else {
         if (i === 6) sail(2, 5);
-        sail(i === 3 ? -3 : i === 5 ? 3 : 0, [5, 6, 9, 6, 4, 8, 9][i], i === 1);
+        sail(
+          i === 3 ? -3 * dir : i === 5 ? 3 : 0,
+          [5, 6, 9, 6, 4, 8, 9][i],
+          i === 1,
+        );
       }
     }
     if (m === 3) {
@@ -1143,6 +1237,7 @@ export function buildPlayerFixture(
       const home = back || (m === 4 && i === 4) || (m === 5 && i === 3);
       if (m === 4 && i === 3) stone(p(-2, 12, deep), p(2, 12, deep));
       walk(p(0, home ? 0 : 12, deep + Number(m === 4 && i === 3)));
+      if (m === 4 && i === 3) objectives.at(-1)!.minHeight = deep + 1;
     }
   }
   const branch = (stage +

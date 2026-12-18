@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import type { AgentState, Run } from "@mlcraft/core";
 import {
+  curriculumVersion,
   curriculum as phase9,
   lessons as phase9Lessons,
   arbitrationStages,
@@ -47,6 +48,7 @@ import { defaults } from "../../../packages/core/src/arbitration";
 import { SelectorReinforcement } from "./selector-reinforcement";
 import { base, readCurriculum as read } from "./use-selector-training";
 import type { SelectorJob as Selector } from "../../../packages/core/src/skill-selector";
+import { assessmentRuns } from "../lib/training-progress";
 const tabs = [
   "Training",
   "Overview",
@@ -114,6 +116,7 @@ export function CurriculumWorkspace({
   const phase4 = isArbitration(stage),
     curriculum = phase4 ? arbitrationStages : phase9,
     lessons = phase4 ? arbitrationLessons : phase9Lessons;
+  const [compatible,setCompatible]=useState<boolean>();
   const [supportsSelector, setSupportsSelector] = useState<boolean>();
   const [selectors, setSelectors] = useState<Selector[]>([]),
     [model, setModel] = useState(""),
@@ -207,9 +210,10 @@ export function CurriculumWorkspace({
     };
   }, [online, needsInventory, version]);
   const config = configs.find((c) => c.id === composition) ?? configs[0];
+  const assessments = assessmentRuns(jobs, phase4);
   const current =
-    jobs.find((r) => r.id === id) ??
-    jobs.find((r) =>
+    (tab === "Live" ? jobs : assessments).find((r) => r.id === id) ??
+    assessments.find((r) =>
       !group
         ? r.queue[0].startsWith("9")
         : r.queue.some((k) => k.startsWith(group.code + ".")),
@@ -260,7 +264,10 @@ export function CurriculumWorkspace({
     fetch("/api/control/arbitration/catalog")
       .then((r) => r.json())
       .then((c) => {
-        if (live) setSupportsSelector(c.skillSelectorVersion === 2);
+        if (live) {
+          setCompatible(c.version===curriculumVersion);
+          setSupportsSelector(c.skillSelectorVersion === 2);
+        }
       })
       .catch(() => {
         if (live) setSupportsSelector(false);
@@ -388,7 +395,7 @@ export function CurriculumWorkspace({
         .filter((t) => phase4 || !["Training", "Comparison"].includes(t))
         .map((t) => (
           <button key={t} aria-pressed={tab === t} onClick={() => show(t)}>
-            {phase4 && t === "Overview" ? "Arena lessons" : t}
+            {phase4 && t === "Overview" ? "Arena lessons" : t === "Training" ? "Train selector" : t}
           </button>
         ))}
     </div>
@@ -412,7 +419,7 @@ export function CurriculumWorkspace({
         <div className={s.line}>
           <Link href={href(phase4 ? "phase4r" : "phase9")}>
             <Layers3 size={16} />
-            {phase4 ? "Skill arbitration" : "Curriculum"}
+            {phase4 ? "7B · Arena lessons" : "9 · Integration tests"}
           </Link>
           <span> / </span>
           <select
@@ -431,8 +438,16 @@ export function CurriculumWorkspace({
               </option>
             ))}
           </select>
-          <span className={s.pill}>{status}</span>
+          <span className={s.pill}>{active?.fineTuneSelector ? "Selector " + status : status}</span>
         </div>
+        <p>
+          {phase4 ? (
+            <>Practise or compare saved agents with fixed weights. Use <button onClick={() => show("Training")}>Train selector</button> to save a new 7B checkpoint.</>
+          ) : (
+            <>Test a saved agent with all weights frozen. Evaluation, Full Curriculum and
+              Regression can qualify lessons. Practice and Diagnostic runs help identify weak skills.</>
+          )}
+        </p>
         <div className={s.stats}>
           {stats.map(([k, v]) => (
             <div key={k}>
@@ -470,55 +485,48 @@ export function CurriculumWorkspace({
         </div>
       </div>
       {!phase4 && navigation}
+      {!phase4 && compatible===false && <p className={s.problem}>The controller uses an earlier curriculum. Restart the updated controller and Paper at a safe training break to run all 56 lessons.</p>}
       {error && (
         <div role="alert" className={s.problem}>
           {error} <button onClick={() => warn("")}>Dismiss</button>
         </div>
       )}
-      {active?.fineTuneSelector && active.cursor >= active.queue.length ? (
+      {active && (
         <div className={s.line}>
           <Activity size={15} />
-          Updating the skill selector
-          <Link
-            href={href(
-              active.mode === "Skill scenarios" ? "phase4r" : "phase10",
-            )}
-          >
-            View selector training
-          </Link>
+          {active.fineTuneSelector ? (
+            <>
+              {active.speedrun?"12":active.mode === "Skill scenarios" ? "7B" : "10"} · Selector training · {active.status}
+              <Link href={href(active.speedrun?"phase12":active.mode === "Skill scenarios" ? "phase4r" : "phase10")}>
+                View selector training
+              </Link>
+            </>
+          ) : (
+            <>
+              {active.mode} ·{" "}
+              {stageCode(active.queue[Math.floor(active.cursor / active.compositions.length)] ?? "Finished")}
+              {" "}· {active.status}
+            </>
+          )}
+          {(!active.fineTuneSelector || active.cursor < active.queue.length) && (
+            <>
+              <button onClick={() => { select(active.id); show("Live"); }}>
+                Monitor
+              </button>
+              {[active.status === "paused" ? "resume" : "pause", "cancel"].map(
+                (action) => (
+                  <button
+                    key={action}
+                    disabled={busy || !online}
+                    onClick={() => act("/runs/" + active.id + "/" + action)}
+                  >
+                    {action}
+                  </button>
+                ),
+              )}
+            </>
+          )}
         </div>
-      ) : (
-        active && (
-          <div className={s.line}>
-            <Activity size={15} />
-            {active.mode} ·{" "}
-            {stageCode(
-              active.queue[
-                Math.floor(active.cursor / active.compositions.length)
-              ] ?? "Finished",
-            )}{" "}
-            · {active.status}
-            <button
-              onClick={() => {
-                select(active.id);
-                show("Live");
-              }}
-            >
-              Monitor
-            </button>
-            {[active.status === "paused" ? "resume" : "pause", "cancel"].map(
-              (a) => (
-                <button
-                  key={a}
-                  disabled={busy || !online}
-                  onClick={() => act("/runs/" + active.id + "/" + a)}
-                >
-                  {a}
-                </button>
-              ),
-            )}
-          </div>
-        )
       )}
       {tab === "Overview" && (
         <>
@@ -757,6 +765,7 @@ export function CurriculumWorkspace({
                   !!active ||
                   !config ||
                   !world?.ready ||
+                  (!phase4 && !compatible) ||
                   (mode === "Comparison" &&
                     (!compare || compare === config?.id)) ||
                   (mode !== "Regression" && !!planReasons(lesson))
@@ -898,7 +907,7 @@ export function CurriculumWorkspace({
                           ? m.method === "reinforce"
                             ? m.stage === "7B"
                               ? "7B reinforcement learning"
-                              : "Phase 10 RL"
+                              : m.stage==="12" ? "Phase 12 speed training" : "Phase 10 RL"
                             : "7A supervised"
                           : "Legacy selector"}{" "}
                         {short(m.id)}{" "}
@@ -1043,11 +1052,9 @@ export function CurriculumWorkspace({
       )}
       {tab === "History" && (
         <section className={s.card}>
-          <h3>Curriculum runs</h3>
-          {!jobs.length && <p>No recorded runs.</p>}
-          {jobs
-            .filter((r) => r.queue[0].startsWith(phase4 ? "4" : "9"))
-            .map((r) => (
+          <h3>{phase4 ? "Arena runs" : "Integration test history"}</h3>
+          {!assessments.length && <p>No recorded runs.</p>}
+          {assessments.map((r) => (
               <div key={r.id} className={s.row}>
                 <div>
                   <strong>
@@ -1089,7 +1096,9 @@ export function CurriculumWorkspace({
             <section className={s.card}>
               <div className={s.line}>
                 <h3>
-                  {current.mode} · {short(current.id)}
+                  {current.fineTuneSelector
+                    ? current.speedrun ? "12 · Speed training" : current.mode === "Skill scenarios" ? "7B · Selector training" : "10 · Progression training"
+                    : current.mode} · {short(current.id)}
                 </h3>
                 <span>{current.status}</span>
                 <button onClick={() => show("History")}>Switch run</button>

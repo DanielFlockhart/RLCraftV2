@@ -47,6 +47,7 @@ export abstract class NeatTrainer<
       transition.reward,
       transition.won === true,
       this.behavior(index, transition),
+      transition.skillExercise,
     );
   }
   async endEpisode(_episode: number) {

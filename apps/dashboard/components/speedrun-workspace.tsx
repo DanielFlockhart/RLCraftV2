@@ -3,14 +3,30 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { Flag, Timer, LockKeyhole, Play } from "lucide-react";
-import { DEFAULT_TRAINING_RULES, type Run } from "@mlcraft/core";
+import { speedGameLesson } from "../../../packages/core/src/curriculum";
+import type { SelectorJob } from "../../../packages/core/src/skill-selector";
 import {
   speedrunGate,
   splitNames,
   type Split,
   type SpeedrunReport,
 } from "../../../packages/core/src/speedrun";
-import { active } from "../lib/training-progress";
+type SpeedState = SpeedrunReport & {
+  agents?: {
+    id: string;
+    name: string;
+    report: Omit<SpeedrunReport, "trainerAvailable">;
+  }[];
+  busy?: boolean;
+  latest?: {
+    id: string;
+    agent: string;
+    status: string;
+    reason?: string;
+    model?: SelectorJob;
+    splits?: Partial<Record<Split, number>>;
+  };
+};
 import s from "./curriculum.module.css";
 
 function time(ms?: number) {
@@ -29,17 +45,21 @@ function time(ms?: number) {
   );
 }
 
-export function SpeedrunWorkspace({
-  online,
-  runs,
-}: {
-  online: boolean;
-  runs: Run[];
-}) {
-  const [report, setReport] = useState<SpeedrunReport | null>();
+export function SpeedrunWorkspace({ online }: { online: boolean }) {
+  const [state, setReport] = useState<SpeedState | null>();
+  const [selection, select] = useState("");
+  const [version, refreshNow] = useState(0);
+  const chosen =
+    state?.agents?.find((a) => a.id === selection) ??
+    (!selection ? state?.agents?.[0] : undefined);
+  const report = state === null ? null : chosen?.report;
+  const latest = state?.latest;
+  const current =
+    latest && ["running", "paused"].includes(latest.status)
+      ? latest
+      : undefined;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const current = runs.find((r) => r.spec.speedrun && active(r.status));
   useEffect(() => {
     if (!online) return;
     const controller = new AbortController();
@@ -64,52 +84,44 @@ export function SpeedrunWorkspace({
       controller.abort();
       clearTimeout(timer);
     };
-  }, [online, current?.id]);
-  async function start() {
+  }, [online, version]);
+  async function submit(route: string, payload: object = {}) {
     setBusy(true);
     setError("");
     try {
-      const response = await fetch("/api/control/runs", {
+      const response = await fetch("/api/control/" + route, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          stage: "survival",
-          component: "pipeline",
-          mode: "minecraft",
-          backend: "mineflayer",
-          speedrun: true,
-          agents: 1,
-          episodes: 1,
-          ticksPerEpisode: 100000,
-          tickMs: 100,
-          rules: { ...DEFAULT_TRAINING_RULES, keepInventory: false },
-        }),
+        body: JSON.stringify(payload),
       });
       if (!response.ok)
         throw Error(
           (await response.json()).error ?? "Unable to start speedrun",
         );
+      setReport(undefined);
     } catch (e) {
       setError(String(e));
     } finally {
       setBusy(false);
+      refreshNow((v) => v + 1);
     }
   }
-  const locked = !online || !report?.ready || !report.trainerAvailable;
-  const splits = current
-    ? current.timing?.speedrun?.splits
-    : report?.best?.splits;
+  const locked =
+    !online || !report?.ready || !state?.trainerAvailable || !!state.busy;
+  const splits = current ? current.splits : report?.best?.splits;
   const status = !online
     ? "Offline"
     : current
       ? current.status
-      : report === null
-        ? "History unavailable"
-        : !report
-          ? "Loading"
-          : locked
-            ? "Locked"
-            : "Ready";
+      : state?.busy
+        ? "Busy"
+        : report === null
+          ? "History unavailable"
+          : !state
+            ? "Loading"
+            : locked
+              ? "Locked"
+              : "Ready";
   return (
     <div className={s.workspace}>
       <section className={s.banner}>
@@ -125,6 +137,32 @@ export function SpeedrunWorkspace({
           Beat the game in the shortest elapsed time. The clock starts on the
           first playable tick and stops at the server’s win event after a
           credited dragon defeat.
+        </p>
+        <label>
+          Frozen agent
+          <select
+            value={chosen?.id ?? ""}
+            disabled={busy || !!current}
+            onChange={(e) => select(e.target.value)}
+          >
+            {!chosen && <option value="">Choose a saved agent</option>}
+            {state?.agents?.map((a) => (
+              <option key={a.id} value={a.id}>
+                {a.name} · {a.report.wins}/10 wins
+              </option>
+            ))}
+          </select>
+        </label>
+        {state && !state.agents?.length && (
+          <p>
+            {state.agents
+              ? "Save an agent with a trained selector and at least two skills in Phase 9."
+              : "Update the control service to enable speed training."}
+          </p>
+        )}
+        <p>
+          One fresh world trains a new selector candidate. The original agent
+          stays frozen.
         </p>
         <div className={s.stats}>
           <div>
@@ -150,12 +188,88 @@ export function SpeedrunWorkspace({
           <button
             className={s.primary}
             disabled={locked || busy || !!current}
-            onClick={start}
+            onClick={() =>
+              submit("curriculum/runs", {
+                composition: chosen?.id,
+                lesson: speedGameLesson,
+                mode: "End-to-end",
+                agents: 1,
+                trials: 1,
+                difficulty: 4,
+                ticks: 100000,
+                seed: crypto.getRandomValues(new Uint32Array(1))[0] >>> 1,
+              })
+            }
           >
             <Play size={14} />
-            Start speedrun
+            Train speed selector
           </button>
         </div>
+        {state?.busy && !current && (
+          <p>
+            Waiting for the simulation server, curriculum or selector trainer.
+          </p>
+        )}
+        {latest && (
+          <div className={s.line}>
+            <strong>
+              Latest attempt · {latest.agent} · {latest.status}
+            </strong>
+            {latest.reason && <span>{latest.reason}</span>}
+            {latest.model?.status === "completed" && (
+              <Link
+                href={
+                  "/?view=training&stage=phase4r&configure=1&selector=" +
+                  latest.model.id
+                }
+              >
+                Candidate {latest.model.id.slice(0, 8)} · reward{" "}
+                {latest.model.meanReward?.toFixed(4)} ↗
+              </Link>
+            )}
+            {current && (
+              <button
+                disabled={busy || !online}
+                onClick={() =>
+                  submit(
+                    current.model?.status === "running"
+                      ? "arbitration/models/" + current.model.id + "/cancel"
+                      : "curriculum/runs/" + current.id + "/cancel",
+                  )
+                }
+              >
+                Cancel
+              </button>
+            )}
+            {latest.status === "paused" && (
+              <button
+                disabled={busy || !online}
+                onClick={() =>
+                  submit("curriculum/runs/" + latest.id + "/resume")
+                }
+              >
+                Resume
+              </button>
+            )}
+            {!current &&
+              latest.model &&
+              ["failed", "cancelled", "interrupted"].includes(
+                latest.model.status,
+              ) && (
+                <button
+                  disabled={busy || !online || state?.busy}
+                  onClick={() =>
+                    submit("arbitration/models", {
+                      kind: "selector-rl",
+                      runs: [latest.id],
+                    })
+                  }
+                >
+                  Retry selector update
+                </button>
+              )}
+          </div>
+        )}
         {error && (
           <p className={s.problem} role="alert">
             {error}
@@ -167,8 +281,8 @@ export function SpeedrunWorkspace({
           <h3>Consistency check</h3>
           <p>
             Win at least {speedrunGate.wins} of the last {speedrunGate.window}{" "}
-            full-game attempts. Only the first timed solo attempt in each
-            survival world generation counts.
+            full-game attempts by this saved agent. Only the first timed solo
+            attempt in each survival world generation counts.
           </p>
           <div className={s.bar}>
             <i
@@ -192,7 +306,7 @@ export function SpeedrunWorkspace({
               Full-game training ↗
             </Link>
           </div>
-          {!report?.trainerAvailable && (
+          {!state?.trainerAvailable && (
             <p>Speed training requires the Phase 10 full-game trainer.</p>
           )}
         </section>
@@ -224,16 +338,16 @@ export function SpeedrunWorkspace({
               ? "Connect to the control service to see attempts."
               : report === null
                 ? "Could not load timed attempts."
-                : !report
+                : !state
                   ? "Loading attempts…"
-                  : "No timed attempts yet. Use a fresh survival world, one agent, one episode, an empty inventory and standard damage. Turn off Keep Inventory."}
+                  : "Use Phase 10 full-game training to collect verified survival attempts for this agent."}
           </p>
         )}
         {report?.recent.map((a) => (
           <div className={s.row} key={a.id}>
-            <Link href={"/?view=training&run=" + a.id}>
+            <span>
               {a.speedrun ? "Speedrun" : "Survival"} · {a.id.slice(0, 8)}
-            </Link>
+            </span>
             <small>{new Date(a.startedAt).toLocaleString()}</small>
             <strong>
               {a.time === undefined ? "Did not finish" : time(a.time)}

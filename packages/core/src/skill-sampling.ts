@@ -18,6 +18,9 @@ export function moduleExercise(
   return (step + 1) % size === 0 ? step - size + 1 + (n % (size - 1)) : step;
 }
 
+export const miningExercise = (step: number, ordinal: number, seed: number) =>
+  moduleExercise(step, ordinal, seed, 16, 3);
+
 // Index scored layouts, never individual agents. Frozen evaluations and the
 // held-out scenario must not be replaced by a practice layout.
 export function practiceIndex(
@@ -74,6 +77,11 @@ export function skillSample(
       : (MOTOR_TRIALS_PER_EVOLUTION - 1) * trial.evolution + trial.scenario;
   let step = s.step;
   if (s.generalist && !s.mixed && s.rehearsal?.length) {
+    // Both scored scenarios see the same population. Contrast hold/go and
+    // hidden/visible aim without ever substituting a validation layout.
+    const pair =
+      (s.network === "3A.1" && s.motorVersion === 2 && s.step === 1) ||
+      (s.network === "3C.1" && s.step === 10);
     const index = practiceIndex(trial, frozen, {
       period: 10,
       priority: 9,
@@ -83,6 +91,26 @@ export function skillSample(
       count: s.rehearsal.length,
     });
     if (index !== undefined) step = s.rehearsal[index];
+    // Rotate confirmed losses alongside the current lesson. Contrast
+    // precision arrival with two-waypoint travel even before a second drop.
+    if (s.neatRevision === 2 && !pair && !held && !frozen) {
+      const repairs = (s.repairs ?? []).filter(n => n !== s.step && s.rehearsal!.includes(n));
+      if (s.network === "3B.1" && s.travelVersion === 2 && s.step === 8 &&
+          s.rehearsal.includes(6) && !repairs.includes(6)) repairs.push(6);
+      if (repairs.length) {
+        const repair = repairs[trial.evolution % repairs.length];
+        step = trial.scenario === trial.evolution % 2 ? s.step : repair;
+      }
+    }
+    if (pair && !held && !frozen && s.rehearsal.includes(s.step - 1)) {
+      const other = s.rehearsal[0];
+      // Leave a periodic slot for an unrelated confirmed regression.
+      const previous =
+        other !== s.step && other !== s.step - 1 && trial.evolution % 4 === 3
+          ? other
+          : s.step - 1;
+      step = trial.scenario === trial.evolution % 2 ? s.step : previous;
+    }
   }
   const key = (lesson: number) =>
     (seed ^

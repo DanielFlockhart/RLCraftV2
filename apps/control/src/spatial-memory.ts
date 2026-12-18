@@ -105,6 +105,10 @@ export function observeMemory(
   if (m.at && m.episode !== episode) {
     delete m.goal;
     delete m.recommendation;
+    delete m.goalEstimate;
+    delete m.goalScores;
+    delete m.transferred;
+    delete m.pilotSteps;
     delete m.embedding;
     delete m.learned;
     delete m.retrieved;

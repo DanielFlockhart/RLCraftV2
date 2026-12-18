@@ -25,6 +25,7 @@ export type SimulationSource = {
   controllers?: SavedController[];
 };
 export type SimulationTag = {
+  fullGame?: { speedrun?: boolean; composition: import("./curriculum.js").AgentComposition; ticks: number };
   batch: string;
   source: string;
   offset: number;
@@ -44,7 +45,15 @@ export interface Simulation {
   cursor: number;
   child?: string;
 }
+export type GameReward = {
+  id: keyof typeof import("./game-rewards.json");
+  tick: number;
+  source: "inventory" | "dimension" | "advancement";
+  evidence: string;
+};
 export type SimulationTrial = {
+  progress?: GameReward[];
+  creditsMs?: number;
   agent: string;
   trial: number;
   seed: number;
@@ -125,6 +134,7 @@ export function survivalResult(
     dragonMs,
     success,
     ms: success ? credits : elapsed,
+    ...(tag.fullGame ? { creditsMs: credits, progress: [] } : {}),
     deaths,
     steps,
     failure: success

@@ -4,7 +4,7 @@ Open the [neural skill selector](http://localhost:3000/?view=training&stage=phas
 
 ## 7A · Supervised pre-training
 
-1. Select **Train classifier** to build an independent CPU checkpoint. The 233 lessons include 42 runnable curriculum chains, 13 short integration examples, 26 paired decisions and 152 interruptions. For example, a wood objective can require mining, retrieving supplies from a remembered cache, picking up a visible drop or responding to a nearby threat. The source task IDs are training labels and never enter the input vector.
+1. Select **Train classifier** to build an independent CPU checkpoint. The 233 classifier lessons include the original 42 curriculum chains, 13 short integration examples, 26 paired decisions and 152 interruptions. For example, a wood objective can require mining, retrieving supplies from a remembered cache, picking up a visible drop or responding to a nearby threat. The source task IDs are training labels and never enter the input vector.
 2. In **Test a decision**, choose a scenario group, select a lesson and change the step to inspect the saved model's scores. This preview uses a synthetic observation with all twelve skills available. Validation holds out entire task and interruption combinations, plus unseen variations of other lessons. It measures classification on generated examples. It does not measure Minecraft success.
 3. Expand **Include saved practice data** to add labelled decisions from successful, surviving practice episodes recorded in 7B Arena lessons or Phase 9. Evaluation, comparison and failed episodes are excluded. The trainer checks matching checkpoint hashes across practice runs.
 4. Choose **Use in a new 7B agent** to open 7B Configuration. Attach frozen skill checkpoints, save the composition and compare it against a baseline on matched scenarios. Training never promotes the classifier automatically or changes an active player training run.
@@ -25,6 +25,8 @@ The trainer accepts `POST /arbitration/models` with `{"kind":"skill-selector","r
 
 Open [Phase 7B](http://localhost:3000/?view=training&stage=phase4r). Save a 7A selector or a previous 7B candidate with at least two frozen skill networks in [Configuration](http://localhost:3000/?view=training&stage=phase4r&configure=1). Prepare the managed curriculum world. The dashboard shows which skills each scenario needs.
 
+Phase 7B shares 21 scenarios with the 56-lesson Phase 9 curriculum. In 7B, sampled choices update the skill selector after a batch. In Phase 9, Evaluation uses held-out seeds to test a saved composition with frozen weights. A 7B training result cannot qualify a Phase 9 lesson.
+
 The course has 45 scenarios across crafting, tools and storage, navigation and memory, supplies and livestock, environmental emergencies, and interrupted work. The same planks goal can start with logs in hand or require gathering wood first. Other scenarios inject hunger, fire, water, a blocked target or a hostile encounter during a task. A trial checks the resulting world state, inventory changes and applicable event evidence.
 
 Choose one scenario, a group or every compatible scenario. The default is three episodes per scenario with different seeds. One frozen selector samples decisions throughout the course. Failed attempts contribute to the update. The controller verifies each completed scenario and records its child run ID, excluding incomplete retries. One REINFORCE update combines all verified episodes using the rewards below. A separate 7B checkpoint retains the parent hash. The results describe the training attempts, so use a new agent to evaluate the candidate on fresh seeds.
@@ -33,12 +35,41 @@ The controller accepts `POST /curriculum/runs` with mode `Skill scenarios`, a li
 
 ## Required Phase 10 reinforcement learning
 
-[End-to-end learning](http://localhost:3000/?view=training&stage=phase10) refines a saved selector on every run using an integrated Minecraft practice batch. The full-game trainer is still planned. Current runs cover multi-step Phase 9 scenarios in the managed curriculum world. The actor starts from the saved Phase 7 weights or a previous Phase 10 candidate.
+[End-to-end learning](http://localhost:3000/?view=training&stage=phase10) refines a saved selector on every run using an integrated Minecraft practice batch. Choose a multi-step Phase 9 scenario or **Full game · fresh survival worlds**. The actor starts from the saved Phase 7 weights or a previous Phase 10 candidate.
 
-1. Save an agent with the selector, at least two player skill checkpoints and any desired input encoders. Prepare the curriculum world in Configuration.
+1. Save an agent with the selector, at least two player skill checkpoints and any desired input encoders. For scenarios, prepare the curriculum world in Configuration. For full games, leave the dedicated simulation server idle and ensure the managed Paper installation is ready.
 2. In Phase 10, choose the saved agent, scenario, episode count and seed. Each decision samples from the installed skills using a softmax temperature of 2. Other modes retain greedy selection. The skill policies and input models stay frozen.
 3. After the episodes finish, one REINFORCE update uses the sampled decisions and discounted returns. Completion earns +1, surviving a failed attempt earns −0.6 and death earns −1. Each decision costs 0.005 and the discount is 0.99. Failed attempts contribute to the gradient. The trainer verifies the parent hash and the probability of each sampled action under the frozen parent. It excludes evaluation, comparison and ordinary practice data.
 4. Training saves a separate candidate with parent ID and hash, batch ID, mean reward and training completion rate. These statistics describe the parent during exploration. Evaluate the candidate separately in a new agent on held-out scenarios before choosing it for another batch. No model is automatically promoted.
+
+### Full survival training
+
+The dashboard starts with one fresh world and a limit of 100,000 control steps per world. Each attempt uses one agent in normal survival with structures, a new world generation and a deterministic seed. The simulation server is reserved during the attempt. The selector samples an installed skill every 20 control steps and when a hazard, death, hunger threshold or milestone changes. Existing survival actions execute the sampled skill. A win requires End entry, dragon defeat and the server finish signal in that order. A timeout counts as a failed attempt. Deaths affect the survival reward. Only the selector is updated.
+
+#### Progress rewards
+
+Only full survival training awards these bonuses. Each applies once per world, including across deaths. A first observation with preloaded equipment earns no inventory bonus. A second tool, another portal crossing or a dropped and recovered item cannot repeat a bonus.
+
+| First verified milestone | Bonus | Evidence |
+| --- | ---: | --- |
+| Stone tools | +0.05 | Stone pickaxe, axe, shovel, hoe or sword in live inventory, or the stone tool advancement |
+| Iron equipment | +0.05 | Iron tool, sword or armour in live inventory, or the iron armour advancement |
+| Nether entry | +0.10 | Live Nether dimension split |
+| Blaze rod | +0.10 | First rod in inventory or the rod advancement |
+| Stronghold discovery | +0.10 | Completed `minecraft:story/follow_ender_eye` advancement |
+| End entry | +0.20 | Live End dimension split |
+
+The selector receives credit at the decision active when the evidence arrives. Earlier decisions receive discounted credit. Later decisions cannot claim past milestones. The maximum bonus is +0.60 before terminal reward and decision costs. The bonus changes neither win detection nor qualification. These bonuses apply only to Phase 10 survival training. [Phase 12](phase-release.md) uses finish time alone.
+
+The dashboard lists progress per world. The worker records the decision tick and source in `survival.json`. The trainer matches each event to a sampled decision and the controller's verified result, then looks up the bonus in `packages/core/src/game-rewards.json`. An altered ledger, duplicate award or invalid source fails the update.
+
+For a shorter smoke test, post the following JSON to `/curriculum/runs` with a saved composition ID. The survival limit is 20 to 100,000 steps per world. Scenario limits remain unchanged.
+
+```json
+{"composition":"<saved composition UUID>","lesson":"10.survival","mode":"End-to-end","trials":1,"agents":1,"ticks":1000,"difficulty":2,"seed":17}
+```
+
+Inspect each child's `survival.json`, `decisions.jsonl` and `curriculum.jsonl`. The controller checks the world, parent, episode and finish evidence. The trainer checks the sampled decisions against the parent and survival outcome. A saved candidate confirms that an update completed. Use separate evaluations to measure play quality.
 
 Start a run with `POST /curriculum/runs` and `mode` set to `End-to-end`. The controller always runs the selector update after collecting episodes. Phase 10 stays incomplete until the controller validates and saves the new checkpoint. The dashboard checks off Phase 10 automatically. If updating fails after a complete batch, retry with `POST /arbitration/models` using `{"kind":"selector-rl","runs":["<batch UUID>"]}`. A retry starts from the original parent.
 

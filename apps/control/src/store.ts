@@ -2,6 +2,7 @@ import {retiredStage,retiredMessage} from "./retired-training.js";
 import { speedrunReport, type TimedAttempt } from "../../../packages/core/src/speedrun.js";
 import { SimulationStore } from "./simulation-store.js";
 import { DatabaseSync } from "node:sqlite";
+import { motorTrialPlan } from "../../../packages/core/src/motor.js";
 import { ArchiveQueue } from "./archive-queue.js";
 import { progressRecordSchema, progressAgentSchema } from "./progress.js";
 import type {
@@ -84,6 +85,36 @@ export class Store {
       .prepare("SELECT body FROM skill_plans WHERE json_extract(body,'$.settings.generalist') = 1 ORDER BY rowid DESC LIMIT 100")
       .all()
       .map((row) => JSON.parse(String(row.body)));
+  }
+  // A generation spans several batches and can cross a worker handoff.
+  // Only compare complete held-out populations on the same lesson.
+  heldOutGain(id: string, step: number, combat: boolean, agents: number, population: number) {
+    const path = combat ? "$.combat" : "$.interaction";
+    const { batches, episodesPerEvolution } = motorTrialPlan(1, agents, population);
+    const results = this.db.prepare(`
+      WITH recent AS (
+        SELECT id FROM runs WHERE json_extract(body,'$.spec.component')='pipeline'
+        AND json_extract(body,'$.spec.agents')=?
+        AND json_extract(body,'${combat ? "$.spec.combatFullRunId" : "$.spec.skill.planId"}')=?
+        AND json_extract(body,'${combat ? "$.spec.combatFullRunStage" : "$.spec.skill.step"}')=?
+        ORDER BY rowid DESC LIMIT 12
+      ), batches AS (
+        SELECT json_extract(body,'$.episode') AS episode,
+          json_extract(body,'${path}.trials') AS trials,
+          json_extract(body,'${path}.${combat ? "wins" : "successes"}') AS wins,
+          MAX(id) AS latest FROM metrics WHERE run_id IN (SELECT id FROM recent)
+          AND json_extract(body,'${path}.heldOut')=1
+          AND json_extract(body,'$.kind')='${combat ? 'combat-trial' : 'interaction-trial'}'
+        GROUP BY json_extract(body,'$.episode')
+      )
+      SELECT SUM(wins)*1.0/SUM(trials) AS rate FROM batches
+      GROUP BY CAST((episode-1)/? AS INTEGER)
+      HAVING COUNT(*)=? AND SUM(trials)=? AND COUNT(wins)=?
+      ORDER BY MAX(latest) DESC LIMIT 6
+    `).all(agents, id, step, episodesPerEvolution, batches, population, batches);
+    if (results.length < 6) return;
+    const rates = results.map(r => Number(r.rate));
+    return (rates[0] + rates[1] + rates[2] - rates[3] - rates[4] - rates[5]) / 3;
   }
   skillSegment(id: string, segment: number): Run | undefined {
     const row = this.db

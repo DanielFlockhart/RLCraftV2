@@ -22,6 +22,8 @@ The [workspace hook](../apps/dashboard/components/use-training-workspace.ts) loa
 
 The [Full Run controller](../apps/control/src/full-run.ts) coordinates polling, persistence, pause, resume, cancellation and shutdown. Each phase supplies its own plan format, progression rules and response to failure. The [episode loop](../apps/control/src/training-episodes.ts) and learner use the same population batch calculation. They preserve episode numbering across resumes and retry the same batch after an invalid setup. The [commit journal](../apps/control/src/combat-commit.ts) protects the checkpoint and trial logs together. Its existing file name stays unchanged for compatibility. [Recovery](../apps/control/src/recovery.ts) checks plan ownership before attaching a replacement worker.
 
+When the previous champion is available for rehearsal, 3A A02 pairs stillness and walking on matched starts. 3C T11 pairs vertical aim with the preceding hidden-corner drill. Both use scored training layouts only. Every fourth generation can revisit another prioritised weakness.
+
 The [practice scheduler](../packages/core/src/skill-sampling.ts) excludes held-out and frozen trials. In new lesson plans, two of every ten scored layouts rotate through earlier practical lessons and one prioritises a weak exercise. A failed review can prioritise its weakest recorded exercise when training resumes. Mixed practice uses its own cycle with targeted corrections on scored layouts. Existing workers finish with their saved settings. Combat can revisit a weak encounter on the second scored layout every fourth generation, outside duels.
 
 The [registry](../packages/agents/src/registry.ts) associates each run with its own population. The [policy and trainer](../packages/agents/src/neat-runtime.ts) share assignment, reward accounting, episode completion and inspection. The [NEAT population](../packages/agents/src/neat-learning.ts) handles evolution, resume, transfer, recall, frozen candidates and legacy population recovery. Phase implementations supply inputs, actions, behaviour measurements and checkpoint metadata.
@@ -30,7 +32,7 @@ The [review sequence](../packages/core/src/neat-review.ts) replays saved scores,
 
 ## 3C targeting, mining and extraction
 
-The [lesson catalogue](../packages/core/src/skill-course.ts) and [scenario generator](../packages/core/src/mining-fixtures.ts) define 48 lessons. Each group ends with an examination drawn from its preceding 15 lessons.
+The [lesson catalogue](../packages/core/src/skill-course.ts) and [scenario generator](../packages/core/src/mining-fixtures.ts) define 48 lessons. T16 and M16 test all 15 practical exercises in their group on each panel. E16 interleaves all 45 practical exercises, with a 75% minimum for each group on pooled confirmations. Each review records the actual variant and target height. Historical exam scores retain their original sample sizes.
 
 - **T01 to T16** cover aim, movement, height, distance, distractors, obstructions, local search and reacquisition. Search tasks expose the last visible position once a target has been seen.
 - **M01 to M16** cover harvesting by hand, choosing a hotbar slot, tool durability and replacement across wood, soils, stone, ores, Nether and End materials, foliage and other blocks. The model can interrupt a dig. The server must confirm removal.
@@ -42,21 +44,26 @@ The tool replacement lesson requires an updated ViewerGuard plugin for initial i
 
 ## Breadth-first training
 
-Open **Architecture → Player skills → Run Breadth-First Training**. The controller cycles through 3A to 3L even with the dashboard closed. The dashboard shows the time remaining, allocation and reason for each active phase. The default base is 120 minutes. Saved settings and turns already in progress survive an upgrade.
+Open **Architecture → Player skills → Run Breadth-First Training**. Each server takes the least visited eligible phase assigned to it, then gives that phase a time budget based on progress. The default base is 120 minutes. The dashboard shows the reason and remaining time for each turn. Closing the page does not stop training.
 
-| Condition at the start of a turn | Time with the default base |
+| Evidence | Time with a 120-minute base |
 | --- | --- |
-| Normal pace or insufficient measurements | 2 hours |
-| Projected work at least 25% above the median | 3 hours |
-| Projected work at least twice the median | 4 hours |
-| Two failed reviews on the same lesson or combat stage | Up to 4 hours of corrective training |
-| Mixed practice or continuous combat | 15 minutes, or 30 minutes with a confirmed retention weakness |
+| Too little evidence for an adjustment | 2 hours |
+| Two consecutive qualifications | 4 hours |
+| Three consecutive qualifications, or two at a measured rate of at least one per active hour | 6 hours |
+| Success improves by at least 5 percentage points | 3 hours |
+| Success improves by at least 10 percentage points | 4 hours |
+| Two failed reviews on the same exercise without a 5-point gain | 1 hour of corrective practice |
+| On the module exam or the last lesson before it | Up to 4 hours to reach and attempt the exam, keeping any longer productive allocation |
+| Mixed practice or continuous combat | 15 minutes, or 30 with a confirmed retention weakness |
 
-The scheduler estimates remaining worker time by multiplying unfinished lessons or stages by the observed time per qualification. It adds one base turn and one qualification to each estimate so a phase with no passes still has a finite projection. Comparisons start once at least three unfinished phases, including the phase being scheduled, have each accumulated half a base turn. New plans start with fresh timing data. Changing the base scales the longer turns up to a maximum of 24 hours. Maintenance never exceeds the base.
+The scheduler compares the last two reviews of the same lesson. It uses pooled confirmation results when both reviews reached confirmation and the best screening score otherwise. If these comparisons are unavailable, it compares the latest three complete held-out generations with the preceding three for that lesson or combat stage. It ignores incomplete populations, frozen evaluations and repeated batches when calculating this trend. These measurements affect time allocation only. All qualification and retention tests still apply.
 
-Corrective turns take priority over the projection. The trainer continues the failed lesson or stage, using its existing weak-exercise and retention practice. Passing the lesson releases unused corrective time above the base. Entering mixed practice or continuous combat caps the remaining turn at the maintenance allowance. Qualification and retention requirements stay the same.
+Maintenance takes priority. A measurable improvement earns extra time even after failed reviews. Otherwise repeated failures trigger corrective practice, with previously identified retention weaknesses taking priority for rehearsal. An unresolved weakness prevents a longer allocation for consecutive passes. An exam can extend one turn per visit unless the phase is already correcting repeated failures. Passing the exam releases unused exam time. New evidence at a review or lesson change can adjust the total budget, always counting time already spent. The overall limit is 24 hours per turn. Existing timers from older controllers are preserved through the current visit.
 
-Each timer counts running workers, including evaluation. World changes, queue time and gaps between workers do not use the budget. At the limit, each server finishes its episode or evaluation panel, verifies the saved population and starts its next phase independently. The loop number increases when every phase has had a turn. Select one parallel phase to train sequentially. Base changes apply to new turns. Changes in parallelism wait for both handoffs and favour the least visited phases.
+Two distinct retries with the same controller error during a turn suspend that phase. A new review or a change of lesson or stage resets the retry count. A failed score alone never suspends a phase. The server must save and verify its checkpoint before moving on. Other eligible phases keep rotating. Inspect the displayed error and the run logs, correct the problem, then use the button beside the error to return the phase to rotation. If all phases have been suspended, return at least one and select **Resume**. Suspensions persist across restarts.
+
+Each timer counts running workers, including evaluation. World changes, queue time and gaps between workers do not use the budget. At the limit, each server finishes its episode or evaluation panel, verifies the saved population and starts its next phase independently. The loop number increases when every eligible phase has had a turn. Select one parallel phase to train sequentially. Base changes apply to new turns. Changes in parallelism wait for both handoffs and favour the least visited phases.
 
 **Pause** saves both timers. **Resume** continues those turns. **Advance both** or **Next phase** ends the current turns early. **Stop** releases the servers for manual use and keeps the plans for a future start.
 
@@ -72,7 +79,7 @@ A Full Run stays on the selected lesson after a pass or a failure. The generatio
 
 Use Resume to continue an older plan marked `unqualified`. The controller retries interrupted workers after 30 seconds, resuming from committed progress when available. Frozen evaluations repeat with the same seed. Pause and cancel still take priority.
 
-The controller trains up to three generations initially and extends by up to two while the last two generations average at least two percentage points more training successes than the preceding one. It screens up to three distinct retained population slots on the same four frozen scenarios. The top slot must meet the gate to reach two independent eight-scenario panels. Module and comprehensive exams in 3A, 3B and 3E through 3L use one scenario per covered exercise on each panel. Pooled success on the confirmation panels determines promotion, subject to any module and retention gates. When switching lessons, the controller transfers the population and recalls the previously qualified genome when available. After the first promotion, paired evaluations compare the candidate against a saved winner on that winner's lesson. The dashboard shows the change in percentage points. Promotion requires passing the retention gate.
+The controller trains up to three generations initially and extends by up to two while the last two generations average at least two percentage points more training successes than the preceding one. It normally screens up to three distinct retained population slots on four shared frozen scenarios. The top slot must meet the gate to reach two independent eight-scenario panels. Each 3G A01 panel instead tests all nine hotbar slots and records per-slot outcomes. Module and comprehensive exams use one scenario per covered exercise on each panel. Pooled success on the confirmation panels determines promotion, subject to any module and retention gates. When switching lessons, the controller transfers the population and recalls the previously qualified genome when available. After the first promotion, paired evaluations compare the candidate against a saved winner on that winner's lesson. The dashboard shows the change in percentage points. Promotion requires passing the retention gate.
 
 The API accepts the session fields below except evaluate at POST `/phase3/skills/full-runs`, plus an optional threshold from 0.01 to 1. GET on the same path lists plans, panel scores, checkpoint IDs and qualified population slots. POST to `/phase3/skills/full-runs/:id/:action` with `pause`, `resume`, `cancel` or `next-lesson`. A qualifying slot can differ from the training champion. Keep its original checkpoint. The manual frozen champion button still evaluates the training champion.
 

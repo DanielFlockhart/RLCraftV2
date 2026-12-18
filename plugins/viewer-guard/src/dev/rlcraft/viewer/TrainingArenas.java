@@ -29,6 +29,7 @@ import com.destroystokyo.paper.event.server.ServerTickEndEvent;
 /** Console-only, bounded arena preparation. All block/entity mutations stay on the main thread. */
 final class TrainingArenas implements Listener {
     private final JavaPlugin plugin;
+    private final Expeditions courses;
     private final Predicate<Player> viewer;
     private final Map<String, Job> jobs = new HashMap<>();
     private final Map<String, Plan> ready = new HashMap<>();
@@ -42,6 +43,7 @@ final class TrainingArenas implements Listener {
     private static final Set<String> MOB_TYPES = Set.of("cow", "pig", "sheep", "chicken", "rabbit", "wolf", "zombie", "skeleton", "spider", "husk", "drowned", "stray", "cave_spider", "creeper", "witch", "pillager", "vindicator", "ravager", "slime", "magma_cube", "blaze", "wither_skeleton", "zombified_piglin", "zoglin", "polar_bear", "llama");
     TrainingArenas(JavaPlugin plugin, Predicate<Player> viewer) {
         this.plugin = plugin; this.viewer = viewer;
+        this.courses = new Expeditions(plugin);
         Bukkit.getPluginManager().registerEvents(this, plugin);
         Bukkit.getMessenger().registerOutgoingPluginChannel(plugin, "rlcraft:boat");
     }
@@ -230,6 +232,7 @@ final class TrainingArenas implements Listener {
             YamlConfiguration payload = new YamlConfiguration();
             payload.loadFromString(new String(Base64.getUrlDecoder().decode(args[2]), StandardCharsets.UTF_8));
             Plan plan = new Plan(args[1], payload); plan.checkPlayers();
+            courses.clear(args[1]);
             ready.remove(args[1]);
             Job job = new Job(args[0], plan); jobs.put(args[1], job); job.start();
         } catch (Exception error) { result(args[0], String.valueOf(error.getMessage())); }
@@ -268,6 +271,22 @@ final class TrainingArenas implements Listener {
         if ((args.length != 2 && args.length != 3) || !args[0].matches("[a-f0-9-]{36}") || !args[1].matches("[a-f0-9-]{36}")) return false;
         Plan plan = ready.get(args[1]);
         if (plan == null) { plugin.getLogger().warning("RLCRAFT_ARENA_STATUS_ERROR " + args[0] + " Arena not ready"); return true; }
+        if (args.length == 3 && args[2].startsWith("course:")) {
+            try {
+                String[] fields = args[2].split(":");
+                int i = integer(Integer.valueOf(fields[1]),0,7);
+                Player player = plan.agent(i);
+                if (player==null || plan.combat || !plan.owned(player) || viewer.test(player) ||
+                    plan.width!=21 || plan.depth!=21 || plan.height!=10 || plan.cells.size()!=plan.agents)
+                    throw new IllegalArgumentException("Invalid expedition participant");
+                Point cell = plan.cells.get(i);
+                courses.step(plan.run,player,plan.world,cell.x+1,cell.y+1,cell.z+1,fields[2],fields[3].equals("1"));
+                publishCombatStatus(plan,args[0],Bukkit.getCurrentTick());
+            } catch(RuntimeException error) {
+                plugin.getLogger().warning("RLCRAFT_ARENA_STATUS_ERROR "+args[0]+" "+error.getMessage());
+            }
+            return true;
+        }
         if (args.length == 3 && args[2].startsWith("event:")) {
             try {
                 String[] fields = args[2].split(":");
@@ -541,9 +560,10 @@ final class TrainingArenas implements Listener {
             return;
         }
     }
-    void cancel(String run) { Job job = jobs.get(run); if (job != null) job.finish("Arena operation cancelled"); ready.remove(run); trackedMobs.entrySet().removeIf(entry -> entry.getValue().equals(run)); }
+    void cancel(String run) { courses.clear(run); Job job = jobs.get(run); if (job != null) job.finish("Arena operation cancelled"); ready.remove(run); trackedMobs.entrySet().removeIf(entry -> entry.getValue().equals(run)); }
     void close() {
         for (String run : new ArrayList<>(jobs.keySet())) cancel(run);
+        courses.clear(null);
         ready.clear();
         combatStreams.clear();
         if (combatChannel != null) try { combatChannel.close(); } catch (IOException ignored) {}

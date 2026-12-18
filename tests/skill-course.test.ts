@@ -72,7 +72,7 @@ test("every skill track shares the controller's lesson bounds, budgets, and froz
       p.phase = "train";
       assert.equal(skillTask(p).generations, limits[step]);
       finishTraining(p, "train", [0], []);
-      assert.equal(skillTask(p).generations, course.examTrials(step) ?? 4);
+      assert.equal(skillTask(p).generations, course.panelTrials(step) ?? 4);
       assert.ok(skillTask(p).generations <= course.evaluationLimit);
     }
   }

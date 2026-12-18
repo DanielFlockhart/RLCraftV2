@@ -4,9 +4,9 @@ Open [Curriculum integration](http://127.0.0.1:3000/?view=training&stage=phase9)
 
 ## Run a lesson
 
-1. Train the Phase 3 generalists needed for the lesson. Select one checkpoint per phase. Each selected checkpoint needs an evolved champion. Stop training before saving the composition.
+1. Train the Phase 8 generalists needed for the lesson. Select one checkpoint per phase. Each selected checkpoint needs an evolved champion. Stop training before saving the composition.
 2. Open Configuration, select the checkpoints and save the agent. Start with 9A.1 and a 3C.1 champion. A composition freezes checkpoint identities and hashes. If a source changes, save a new composition.
-3. Optionally attach compatible progression, perception and memory models. They require the project's Python learning environment. The decision timeline records recommendations, forecasts and candidate plans. Most lessons specify skill order. See [Phase 4 arbitration](arbitration.md) for dynamic 9F and 9G scenarios.
+3. Optionally attach compatible progression, perception and memory models. They require the project's Python learning environment. The decision timeline records recommendations, forecasts and candidate plans. Most lessons specify skill order. See [Phase 7 arbitration](arbitration.md) for dynamic 9F and 9G scenarios.
 4. Prepare the dedicated **MLCraft Curriculum Superflat** world when the managed Minecraft server is idle. This switches worlds and restarts the server. For Nether or End arenas, first rebuild the updated viewer plugin with `npm.cmd run server:prepare` while the server is stopped. The corresponding dimensions must be enabled.
 5. Start Practice. Agents run in separate cells. Each trial resets the scenario once, then carries position, inventory and world changes across the skill chain. Return and recall tasks require evidence from the agent's initial map.
 6. Inspect Live for current actions, Results for failures and elapsed time, and Diagnostics for the per-step evidence. Open History to inspect older runs. A failed practice trial can populate a Diagnostic replay with its original scenario settings. Minecraft timing can vary.
@@ -28,13 +28,14 @@ Run records and saved compositions live in SQLite. Child run directories contain
 
 ## Coverage
 
-42 lessons have executable scenarios. A runnable scenario still needs its required checkpoints and a ready world. The remaining 14 have explicit blockers.
+Version 3 includes all 56 lessons. Each still requires its frozen checkpoints and a compatible managed server. Rebuild the viewer guard plugin and restart Paper before using the new lessons. Earlier records remain in the store. Qualification is specific to the curriculum version.
 
-| Lessons | Missing capability |
+| Lessons | Evidence in the new exercises |
 | --- | --- |
-| 9H.4, 9I.2â€“3 | Changing terrain and alternative route or dependency execution |
-| 9J.4, 9K.3â€“4, 9L.2â€“4 | Fortress and stronghold search, managed portal travel |
-| 9M.3â€“4 | Dragon and exit portal events |
-| 9N.2â€“4 | Continuous expeditions across dimensions |
+| 9H.4, 9I.2–3 | An observed resource disappears, a route must cross the shorter opening, or a blocked prerequisite must be replaced. |
+| 9J.4, 9K.3–4 | Complete and light a frame, find a Nether brick landmark, use the return portal. |
+| 9L.2–4 | Cast an eye, locate stronghold landmarks, fill the missing frame and enter the End. |
+| 9M.3–4 | Land two aimed sword strikes on the controlled dragon or reach the covered exit portal. |
+| 9N.2–4 | Complete a Nether, End or combined expedition with one inventory and one player. |
 
-Full qualification is unavailable while these blockers remain. Use individual evaluations to run supported lessons beyond the first blocker. Isolated Nether and End trials verify the active dimension and use controlled arena geometry.
+These exercises use seeded, bounded cells, supplied materials and managed destinations. The course provides movement targets, including the lower-cost gap. The player must physically complete each action. The plugin checks portal contact and carries the player to a protected cell in the next dimension. The exit uses a slab over a live portal to prevent vanilla credits from interrupting the trial. The eye points to a built landmark and the dragon is a stationary target with a server-verified reach, line of sight and strike cooldown. Passing these exercises does not establish independent navigation, unrestricted combat or full survival completion. Use [Phase 10](arbitration.md) for fresh survival worlds.

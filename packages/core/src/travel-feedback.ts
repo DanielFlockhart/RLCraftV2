@@ -12,6 +12,7 @@ export type TravelSample = {
 };
 export type TravelFailure = "DROWNING" | "DEATH" | "MISSED_LANDING" | "FALL";
 export type TravelFeedback = {
+  arrival?: number[];
   reward: number;
   stats: Record<string, number>;
   failure?: TravelFailure;
@@ -128,7 +129,8 @@ export function travelTracker(
       !water &&
       inside(destination) &&
       (!task.precision || moving < 0.06) &&
-      (!task.water || entered);
+      (!task.water || entered) &&
+      (task.lesson !== 40 || stats.recoveries > 0);
     stable = reached ? stable + 1 : 0;
     const hit = stable >= (task.precision ? 2 : 1) && waypoint < targets.length;
     if (hit && destination) {

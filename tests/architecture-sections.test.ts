@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { Run } from "@mlcraft/core";
 import {
+  components,
+  assessmentRuns,
+  runName,
   isGoal,
   isWorkspaceStage,
   runStage,
@@ -15,6 +18,7 @@ import {
   curriculumCode,
   trainingDestination,
   matchesPhase,
+  previousStageNames,
   originalPhase,
   stageCode,
   sections,
@@ -22,6 +26,37 @@ import {
   trainingStages,
   workspaceSection,
 } from "../apps/dashboard/lib/training-stages.js";
+
+test("stage cards and navigation distinguish training from qualification", () => {
+  for (const [id, expected, legacy] of [
+    ["phase4b", "Supervised skill selection", "supervised pre-training"],
+    ["phase4r", "Reinforcement learning — skill selection", "skill arbitration"],
+    ["phase9", "Integration testing and qualification", "curriculum integration"],
+    ["phase10", "Reinforcement learning — full-game progression", "end-to-end"],
+  ] as const) {
+    const stage = trainingStages.find(s=>s.id===id)!;
+    assert.equal(stage.name, expected);
+    assert.equal(components[id][0], stage.name);
+    assert.ok(previousStageNames(stage).includes(legacy));
+  }
+  assert.equal(sections.skills.name, "Specialist skill training");
+  assert.equal(trainingGroups[8].stages.length,12);
+  assert.match(components.phase9[1], /weights frozen/);
+});
+
+test("shared lessons stay in the correct workspace and history", () => {
+  const shared = {queue:["9A.3"],fineTuneSelector:true};
+  const assessment = {queue:["9A.3"]};
+  const arena = {queue:["4C.4"]};
+  assert.deepEqual(assessmentRuns([shared,assessment,arena],false),[assessment]);
+  assert.deepEqual(assessmentRuns([shared,assessment,arena],true),[arena]);
+  const run = (spec:unknown)=>({spec} as Run);
+  assert.equal(runStage(run({curriculum:{...shared,lesson:"9A.3",selectorStage:"7B"}})), "phase4r");
+  assert.equal(runStage(run({curriculum:{...shared,lesson:"9A.3",selectorStage:"10"}})), "phase10");
+  assert.equal(runStage(run({simulation:{}})), undefined);
+  assert.match(runName(run({simulation:{fullGame:{}}})), /^Phase 10/);
+  assert.match(runName(run({simulation:{}})), /^Simulate/);
+});
 
 test("7A keeps the supervised link while 7B owns arena suites and agent setup", () => {
   const destination = (stage: string) =>
@@ -238,7 +273,8 @@ test("all memory stages explain their results and distinguish optional and share
     const flow = memoryFlow(id);
     assert.equal(
       !!flow,
-      memory.some((stage) => stage.id === id),
+      memory.some((stage) => stage.id === id) ||
+        trainingStages.some((s) => s.id === id && s.phase >= 2 && s.phase <= 4),
     );
     if (!flow) continue;
     assert.ok(flow.inputs && flow.outputs && flow.evaluation && flow.note);
@@ -255,7 +291,7 @@ test("all memory stages explain their results and distinguish optional and share
     memory.filter((s) => memoryFlow(s.id)?.mode === mode).map((s) => s.code);
   assert.deepEqual(stagesWith("Shared model"), ["5F", "6F"]);
   assert.deepEqual(stagesWith("Optional model"), ["6A", "6D"]);
-  assert.deepEqual(memoryFlow("phase5d")?.uses, []);
+  assert.deepEqual(memoryFlow("phase5d")?.uses[0].targets, ["phase8d"]);
 });
 
 test("consolidation influences retrieval through retention and never feeds summaries into fusion", () => {

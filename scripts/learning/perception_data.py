@@ -403,16 +403,42 @@ def extra_targets(data, stage):
 
 
 class Observations(torch.utils.data.Dataset):
+    # Spawned loaders need their own read-only connection and frame cache.
+    # Keep the parsed index, but never pickle SQLite handles or local functions.
+    def __getstate__(self):
+        return {k: v for k, v in vars(self).items() if k not in ("db", "fetch", "release")}
+
+    def __setstate__(self, state):
+        vars(self).update(state)
+        self._open_frames()
+
     def __init__(self, root, split, stage, window=3):
         self.window = window
         self.root = root
         meta = json.loads((root / "dataset.json").read_text())
         self.version = meta.get("version",1)
-        self.db = sqlite3.connect((root/"frames.sqlite").resolve().as_uri()+"?mode=ro",uri=True) if meta.get("storage")=="sqlite" else None
+        self.sqlite = meta.get("storage") == "sqlite"
+        self.rgb_width = meta.get("rgb_width", 64)
+        self._open_frames()
+        self.stage = stage
+        self.zeros = {k:torch.zeros(shape) for k,shape in zip(CHANNELS,shapes_for(self.version, self.rgb_width))}
+        if stage=="2g" and self.version>=8:
+            self.zeros["motion"]=torch.zeros(8)
+        required = {"2a": "rgb", "2b": "mask", "2c": "geometry", "2e": "entities", "2f": "inventory"}
+        with (root / f"{split}.jsonl").open() as f:
+            self.rows = [(sys.intern(row["file"]),tuple(map(sys.intern,row["history"][-window:])) if stage=="2g" else ()) for row in map(json.loads, f)
+                         if (stage not in required or required[stage] in row["channels"])
+                         and (stage != "2g" or row["history"])]
+        if not self.rows:
+            raise ValueError(f"No compatible {split} frames for {stage}. Check dataset channel counts.")
+
+    def _open_frames(self):
+        root = self.root
+        self.db = sqlite3.connect((root/"frames.sqlite").resolve().as_uri()+"?mode=ro",uri=True) if self.sqlite else None
         if self.db:
             db=self.db
             version = self.version
-            rgb_width = meta.get("rgb_width",64)
+            rgb_width = self.rgb_width
             self.release = weakref.finalize(self, db.close)
             @lru_cache(maxsize=128)
             def fetch(name):
@@ -423,17 +449,6 @@ class Observations(torch.utils.data.Dataset):
             self.fetch=fetch
         else:
             self.fetch=lambda name:load_frame(root/name)
-        self.stage = stage
-        self.zeros = {k:torch.zeros(shape) for k,shape in zip(CHANNELS,shapes_for(self.version, meta.get("rgb_width",64)))}
-        if stage=="2g" and self.version>=8:
-            self.zeros["motion"]=torch.zeros(8)
-        required = {"2a": "rgb", "2b": "mask", "2c": "geometry", "2e": "entities", "2f": "inventory"}
-        with (root / f"{split}.jsonl").open() as f:
-            self.rows = [(sys.intern(row["file"]),tuple(map(sys.intern,row["history"][-window:])) if stage=="2g" else ()) for row in map(json.loads, f)
-                         if (stage not in required or required[stage] in row["channels"])
-                         and (stage != "2g" or row["history"])]
-        if not self.rows:
-            raise ValueError(f"No compatible {split} frames for {stage}. Check dataset channel counts.")
 
     def __len__(self):
         return len(self.rows)
@@ -511,12 +526,15 @@ class HistoryBatches:
             yield range(n*self.size, min(self.count,(n+1)*self.size))
 
 
-def observation_loader(root, split, stage, window, batch_size=16):
+def observation_loader(root, split, stage, window, batch_size=16, *, workers=0):
     rows = Observations(root, split, stage, window)
+    # Recreate workers per pass so resumed and uninterrupted runs consume the
+    # same sampler seeds. Spawn avoids inheriting a live SQLite connection.
+    options = dict(num_workers=workers, multiprocessing_context="spawn", prefetch_factor=2) if workers else {}
     if stage == "2g" and rows.version >= 6:
         sampler = HistoryBatches(len(rows), batch_size, split=="train")
-        return torch.utils.data.DataLoader(rows, batch_size=None, sampler=sampler)
-    return torch.utils.data.DataLoader(rows, batch_size=batch_size, shuffle=split=="train")
+        return torch.utils.data.DataLoader(rows, batch_size=None, sampler=sampler, **options)
+    return torch.utils.data.DataLoader(rows, batch_size=batch_size, shuffle=split=="train", **options)
 
 
 def targets(data):

@@ -233,7 +233,7 @@ function ComponentDetails({
       ? (history.segmentation?.filter((job) => job.kind === "model") ?? [])
       : [];
   const plans =
-    isTrainer(stageId) && stageId !== "phase12" && stageId !== "phase10" && stageId !== "phase4r" && !isGoal(stageId) && !isPerception(stageId) && !isWorkspaceStage(stageId) && !isCurriculum(stageId)&&!isArbitration(stageId)
+    isTrainer(stageId) && stageId !== "phase11" && stageId !== "phase12" && stageId !== "phase10" && stageId !== "phase4r" && !isGoal(stageId) && !isPerception(stageId) && !isWorkspaceStage(stageId) && !isCurriculum(stageId)&&!isArbitration(stageId)
       ? history.plans[stageId]
       : undefined;
   const plan = plans?.find((plan) => active(plan.status)) ?? plans?.[0];
@@ -375,7 +375,7 @@ function ComponentDetails({
       ? perception.some(j => j.id === sources.perception)
       : jobs.some(j => j.id === sources.goal);
   }) : [];
-  const classifiers=(history.selectors??[]).filter(m=>m.method==="reinforce"?stageId===(m.stage==="7B"?"phase4r":"phase10"):stageId==="phase4b");
+  const classifiers=(history.selectors??[]).filter(m=>m.method==="reinforce"?stageId===(m.stage==="7B"?"phase4r":m.stage==="12"?"phase12":"phase10"):stageId==="phase4b");
   const recordCount = classifiers.length +
     (showSharedJobs ? history.planning?.jobs.length ?? 0 : 0) + perception.length + jobs.length + motorRuns.length + segments.length;
   return (
@@ -401,7 +401,7 @@ function ComponentDetails({
             {stage.id === "phase0"
               ? "Open preview"
               : flow?.mode === "Automatic"
-                ? "Open memory"
+                ? stage.phase<5?"Open planner":"Open memory"
               : progress
                 ? "Open training"
                 : "View plan"}{" "}
@@ -473,7 +473,7 @@ function ComponentDetails({
               <div className={styles.memoryTrace}>
                 {sources.length > 0 && (
                   <>
-                    <h4>Memory inputs</h4>
+                    <h4>Inputs from other stages</h4>
                     <div>{sources.map(({ id }) => stageLink(id))}</div>
                   </>
                 )}
@@ -488,7 +488,7 @@ function ComponentDetails({
                     ))}
                     <p>{flow.note}</p>
                     <strong>
-                      {flow.mode === "Automatic"
+                      {flow.mode === "Goal model" ? "Independent goal model" : flow.mode === "Automatic"
                         ? "Automatic · No training required"
                         : flow.mode === "Optional model"
                           ? "Works without a checkpoint · Optional shared training"
@@ -497,17 +497,6 @@ function ComponentDetails({
                   </>
                 )}
               </div>
-            )}
-            {isWorkspaceStage(stageId) && !flow && (
-                <>
-                  <h4>Goals &amp; Planning flow</h4>
-                  <div className="arch-network">
-                    <div>2 · Goal selection</div>
-                    <div style={{fontWeight: stage.phase === 3 ? 750 : 400}}>3 · Outcome prediction · 2 × 256</div>
-                    <div style={{fontWeight: stage.phase === 4 ? 750 : 400}}>4 · Search + ranking · 2 × 128</div>
-                  </div>
-                  <p>Planning works without a checkpoint. Select the shared model to compare predictions. The optional mining pilot runs in Mineflayer previews.</p>
-                </>
             )}
             {stageId === "phase1e" && <EncoderDiagram />}
             {networkPath[stageId] && (

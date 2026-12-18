@@ -101,6 +101,7 @@ test("one generalist completes all 48 reviews and enters mixed training", () => 
         slot: 0,
         trials: 2 * t.generations,
         wins: 2 * t.generations,
+        modules: Array.from({length: 3}, () => ({wins: 30, trials: 30})),
       });
     }
     assert.equal(p.step, i);
@@ -252,11 +253,11 @@ test("examinations and prior lesson retention both gate promotion", () => {
     slot: 0,
     panel: "screen",
     runId: "s",
-    wins: 8,
-    trials: 8,
+    wins: 30,
+    trials: 30,
   });
   for (const panel of ["confirmA", "confirmB"] as const)
-    finishPanel(exam, { slot: 0, panel, runId: panel, wins: 13, trials: 16 });
+    finishPanel(exam, { slot: 0, panel, runId: panel, wins: 25, trials: 30 });
   assert.equal(exam.status, "running");
   assert.equal(exam.step, 15);
   assert.equal(skillTask(exam).generations, 1);

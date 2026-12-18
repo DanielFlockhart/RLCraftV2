@@ -1,3 +1,14 @@
+import {
+  launchGame,
+  verifyGame,
+  speedHistory,
+  type GameHost,
+} from "./full-game.js";
+import {
+  fullGameLesson,
+  speedGameLesson,
+} from "../../../packages/core/src/curriculum.js";
+import { diagnose } from "../../../packages/core/src/diagnostics.js";
 import { matchedSeeds } from "../../../packages/core/src/perception-gameplay.js";
 import {
   phaseGeneralist,
@@ -72,7 +83,7 @@ const start = z.object({
   scenarios: z.array(z.string()).min(1).max(skillScenarios.length).optional(),
   difficulty: z.int().min(1).max(4),
   trials: z.int().min(1).max(200),
-  ticks: z.int().min(20).max(2000),
+  ticks: z.int().min(20).max(100000),
   seed: z.int().min(0).max(2147483647),
   agents: z.int().min(1).max(8),
   threshold: z.int().min(1).max(100).default(85),
@@ -88,6 +99,7 @@ export function registerCurriculum(
   root: string,
   launch: LaunchLesson,
   world: (prepare: boolean) => Promise<{ ready: boolean; reason: string }>,
+  game?: GameHost & { reserve: (busy: boolean) => void },
 ) {
   const runs = () => store.curriculumRecords<CurriculumRun>("run");
   const selectorJobs = training(app, store, root, runs);
@@ -131,6 +143,78 @@ export function registerCurriculum(
   });
   const configs = () =>
     store.curriculumRecords<AgentComposition>("composition");
+  app.get("/curriculum/diagnostics", async () => {
+    const previews = store
+      .memorySessions()
+      .slice(0, 12)
+      .map((s) => {
+        const m = store.memory(String(s.id));
+        return m ? store.experiences(m.id, m.episode, 32) : [];
+      });
+    return diagnose(runs(), [], previews);
+  });
+  function baseline(c: AgentComposition) {
+    const history = speedHistory(runs(), c, (id) => store.getRun(id));
+    if (!history.ready)
+      throw Error(
+        "Consistent full-game finishes are required for this agent (9 wins in 10 attempts)",
+      );
+    return (
+      history.recent.reduce((sum, a) => sum + a.reward, 0) /
+      history.recent.length
+    );
+  }
+  app.get("/speedruns", async () => {
+    const batches = runs(),
+      models = selectorJobs.list();
+    const agents = configs()
+      .filter(
+        (c) =>
+          c.hashes.selector &&
+          curriculumGeneralists.filter((n) => c.sources[n]).length >= 2 &&
+          models.some(
+            (m) =>
+              m.kind === "skill-selector" &&
+              m.status === "completed" &&
+              m.id === c.arbitration?.model &&
+              m.hash === c.hashes.selector,
+          ),
+      )
+      .map((c) => ({
+        id: c.id,
+        name: c.name,
+        report: speedHistory(batches, c, (id) => store.getRun(id)),
+      }))
+      .sort(
+        (a, b) =>
+          Number(b.report.ready) - Number(a.report.ready) ||
+          b.report.wins - a.report.wins,
+      );
+    const current = batches.find((b) => b.speedrun && active(b.status));
+    const latest = current ?? batches.find((b) => b.speedrun);
+    const model = models.find((m) => m.id === latest?.selectorUpdate);
+    return {
+      ...(agents[0]?.report ?? store.speedrunHistory()),
+      trainerAvailable: !!game,
+      ready: !!agents[0]?.report.ready,
+      agents,
+      busy:
+        !game ||
+        game.busy() ||
+        batches.some((r) => active(r.status)) ||
+        models.some((m) => m.status === "running"),
+      latest: latest && {
+        id: latest.id,
+        agent: latest.compositions[0].name,
+        status: latest.status,
+        reason: latest.reason,
+        splits: latest.child
+          ? store.getRun(latest.child)?.timing?.speedrun?.splits
+          : undefined,
+        model,
+      },
+    };
+  });
   const save = (r: CurriculumRun) => {
     r.updated = Date.now();
     store.saveCurriculum("run", r);
@@ -259,6 +343,14 @@ export function registerCurriculum(
     }
   let closing = false,
     working = false;
+  let preparing: AbortController | undefined;
+  let usingServer = false;
+  async function releaseGame() {
+    if (!usingServer) return;
+    await game!.adapter.release?.();
+    usingServer = false;
+    game!.reserve(false);
+  }
   async function tick() {
     if (closing || working) return;
     const r = runs().find((r) => r.status === "running");
@@ -268,9 +360,17 @@ export function registerCurriculum(
     working = true;
     try {
       const i = r.cursor,
-        lesson = lessons.find(
-          (l) => l.id === r.queue[Math.floor(i / r.compositions.length)],
-        )!,
+        lesson = r.fullGame
+          ? {
+              id: r.queue[i],
+              networks: [],
+              stage: r.speedrun ? "phase12" : "phase10",
+              blocked: undefined,
+              events: undefined,
+            }
+          : lessons.find(
+              (l) => l.id === r.queue[Math.floor(i / r.compositions.length)],
+            )!,
         composition = r.compositions[i % r.compositions.length];
       const heldOut = ![
         "Practice",
@@ -290,7 +390,7 @@ export function registerCurriculum(
           throw Error(
             lesson.blocked ?? "Missing champions: " + missing.join(", "),
           );
-        if (!(await world(false)).ready)
+        if (!r.fullGame && !(await world(false)).ready)
           throw Error("Prepare the dedicated curriculum world");
         const checked = await validate(composition);
         if (
@@ -313,7 +413,21 @@ export function registerCurriculum(
           offset:
             (r.mode === "Skill scenarios" ? r.cursor : r.attempt) * r.trials,
         };
-        const child = await launch(job, r);
+        if (r.fullGame) {
+          if (!game || game.busy()) throw Error("Survival server unavailable");
+          if (r.speedrun) r.speedBaseline = baseline(composition);
+          game.reserve(true);
+          usingServer = true;
+          preparing = new AbortController();
+        }
+        const child = r.fullGame
+          ? await launchGame(game!, store, r, preparing!.signal)
+          : await launch(job, r);
+        if (closing && r.fullGame) {
+          game!.scheduler.action(child.id, "cancel");
+          return;
+        }
+        preparing = undefined;
         r.child = child.id;
         r.children.push(child.id);
         save(r);
@@ -351,10 +465,40 @@ export function registerCurriculum(
         )
       )
         throw Error("Incomplete or mismatched trial evidence");
-      if (r.mode === "Comparison" && i%2===1 && r.compositions.length===2) {
-        const previousChild=r.children.at(-2);
-        if(previousChild && matchedSeeds(await read<Episode>(previousChild,"curriculum"),rows))
-          (r.matchedSeeds??=[]).push(lesson.id);
+      let timing: ReturnType<typeof verifyGame>["timing"] | undefined;
+      let progress: ReturnType<typeof verifyGame>["progress"] | undefined;
+      if (r.fullGame) {
+        const trial = JSON.parse(
+          await readFile(join(root, child.id, "survival.json"), "utf8"),
+        );
+        const proof = verifyGame(r, child, trial);
+        timing = proof.timing;
+        progress = proof.progress;
+        if (
+          rows[0].ms !== trial.ms ||
+          rows[0].seed !== proof.seed ||
+          rows[0].success !== proof.success ||
+          rows[0].survived !== proof.survived ||
+          r.rollouts?.some(
+            (id) =>
+              store.getRun(id)?.world?.generationId ===
+              child.world?.generationId,
+          )
+        )
+          throw Error("Mismatched survival evidence or reused world");
+        await releaseGame();
+      }
+      if (
+        r.mode === "Comparison" &&
+        i % 2 === 1 &&
+        r.compositions.length === 2
+      ) {
+        const previousChild = r.children.at(-2);
+        if (
+          previousChild &&
+          matchedSeeds(await read<Episode>(previousChild, "curriculum"), rows)
+        )
+          (r.matchedSeeds ??= []).push(lesson.id);
       }
       const previous = qualification(runs(), composition.id).results.find(
         (t) => t.lesson === lesson.id,
@@ -366,6 +510,8 @@ export function registerCurriculum(
         r.regression,
         previous?.success,
       );
+      if (timing) result.timing = timing;
+      if (progress) result.progress = progress;
       if (
         lesson.events ||
         (composition.arbitration && ["9F.3", "9F.4"].includes(lesson.id))
@@ -422,6 +568,10 @@ export function registerCurriculum(
       }
       save(r);
     } catch (e) {
+      if (r.fullGame) {
+        preparing = undefined;
+        await releaseGame().catch(() => {});
+      }
       if (!closing) {
         r.status = r.child ? "failed" : "blocked";
         r.reason = (e as Error).message;
@@ -497,6 +647,25 @@ export function registerCurriculum(
       // Older dashboards submitted Phase 10 as flagged Practice.
       if (p.mode === "Practice" && p.fineTuneSelector) p.mode = "End-to-end";
       const physical = p.mode === "Skill scenarios";
+      const speedrun = p.lesson === speedGameLesson;
+      const fullGame = speedrun || p.lesson === fullGameLesson;
+      if (speedrun && (p.trials !== 1 || p.ticks !== 100000))
+        throw Error(
+          "Speed training requires a single full-length survival attempt",
+        );
+      if (
+        fullGame &&
+        (!game ||
+          game.busy() ||
+          p.mode !== "End-to-end" ||
+          p.agents !== 1 ||
+          p.scenarios)
+      )
+        throw Error(
+          "Full game requires one agent, End-to-end mode and an idle simulation server",
+        );
+      if (!fullGame && p.ticks > 2000)
+        throw Error("Scenario tick limit exceeded");
       if (p.scenarios && !physical)
         throw Error("Scenario sets require Phase 7B");
       if (physical || p.mode === "End-to-end") {
@@ -552,11 +721,12 @@ export function registerCurriculum(
           )
             throw Error("Start with a Phase 7A or 7B checkpoint");
         } else if (
-          p.mode !== "End-to-end" ||
-          !scenario ||
-          scenario.blocked ||
-          !scenario.id.startsWith("9") ||
-          scenario.steps.length < 2
+          !fullGame &&
+          (p.mode !== "End-to-end" ||
+            !scenario ||
+            scenario.blocked ||
+            !scenario.id.startsWith("9") ||
+            scenario.steps.length < 2)
         )
           throw Error("Phase 10 requires a multi-step integration scenario");
         if (
@@ -590,16 +760,18 @@ export function registerCurriculum(
             "Compare a rules agent and a learned agent with identical champions and thresholds",
           );
       }
-      const queue = physical
-        ? (p.scenarios ?? [p.lesson])
-        : p.mode === "Full Curriculum"
-          ? fullCurriculumQueue()
-          : p.mode === "Regression"
-            ? passed.filter((k) => k.startsWith(p.lesson[0]))
-            : [p.lesson];
+      const queue = fullGame
+        ? Array<string>(p.trials).fill(p.lesson)
+        : physical
+          ? (p.scenarios ?? [p.lesson])
+          : p.mode === "Full Curriculum"
+            ? fullCurriculumQueue()
+            : p.mode === "Regression"
+              ? passed.filter((k) => k.startsWith(p.lesson[0]))
+              : [p.lesson];
       if (
         !queue.length ||
-        queue.some((id) => !lessons.some((l) => l.id === id))
+        (!fullGame && queue.some((id) => !lessons.some((l) => l.id === id)))
       )
         throw Error("No eligible lessons");
       if (
@@ -615,6 +787,10 @@ export function registerCurriculum(
         );
       const r: CurriculumRun = {
         ...p,
+        ...(fullGame ? { fullGame: true, trials: 1 } : {}),
+        ...(speedrun
+          ? { speedrun: true, speedBaseline: baseline(compositions[0]) }
+          : {}),
         version: curriculumVersion,
         id: randomUUID(),
         created: Date.now(),
@@ -674,14 +850,16 @@ export function registerCurriculum(
           .parse(req.params);
       if (r.fineTuneSelector && r.cursor >= r.queue.length)
         throw Error("Use the selector controls to cancel or retry the update");
+      const owner = r.fullGame ? game!.scheduler : scheduler;
       if (working && r.status === "running")
         throw Error("Changing lessons. Retry shortly.");
       if (action === "pause" || action === "cancel") {
         if (!active(r.status)) throw Error("Run is inactive");
         if (r.child) {
           const child = store.getRun(r.child);
-          if (child && active(child.status)) scheduler.action(r.child, action);
+          if (child && active(child.status)) owner.action(r.child, action);
         }
+        if (r.fullGame && action === "cancel") await releaseGame();
         r.status = action === "pause" ? "paused" : "cancelled";
       } else {
         if (
@@ -692,8 +870,7 @@ export function registerCurriculum(
           throw Error("Run cannot resume");
         if (r.status === "paused" && r.child) {
           const child = store.getRun(r.child);
-          if (child && active(child.status))
-            scheduler.action(r.child, "resume");
+          if (child && active(child.status)) owner.action(r.child, "resume");
         } else delete r.child;
         r.status = "running";
         delete r.reason;
@@ -709,13 +886,18 @@ export function registerCurriculum(
     selectorContextVersion: 2,
     selectorReinforcement: true,
     requiredSelectorUpdate: true,
+    fullGame: !!game,
+    diagnostics: true,
     skillScenarios: true,
     gates,
     defaults,
   }));
-  return () => {
+  return async () => {
+    preparing?.abort();
     selectorJobs.close();
     closing = true;
     clearInterval(timer);
+    while (working) await new Promise((resolve) => setTimeout(resolve, 25));
+    await releaseGame();
   };
 }

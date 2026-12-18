@@ -1,6 +1,9 @@
 import type { CombatFullRun } from "@mlcraft/core";
 import { skillCourse } from "../../../packages/core/src/skill-course.js";
-import type { SkillPlan } from "../../../packages/core/src/skill-plan.js";
+import type {
+  SkillPlan,
+  SkillScore,
+} from "../../../packages/core/src/skill-plan.js";
 import type {
   RotationPhase,
   RotationTurn,
@@ -16,6 +19,12 @@ export type Progress = {
   maintenance: boolean;
   weak: boolean;
   correction?: string;
+  step?: number;
+  review?: string;
+  streak?: number;
+  gain?: number;
+  exam?: number;
+  retryAt?: number;
 };
 
 function stalled(plan: SkillPlan) {
@@ -38,8 +47,40 @@ export function rotationSkillTask(plan: SkillPlan) {
   );
 }
 
+// Compare like panels. Prefer two completed confirmation panels,
+// but a high score followed by a retention failure is not a qualification.
+function reviewGain(plan: SkillPlan) {
+  const [before, after] = plan.history.slice(-2);
+  if (!after || before.step !== plan.step || after.step !== plan.step) return;
+  const score = (scores: SkillScore[]) => {
+    const confirm = scores.filter(
+      (s) => s.panel === "confirmA" || s.panel === "confirmB",
+    );
+    const screen = scores.filter((s) => s.panel === "screen" && s.trials > 0);
+    return {
+      confirm:
+        confirm.length === 2
+          ? confirm.reduce((sum, s) => sum + s.wins, 0) /
+            confirm.reduce((sum, s) => sum + s.trials, 0)
+          : undefined,
+      screen: screen.length
+        ? Math.max(...screen.map((s) => s.wins / s.trials))
+        : undefined,
+    };
+  };
+  const a = score(before.scores),
+    b = score(after.scores);
+  if (a.confirm !== undefined && b.confirm !== undefined)
+    return b.confirm - a.confirm;
+  if (a.screen !== undefined && b.screen !== undefined)
+    return b.screen - a.screen;
+}
+
 // Send only the facts needed by the primary controller, never the plan history.
-export function rotationProgress(plan: SkillPlan | CombatFullRun): Progress {
+export function rotationProgress(
+  plan: SkillPlan | CombatFullRun,
+  heldGain?: number,
+): Progress {
   const planId = plan.id;
   if ("settings" in plan) {
     const course = skillCourse(plan.settings);
@@ -48,8 +89,26 @@ export function rotationProgress(plan: SkillPlan | CombatFullRun): Progress {
     const target = weak
       ? (plan.retention?.[weak.step]?.exercise ?? weak.step)
       : (plan.revision ?? plan.step);
+    let streak = 0;
+    for (const h of plan.history.slice(-3).reverse()) {
+      if (
+        !plan.champions.some((c) => c.step === h.step && c.runId === h.source)
+      )
+        break;
+      streak++;
+    }
+    const next = plan.step + Number(qualified);
+    const exam = [next, next + 1].find(
+      (i) => i <= course.final && course.exam(i),
+    );
     return {
       planId,
+      step: plan.step,
+      review: [plan.step, plan.history.length, plan.champions.length].join("/"),
+      streak,
+      gain: reviewGain(plan) ?? heldGain,
+      exam,
+      retryAt: plan.retryAt,
       completed: plan.champions.length,
       total: course.steps.length,
       maintenance: !!plan.mixed || (plan.step === course.final && qualified),
@@ -60,8 +119,21 @@ export function rotationProgress(plan: SkillPlan | CombatFullRun): Progress {
   const stage = plan.stages[plan.stageIndex];
   const weak = stage && nextPractice(plan);
   const total = plan.stages.filter((s) => !s.continuous).length;
+  let streak = 0;
+  if (!stage?.failedReviews) {
+    for (const s of plan.stages.slice(0, plan.stageIndex).slice(-3).reverse()) {
+      if (!s.champion && !s.review?.passed && !(s.duel && s.review?.complete))
+        break;
+      streak++;
+    }
+  }
   return {
     planId,
+    step: plan.stageIndex,
+    review: plan.stageIndex + "/" + (stage?.failedReviews ?? 0),
+    streak,
+    gain: heldGain,
+    retryAt: plan.retryAt,
     completed: Math.min(plan.stageIndex, total),
     total,
     maintenance: !!stage?.continuous || plan.stageIndex >= total,
@@ -83,25 +155,50 @@ type Pace = {
   activeMs: number;
 };
 export type Paces = Partial<Record<RotationPhase, Pace>>;
+type Allocation = NonNullable<RotationTurn["allocation"]>;
 
-// One prior lesson at the base duration keeps early projections finite even
-// when a phase has yet to qualify. Only compare phases with real worker time.
-function multiplier(paces: Paces, current: Pace, baseMs: number) {
-  const project = (p: Pace) =>
-    (p.remaining * (p.activeMs + baseMs)) / (p.completed - p.initial + 1);
-  const measured = (p: Pace) => p.remaining > 0 && p.activeMs >= baseMs / 2;
-  if (!measured(current)) return 1;
-  const times = Object.values(paces)
-    .filter(measured)
-    .map(project)
-    .sort((a, b) => a - b);
-  if (times.length < 3) return 1;
-  const median =
-    (times[Math.floor((times.length - 1) / 2)] +
-      times[Math.floor(times.length / 2)]) /
-    2;
-  const ratio = project(current) / median;
-  return ratio >= 2 ? 2 : ratio >= 1.25 ? 1.5 : 1;
+function allocate(base: number, progress: Progress, pace: Pace): Allocation {
+  const scaled = (factor: number) =>
+    Math.max(1, Math.min(1440, Math.round(base * factor)));
+  if (progress.maintenance)
+    return {
+      kind: "maintenance",
+      minutes: Math.min(base, progress.weak ? 30 : 15),
+      reason: progress.weak ? "Retention practice" : "Course complete",
+    };
+  const gain = progress.gain ?? 0;
+  if (gain >= 0.05 - 1e-9)
+    return {
+      kind: "improving",
+      minutes: scaled(gain >= 0.1 - 1e-9 ? 2 : 1.5),
+      reason: "Success up " + Math.round(gain * 100) + " points",
+      target: progress.correction,
+    };
+  if (progress.correction)
+    return {
+      kind: "corrective",
+      minutes: scaled(0.5),
+      target: progress.correction,
+      reason: "Two unsuccessful reviews without a clear gain",
+    };
+  const streak = progress.streak ?? 0;
+  if (streak >= 2 && !progress.weak) {
+    const passes = pace.completed - pace.initial;
+    const fast =
+      passes >= 2 && pace.activeMs > 0 && passes * 3600000 >= pace.activeMs;
+    return {
+      kind: "productive",
+      minutes: scaled(fast || streak >= 3 ? 3 : 2),
+      reason: streak + " consecutive qualifications",
+    };
+  }
+  return {
+    kind: "normal",
+    minutes: base,
+    reason: progress.weak
+      ? "Rehearsing an earlier lesson"
+      : "Collecting progress data",
+  };
 }
 
 export function updateBudget(
@@ -110,7 +207,7 @@ export function updateBudget(
   progress: Progress,
   elapsedMs: number,
 ) {
-  const { planId, completed, total, maintenance, correction } = progress;
+  const { planId, completed, total, maintenance } = progress;
   const prior = paces[turn.phase];
   const pace =
     prior?.planId === planId && completed >= prior.completed
@@ -119,35 +216,39 @@ export function updateBudget(
   pace.completed = completed;
   pace.remaining = maintenance ? 0 : Math.max(0, total - completed);
   paces[turn.phase] = pace;
-
+  if (!maintenance) pace.activeMs += elapsedMs;
   const base = turn.baseMinutes;
-  if (base !== undefined && !turn.allocation) {
-    const factor = multiplier(paces, pace, base * 60000);
-    const minutes = Math.min(
-      1440,
-      Math.round(base * (correction ? 2 : factor)),
-    );
-    turn.allocation = correction
-      ? { kind: "corrective", minutes, target: correction }
-      : { kind: factor > 1 ? "behind" : "normal", minutes };
-    turn.remainingMs += (minutes - base) * 60000;
-  }
+  if (base === undefined) return;
+  const old = turn.allocation;
+  const review = progress.review ?? String(completed);
+  // Recalculate only after a review or promotion. Never grant another full
+  // budget on a poll, after restarting, or while a panel is in progress.
   if (
-    base !== undefined &&
-    maintenance &&
-    turn.allocation?.kind !== "maintenance"
+    old &&
+    (old.kind === "maintenance" ||
+      (!maintenance && (turn.review === undefined || turn.review === review)))
+  )
+    return;
+  turn.review = review;
+  const allocation = allocate(base, progress, pace);
+  const spent = (old?.minutes ?? base) * 60000 - turn.remainingMs;
+  if (
+    !maintenance &&
+    !progress.correction &&
+    progress.exam !== undefined &&
+    (turn.exam === undefined || turn.exam === progress.exam)
   ) {
-    const minutes = Math.min(base, progress.weak ? 30 : 15);
-    turn.allocation = { kind: "maintenance", minutes };
-    turn.remainingMs = Math.min(turn.remainingMs, minutes * 60000);
-  } else if (base !== undefined && turn.allocation?.kind === "corrective") {
-    // An extension is reserved for this problem. Drop any unused bonus on promotion.
-    if (correction) turn.allocation.target = correction;
-    else {
-      const bonus = turn.allocation.minutes - base;
-      turn.remainingMs = Math.max(0, turn.remainingMs - bonus * 60000);
-      turn.allocation = { kind: "normal", minutes: base };
+    turn.exam = progress.exam;
+    // One exam per turn. Even a productive phase gets at most three bases.
+    const minutes = Math.min(1440, base * 2);
+    if (minutes > allocation.minutes) {
+      allocation.minutes = minutes;
+      allocation.kind = "exam";
+      allocation.reason = "Approaching the module exam";
     }
   }
-  if (!maintenance) pace.activeMs += elapsedMs;
+  turn.allocation = allocation;
+  turn.remainingMs = maintenance
+    ? Math.min(turn.remainingMs, allocation.minutes * 60000)
+    : Math.max(0, allocation.minutes * 60000 - spent);
 }

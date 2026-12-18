@@ -66,7 +66,7 @@ export const miningNames = [
   "Falling material",
   "Lava and ledges",
   "Scattered drops",
-  "Extraction examination",
+  "Comprehensive mining examination",
 ] as const;
 export const miningCode = (step: number) =>
   "TME"[Math.floor(step / 16)] + String((step % 16) + 1).padStart(2, "0");
@@ -162,7 +162,7 @@ function describeCourse(track: Track) {
           ? playerModules(network)
           : [];
   const final = steps.length - 1;
-  const cumulative = !!(motor || travel || player);
+  const cumulative = !!(motor || travel || player || mining);
   const exam = (step: number) =>
     legacy ? step === final : modules.length > 0 && (step + 1) % size === 0;
   const moduleGate = motor ? 0.8 : cumulative ? 0.75 : undefined;
@@ -171,7 +171,9 @@ function describeCourse(track: Track) {
       ? 88
       : track.travelVersion === 2 || player
         ? 42
-        : 40;
+        : mining
+          ? 45
+          : 40;
   const gate = (
     step: number,
     threshold = defaultGate,
@@ -181,6 +183,9 @@ function describeCourse(track: Track) {
     cumulative && exam(step)
       ? (size - 1) * (step === final ? modules.length : 1)
       : undefined;
+  // Discrete actions need a complete sweep even on the first screen.
+  const panelTrials = (step: number) =>
+    player && network === "3G.1" && step === 0 ? 9 : examTrials(step);
   return {
     steps,
     modules,
@@ -190,6 +195,7 @@ function describeCourse(track: Track) {
     gate,
     moduleGate,
     examTrials,
+    panelTrials,
     evaluationLimit,
     cumulative,
   };

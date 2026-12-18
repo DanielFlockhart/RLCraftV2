@@ -1,7 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import { randomUUID, createHash } from "node:crypto";
 import { createReadStream, existsSync } from "node:fs";
-import { appendFile } from "node:fs/promises";
+import { readFile, appendFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import type {
@@ -22,7 +22,27 @@ import {
   coord,
   nearbyRisk,
 } from "./spatial-memory.js";
-import { features, failureKey, generatePlans, milestones } from "./planner.js";
+import { previewAllowed } from "../../../packages/core/src/preview.js";
+import {
+  validateSelector,
+  type SelectorModel,
+} from "../../../packages/core/src/skill-selector.js";
+import {
+  requestFor,
+  verifyStep,
+  recentOutcomes,
+  objectiveProgress,
+  choosePreview,
+} from "./preview-planning.js";
+import {
+  projectedInputs,
+  actionContext,
+  goalLabel,
+  features,
+  failureKey,
+  generatePlans,
+  milestones,
+} from "./planner.js";
 import { progressionInput } from "./goal-validation.js";
 
 const uuid = z.uuid(),
@@ -34,6 +54,9 @@ const uuid = z.uuid(),
     );
 const settings = z.object({
   objective: item,
+  operation: z.enum(["STORE", "RETRIEVE"]).optional(),
+  previewMode: z.enum(["mining", "skills"]).default("mining"),
+  selector: uuid.optional(),
   amount: z.int().min(1).max(4096).default(1),
   retries: z.int().min(1).max(8).default(2),
   weights: z
@@ -108,6 +131,25 @@ export function registerPlanning(
     root,
     python,
   );
+  const selectors = new Map<string, SelectorModel>();
+  async function loadSelector(id?: string) {
+    if (!id || selectors.has(id)) return;
+    const job = store
+      .curriculumRecords<{ id: string; status: string; hash?: string }>(
+        "selector",
+      )
+      .find((j) => j.id === id && j.status === "completed");
+    if (!job?.hash) throw Error("Select a completed Phase 7 selector");
+    const bytes = await readFile(
+      join(artifacts, "arbitration", id, "model.json"),
+    );
+    if (createHash("sha256").update(bytes).digest("hex") !== job.hash)
+      throw Error("Selector changed");
+    const model = JSON.parse(bytes.toString()) as SelectorModel;
+    if (model.version !== 2) throw Error("Select a Phase 7 skill classifier");
+    validateSelector(model);
+    selectors.set(id, model);
+  }
   const active = new Map<string, AgentMemory>(),
     busy = new Set<string>();
   const lastPrediction = new Map<string, number>();
@@ -147,23 +189,28 @@ export function registerPlanning(
     }
     return h;
   }
-  async function attempt(m: AgentMemory, s: PlanStep) {
-    const place = m.map.locations.find((l) => l.id === s.target);
+  async function attempt(
+    m: AgentMemory,
+    s: PlanStep,
+    goalInput?: Record<string, unknown>,
+    observedAt = m.at,
+  ) {
+    const request = requestFor(m, s, Date.now());
+    const origin = m.map.position;
     if (
-      s.blocked ||
-      s.skill !== "MINE" ||
-      !place?.block ||
-      place.depleted ||
-      nearbyRisk(m, place) > 0.75 ||
-      Date.now() - place.at > 1500 ||
-      m.map.dimension !== place.dimension ||
-      !m.known
+      !request ||
+      !origin ||
+      !m.watch ||
+      !m.pilot ||
+      (m.pilotSteps ?? 0) >= 32
     ) {
       m.pilot = false;
       m.execution.state = "paused";
       event(m, "Pilot paused for evidence or unsupported skill");
       return;
     }
+    m.pilotSteps = (m.pilotSteps ?? 0) + 1;
+    const context = actionContext(m, s);
     const id = randomUUID(),
       before = m.inventory,
       health = m.health,
@@ -175,20 +222,14 @@ export function registerPlanning(
     m.execution = { state: "executing", step: s, attempt: id, since: start };
     event(m, "Attempt " + s.item);
     save(m);
-    const result = await scheduler.pilot(m.runId, m.username, {
-      skill: "MINE",
-      target: {
-        block: place.block,
-        position: { x: place.x, y: place.y, z: place.z },
-      },
-    });
+    const result = await scheduler.pilot(m.runId, m.username, request);
     if (closing) return;
     if (m.pilot) m.execution.state = "verifying";
     save(m);
     // A successful block break can precede the inventory pickup by several ticks.
     const deadline = Date.now() + 2000;
     let observed = false,
-      gain = 0;
+      confirmed = false;
     do {
       const frame = await scheduler.observeAgent(m.runId, m.username);
       if (closing) return;
@@ -197,23 +238,38 @@ export function registerPlanning(
         .find((a) => a.username === m.username);
       if (!agent) break;
       if (observeMemory(m, frame, agent, m.episode, m.goal?.milestones ?? [])) {
-        observed = m.known && m.map.dimension === place.dimension;
+        observed =
+          m.known &&
+          m.map.dimension === request.dimension &&
+          (frame.channels["self.inventory"]?.sampledAt ?? 0) > start;
         if (observed) {
-          gain = (m.inventory[s.item] ?? 0) - (before[s.item] ?? 0);
-          if (gain > 0 || result.status !== "SUCCESS") break;
+          confirmed = verifyStep(m, s, before, origin, request, result);
+          if (confirmed || result.status !== "SUCCESS") break;
         }
       }
       if (!m.watch || Date.now() >= deadline) break;
       await new Promise((resolve) => setTimeout(resolve, 200));
       if (closing) return;
     } while (Date.now() < deadline);
-    if (!observed) throw Error("Missing postcondition observation");
     const verified =
+      observed &&
       result.status !== "TIMEOUT" &&
       result.status !== "INTERRUPTED" &&
-      (result.status !== "SUCCESS" || gain > 0);
+      (result.status !== "SUCCESS" || confirmed);
+    if (!observed) event(m, "Missing postcondition observation");
     const success = verified && result.status === "SUCCESS";
+    const progress = objectiveProgress(m, s, before, success);
+    if (success && m.operation === s.skill)
+      m.transferred = (m.transferred ?? 0) + s.quantity;
     const record: Experience = {
+      context,
+      goalInput,
+      observedAt,
+      goalLabel: goalLabel(s),
+      memoryInput:
+        m.model && m.embedding
+          ? { model: m.model, features: m.embedding }
+          : undefined,
       id,
       at: m.at,
       episode: m.episode,
@@ -223,7 +279,7 @@ export function registerPlanning(
       item: s.item,
       target: s.target,
       result,
-      progress: Number(success),
+      progress,
       before,
       after: m.inventory,
       health,
@@ -234,7 +290,12 @@ export function registerPlanning(
       map,
       source: m.runId,
       checkpoint: m.model,
-      utility: Math.max(0, Number(success) - result.duration_ms / 120000),
+      utility: Math.max(
+        0,
+        progress -
+          result.duration_ms / 120000 -
+          Math.max(0, (health ?? 20) - (m.health ?? health ?? 20)) / 20,
+      ),
       healthDelta:
         health !== undefined && m.health !== undefined
           ? m.health - health
@@ -250,7 +311,7 @@ export function registerPlanning(
       m,
       verified
         ? result.status + " · " + (result.reason ?? s.item)
-        : "Unconfirmed collection · reobserve",
+        : "Unconfirmed action · reobserve",
     );
     if (!verified || m.failures[key] >= m.retries) {
       m.pilot = false;
@@ -263,6 +324,9 @@ export function registerPlanning(
     )
       m.execution.state = "replanning";
     delete m.learned;
+    delete m.recommendation;
+    delete m.goalScores;
+    delete m.goalEstimate;
     delete m.embedding;
     delete m.retrieved;
     lastPrediction.delete(m.id);
@@ -337,60 +401,36 @@ export function registerPlanning(
         m.history.push(features(m, first));
         m.history = m.history.slice(-128);
       }
-      if (m.pilot) {
-        if (
-          !run.spec.preview ||
-          run.spec.backend !== "mineflayer" ||
-          !first ||
-          first.blocked ||
-          first.prediction.risk > 0.75
-        ) {
-          m.pilot = false;
-          event(m, "Pilot stopped at plan boundary");
-        } else await attempt(m, first);
-      } else if (Date.now() - (lastPrediction.get(m.id) ?? 0) > 5000) {
+      const goalInput =
+        m.known &&
+        m.goal &&
+        (Object.hasOwn(milestones, m.objective) ||
+          m.objective === "survival_complete")
+          ? progressionInput(
+              frame,
+              agent,
+              m.objective,
+              m.goal,
+              recentOutcomes(m, history),
+            )
+          : undefined;
+      if (m.pilot || Date.now() - (lastPrediction.get(m.id) ?? 0) > 5000) {
         lastPrediction.set(m.id, Date.now());
-        if (
-          m.goalModel &&
-          m.goal &&
-          m.known &&
-          (Object.hasOwn(milestones, m.objective) ||
-            m.objective === "survival_complete")
-        ) {
-          const example = progressionInput(
-            frame,
-            agent,
-            m.objective,
-            m.goal,
-            [],
-          );
-          m.recommendation =
-            (
-              await goals.predict(m.goalModel, {
-                example: {
-                  ...example,
-                  memory:
-                    m.model && m.embedding
-                      ? { model: m.model, features: m.embedding }
-                      : undefined,
-                },
-              })
-            ).goal ?? undefined;
-        }
         if (m.model && first && !closing && m.watch) {
           const memories = compare(m, history);
           const steps = [
             ...new Map(
               m.plans
-                .flatMap((p) => p.steps.slice(0, 5))
-                .map((s) => [failureKey(s), s]),
+                .flatMap((p) => projectedInputs(m, p.steps))
+                .map((row) => [row.key, row] as const),
             ).values(),
           ];
           const values = (await jobs.predict(
             m.model,
-            steps.map((s) => ({
+            steps.map(({ s, x, context }) => ({
               item: s.item,
-              features: features(m, s),
+              features: x,
+              context,
               sequence: m.history.slice(-8),
               map: local(m),
               memories: memories.map((v) => v.e.features),
@@ -403,10 +443,10 @@ export function registerPlanning(
           if (closing || !m.watch) return;
           m.embedding = values[0].embedding;
           m.learned = Object.fromEntries(
-            steps.map((s, i) => {
+            steps.map(({ s, key }, i) => {
               const { embedding, similarity, ...value } = values[i];
               return [
-                failureKey(s),
+                key,
                 {
                   ...s.prediction,
                   ...value,
@@ -426,7 +466,90 @@ export function registerPlanning(
             }))
             .sort((a, b) => b.score - a.score)
             .map((v) => v.id);
+        }
+        delete m.recommendation;
+        delete m.goalEstimate;
+        delete m.goalScores;
+        if (m.goalModel && goalInput && m.watch && !closing) {
+          const decision = await goals.predict(m.goalModel, {
+            example: {
+              ...goalInput,
+              memory:
+                m.model && m.embedding
+                  ? { model: m.model, features: m.embedding }
+                  : undefined,
+            },
+          });
+          if (closing || !m.watch) return;
+          m.recommendation = decision.goal ?? undefined;
+          m.goalScores = decision.probabilities;
+          if (
+            decision.feasibility !== undefined &&
+            decision.expected_progress !== undefined
+          )
+            m.goalEstimate = {
+              feasibility: decision.feasibility,
+              progress: decision.expected_progress,
+            };
+        }
+        refresh(m);
+      }
+      if (m.pilot && m.watch && !closing) {
+        if (Date.now() - m.at > 1000) {
+          const before = JSON.stringify([
+            m.inventory,
+            m.health,
+            m.food,
+            m.map.dimension,
+            m.map.position,
+          ]);
+          const fresh = await scheduler.observeAgent(m.runId, m.username);
+          if (closing || !m.watch || !m.pilot) return;
+          if (
+            !observeMemory(
+              m,
+              fresh,
+              agent,
+              episode,
+              m.goal?.milestones ?? [],
+            ) ||
+            !m.known ||
+            JSON.stringify([
+              m.inventory,
+              m.health,
+              m.food,
+              m.map.dimension,
+              m.map.position,
+            ]) !== before
+          ) {
+            delete m.learned;
+            delete m.embedding;
+            delete m.recommendation;
+            delete m.goalEstimate;
+            refresh(m);
+            save(m);
+            return;
+          }
           refresh(m);
+        }
+        const selected = choosePreview(
+          m,
+          m.selector ? selectors.get(m.selector) : undefined,
+          local(m),
+          Date.now(),
+        );
+        if (
+          !previewAllowed(run.spec) ||
+          !selected ||
+          store.getRun(m.runId)?.episode !== run.episode
+        ) {
+          m.pilot = false;
+          m.execution.state = "paused";
+          event(m, "Pilot stopped at plan boundary or stale observation");
+        } else {
+          if (selected !== m.plans[0])
+            event(m, "Arbitration selected plan " + selected.id);
+          await attempt(m, selected.steps[0], goalInput, frame.at);
         }
       }
       if (!closing) save(m);
@@ -455,6 +578,18 @@ export function registerPlanning(
       .memorySessions()
       .map((m) => ({ ...m, watch: active.has(String(m.id)) })),
     jobs: jobs.snapshot().jobs,
+    selectors: store
+      .curriculumRecords<{
+        id: string;
+        status: string;
+        kind?: string;
+        hash?: string;
+      }>("selector")
+      .filter(
+        (j) =>
+          j.kind === "skill-selector" && j.status === "completed" && j.hash,
+      )
+      .map((j) => j.id),
   }));
   app.post("/planning/watch", async (req) => {
     const p = settings
@@ -490,6 +625,9 @@ export function registerPlanning(
       run.world.generationId,
       profile,
     );
+    await loadSelector(p.selector);
+    if (p.operation && !p.objective.startsWith("item:"))
+      throw Error("Storage operations need an item objective");
     if (p.link) {
       const old = get(p.link),
         prior = store.getRun(old.runId);
@@ -578,6 +716,16 @@ export function registerPlanning(
         if (!l) throw Error("Unknown location");
         l.label = body.label || undefined;
       } else if (body.action === "plan") {
+        if (body.operation && !body.objective.startsWith("item:"))
+          throw Error("Storage operations need an item objective");
+        await loadSelector(body.selector);
+        if (busy.has(m.id)) throw Error("Observation in progress");
+        m.previewMode = body.previewMode;
+        m.selector = body.selector;
+        m.operation = body.operation;
+        delete m.transferred;
+        delete m.goalEstimate;
+        delete m.goalScores;
         m.objective = body.objective;
         m.amount = body.amount;
         m.retries = body.retries;
@@ -594,17 +742,21 @@ export function registerPlanning(
       } else {
         const run = store.getRun(m.runId);
         if (
+          m.pilot ||
           !active.has(m.id) ||
           run?.status !== "running" ||
-          !run.spec.preview ||
-          run.spec.backend !== "mineflayer" ||
-          m.plans[0]?.steps[0]?.skill !== "MINE" ||
-          m.plans[0].steps[0].blocked ||
-          m.plans[0].steps[0].prediction.risk > 0.75
+          !previewAllowed(run.spec) ||
+          !choosePreview(
+            m,
+            m.selector ? selectors.get(m.selector) : undefined,
+            local(m),
+            Date.now(),
+          )
         )
           throw Error(
-            "Pilot requires a supported mining step on a Mineflayer preview",
+            "Pilot requires a fresh, supported step in an idle Mineflayer preview",
           );
+        m.pilotSteps = 0;
         m.execution.state = "ready";
         m.pilot = true;
       }
@@ -624,6 +776,8 @@ export function registerPlanning(
             if (
               !run?.world ||
               run.spec.component === "evaluation" ||
+              run.spec.simulation ||
+              !["skill", "interaction"].includes(run.spec.stage) ||
               run.status !== "completed" ||
               !existsSync(join(artifacts, id, "skill-results.jsonl"))
             )

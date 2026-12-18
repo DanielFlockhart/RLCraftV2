@@ -343,6 +343,11 @@ export class SurvivalPolicy implements Policy {
         selected =
           intent.ranking.find((n) => eligible.includes(n)) ?? eligible[0];
       }
+      if(o.fullGameSkill) {
+        selected=o.fullGameSkill;
+        if(!this.frozen.some(({c})=>(c.stage==="pvp"?"3D.1":c.skill?.network)===selected))
+          throw Error("Sampled survival skill is unavailable");
+      }
       const choose = (pattern: RegExp) =>
         this.frozen.find(({ c }) => pattern.test(c.skill?.network ?? c.stage));
       const { policy, c } =
@@ -391,7 +396,7 @@ export class SurvivalPolicy implements Policy {
           fuelled: false,
         },
       });
-      if (!o.survival && fight && dist < 3.5 && c.stage !== "pvp")
+      if (!o.fullGameSkill && !o.survival && fight && dist < 3.5 && c.stage !== "pvp")
         a.attack = true;
       if (
         canDig &&
@@ -405,7 +410,7 @@ export class SurvivalPolicy implements Policy {
       if (food && b.food < 12 && !choose(/^3I|^3H/)) a.operation = "consume";
       else if (!fight && o.tick % 20 === 0 && !choose(/^3E/))
         a.operation = "craft";
-      else if (!o.survival && eyes && o.tick % 80 === 0)
+      else if (!o.fullGameSkill && !o.survival && eyes && o.tick % 80 === 0)
         a.operation = "activate";
     }
     if (a.operation === "equip")
@@ -460,7 +465,7 @@ export class SurvivalPolicy implements Policy {
         placement &&
         block &&
         (a.operation === "place" ||
-          (!this.source.random && placement.name === "crafting_table"))
+          (!o.fullGameSkill && !this.source.random && placement.name === "crafting_table"))
       ) {
         await b
           .equip(placement, "hand")

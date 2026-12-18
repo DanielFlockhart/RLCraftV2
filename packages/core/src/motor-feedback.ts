@@ -79,7 +79,7 @@ export type MotorFrame = {
 };
 const wrap = (x: number) => Math.atan2(Math.sin(x), Math.cos(x));
 const clamp = (x: number) => Math.min(1, Math.max(-1, x));
-export function motorTracker(task: MotorTask, spawn: ArenaPoint) {
+export function motorTracker(task: MotorTask, spawn: ArenaPoint, revised = true) {
   const { lesson, commands, sign } = task,
     code = motorCode(lesson);
   let tick = 0,
@@ -115,6 +115,7 @@ export function motorTracker(task: MotorTask, spawn: ArenaPoint) {
     alignedTicks = 0,
     moving = 0;
   let disturbed = false;
+  let previousAlignment = 0;
   let bestDistance = Infinity,
     priorTurn = 0,
     approachTicks = 0;
@@ -287,12 +288,18 @@ export function motorTracker(task: MotorTask, spawn: ArenaPoint) {
     const overshoot =
       m === "stop" && bestDistance < c.radius && distance > bestDistance + 0.05;
     const complete = stable >= c.hold;
+    // A bounded potential, so circling or waiting cannot farm alignment.
+    const alignment = revised && m==="walk" && moving ?
+      Math.min(1,moving/8) * alignedTicks/moving : 0;
+    const alignmentGain=alignment-previousAlignment;
+    previousAlignment=complete ? 0 : alignment;
     const reward = initial
       ? 0
       : failure
         ? -3
         : (complete ? (index + 1 === commands.length ? 5 : 1) : 0) +
           (isFinite(lastError) ? clamp(lastError - metric) * 0.4 : 0) +
+          alignmentGain * 0.5 +
           (stable ? 0.03 : 0) -
           (oscillation ? 0.02 : 0) -
           (overshoot ? 0.025 : 0) -
@@ -301,7 +308,7 @@ export function motorTracker(task: MotorTask, spawn: ArenaPoint) {
           0.003;
     const inputs = [
       -(tx - x) * Math.sin(f.yaw) - (tz - z) * Math.cos(f.yaw),
-      (tz - z) * Math.sin(-f.yaw) + (x - tx) * Math.cos(f.yaw),
+      (tz - z) * Math.sin(-f.yaw) + (revised ? tx-x : x-tx) * Math.cos(f.yaw),
       c.speed / 0.3,
       angle / Math.PI,
       tilt / Math.PI,
@@ -357,10 +364,12 @@ export function motorTracker(task: MotorTask, spawn: ArenaPoint) {
       aligned,
       inRange: near,
       motorFeedback: {
+        ...(revised ? {legacyRight:clamp((tz-z)*Math.sin(-f.yaw)+(x-tx)*Math.cos(f.yaw))} : {}),
         reward,
         inputs,
         failure,
         stats: {
+          ...(revised ? {movingTicks:moving,alignedMovingTicks:alignedTicks,distance,approachSpeed:v} : {}),
           stoppingError: m === "stop" ? distance : 0,
           stops: +(m === "stop"),
           angularError: (error * 180) / Math.PI,

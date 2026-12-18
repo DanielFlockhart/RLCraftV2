@@ -32,6 +32,7 @@ import {
 import { memoryFlow } from "../lib/memory-flow";
 import {
   matchesPhase,
+  previousStageNames,
   sections,
   stageCode,
   trainingGroups,
@@ -63,7 +64,6 @@ const loopSteps = new Set<TrainingStageId>([
 const names: Partial<Record<TrainingStageId, string>> = {
   phase1b: "State representations",
   phase1d: "Goal prediction with partial data",
-  phase10: "End-to-end learning",
 };
 
 const filters = ["All", "Available", "Planned"] as const;
@@ -351,6 +351,15 @@ function PhasePanel({
         {section.name}
         <span>{section.label}</span>
       </h2>
+      {!memory && (
+        <div className={styles.memoryGuide}>
+          <details>
+            <summary>How goals become actions</summary>
+            <p>Choose one of five goal models. The planner expands the objective, compares predicted outcomes and passes ranked steps to skill arbitration.</p>
+            <p>Verified results update Memory and guide replanning. Predictions and learned ranking share a checkpoint with Memory. Select a result arrow to trace it.</p>
+          </details>
+        </div>
+      )}
       {memory && (
         <div className={styles.memoryGuide}>
           <p>Expand a phase and select a result arrow to see where the data goes.</p>
@@ -566,6 +575,7 @@ export function ArchitectureMap({
         : "",
       stage.phase === 7 ? "neural skill classifier arbitration" : "",
       names[stage.id],
+      previousStageNames(stage),
       stage.phase === 8 ? "Generalist training" : "",
       isTrainer(stage.id) ? components[stage.id].join(" ") : "",
     ].some((text) => text?.toLowerCase().includes(query));

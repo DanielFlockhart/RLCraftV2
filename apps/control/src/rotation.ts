@@ -51,6 +51,7 @@ export function createRotation(
       Number(!!first && i < rotationPhases.indexOf(first.phase)),
   ));
   const paces = (state.paces ??= {});
+  const suspended = (state.suspended ??= {});
   function upcoming() {
     // Count in-flight visits for the preview. On parallelism changes, the
     // least visited phases catch up first, even if one server is a loop ahead.
@@ -59,13 +60,16 @@ export function createRotation(
       counts[rotationPhases.indexOf(item.phase)]++;
     const ordered = rotationPhases
       .map((phase, i) => ({ phase, count: counts[i] }))
+      .filter((p) => !suspended[p.phase])
       .sort((a, b) => a.count - b.count);
-    return state.settings.parallel === 1
-      ? [ordered[0].phase]
-      : [true, false].map(
-          (remote) =>
-            ordered.find((p) => secondaryPhase(p.phase) === remote)!.phase,
-        );
+    if (state.settings.parallel === 1)
+      return ordered.slice(0, 1).map((p) => p.phase);
+    return [true, false].flatMap((remote) =>
+      ordered
+        .filter((p) => secondaryPhase(p.phase) === remote)
+        .slice(0, 1)
+        .map((p) => p.phase),
+    );
   }
   function save() {
     state.next = upcoming();
@@ -86,18 +90,51 @@ export function createRotation(
       visits[rotationPhases.indexOf(item.phase)]++;
       last.delete(item.phase);
     }
-    state.round = Math.min(...visits) + 1;
+    if (!next.length && finished.length === state.current.length) {
+      state.state = "paused";
+      state.current = [];
+      return;
+    }
+    if (next.length)
+      state.round =
+        Math.min(...visits.filter((_, i) => !suspended[rotationPhases[i]])) + 1;
     if (finished.length === state.current.length)
       state.current = next.map(turn);
-    else
-      for (const item of finished) {
-        const i = state.current.indexOf(item);
-        state.current[i] = turn(
-          next.find(
-            (phase) => secondaryPhase(phase) === secondaryPhase(item.phase),
-          )!,
+    else {
+      state.current = state.current.flatMap((item) => {
+        if (!finished.includes(item)) return [item];
+        const phase = next.find(
+          (p) => secondaryPhase(p) === secondaryPhase(item.phase),
         );
-      }
+        return phase ? [turn(phase)] : [];
+      });
+    }
+  }
+  function trackRetries(
+    item: RotationTurn,
+    progress: Progress,
+    error?: string,
+  ) {
+    const step = progress.step ?? 0;
+    if (
+      item.retry &&
+      (item.retry.step !== step ||
+        (item.review !== undefined &&
+          progress.review !== undefined &&
+          item.review !== progress.review))
+    ) {
+      item.retry = undefined;
+    }
+    // A retry timestamp represents one controller decision, however often it is polled.
+    const at = progress.retryAt;
+    if (!error || at === undefined || item.retry?.at === at) return;
+    const reason = error.replace(/ Retrying in 30 seconds\.$/, "");
+    const count = item.retry?.reason === reason ? item.retry.count + 1 : 1;
+    item.retry = { at, reason, step, count };
+    if (count >= 2) {
+      suspended[item.phase] = { at: now(), reason };
+      item.remainingMs = 0;
+    }
   }
   async function update() {
     if (state.state === "stopped" || state.state === "paused") return;
@@ -118,7 +155,10 @@ export function createRotation(
         try {
           const report = await sync(secondary, target);
           Object.assign(state.saved, report.saved);
-          if (report.error) errors.push(report.error);
+          if (train && item && report.progress)
+            trackRetries(item, report.progress, report.error);
+          if (report.error && !(train && item && suspended[item.phase]))
+            errors.push(report.error);
           if (item) {
             item.status = report.status;
             const time = now();
@@ -128,8 +168,9 @@ export function createRotation(
               training && prior !== undefined
                 ? Math.max(0, Math.min(5000, time - prior))
                 : 0;
-            if (train && report.progress)
+            if (train && report.progress && !suspended[item.phase]) {
               updateBudget(item, paces, report.progress, elapsed);
+            }
             if (training) {
               item.remainingMs = Math.max(0, item.remainingMs - elapsed);
               last.set(item.phase, time);
@@ -162,7 +203,7 @@ export function createRotation(
         if (state.state === "switching" || running) {
           advance(state.current);
         }
-        state.state = "running";
+        if (state.current.length) state.state = "running";
       }
       last.clear();
     } else if (
@@ -180,8 +221,31 @@ export function createRotation(
       pending = undefined;
     }));
   }
-  async function command(action: RotationCommand, settings?: RotationSettings) {
+  async function command(
+    action: RotationCommand,
+    settings?: RotationSettings,
+    phase?: RotationPhase,
+  ) {
     await pending;
+    if (action === "retry") {
+      if (!phase || !suspended[phase]) throw Error("Choose a suspended phase");
+      if (state.current.some((t) => t.phase === phase))
+        throw Error("Wait for the checkpoint handoff");
+      delete suspended[phase];
+      const i = rotationPhases.indexOf(phase);
+      visits[i] = Math.max(visits[i], state.round - 1);
+      if (
+        state.state !== "stopped" &&
+        state.current.length < state.settings.parallel &&
+        !state.current.some(
+          (t) => secondaryPhase(t.phase) === secondaryPhase(phase),
+        )
+      ) {
+        state.current.push(turn(phase));
+      }
+      save();
+      return state;
+    }
     if (action === "start" || action === "configure") {
       if (!settings) throw Error("Choose a duration and parallel phase count");
       if (action === "start" && state.state !== "stopped")
@@ -191,13 +255,18 @@ export function createRotation(
         throw Error("Two independent training servers are required");
       state.settings = settings;
       if (action === "start") {
+        if (!upcoming().length) throw Error("Retry a suspended phase first");
         state.round = 1;
         visits.fill(0);
         state.current = [];
         state.current = upcoming().map(turn);
         state.state = "starting";
       }
-    } else if (action === "resume" && state.state === "paused")
+    } else if (
+      action === "resume" &&
+      state.state === "paused" &&
+      state.current.length
+    )
       state.state = "starting";
     else if (
       action === "pause" &&

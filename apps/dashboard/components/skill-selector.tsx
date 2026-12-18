@@ -26,12 +26,12 @@ export function SelectorFlow() {
         <small>Neural skill selector</small>
         <strong>64 hidden units · ReLU</strong>
         <span>7A · {selectorLessons.length} supervised lessons</span>
-        <span>7B · Minecraft reinforcement learning</span>
-        <span>10 · End-to-end update</span>
+        <span>7B · Scenario rewards</span>
+        <span>10 · Progression rewards</span>
       </div>
       <ArrowRight size={17} />
       <div>
-        <small>12 outputs · Softmax</small>
+        <small>12 specialist skills · Phase 8</small>
         <div className={styles.codes}>
           {generalistIds.map((id) => (
             <b key={id} title={components[networkPhase(id)][0]}>

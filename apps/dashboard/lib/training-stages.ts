@@ -19,6 +19,26 @@ type TrainingStage = {
   evaluation: string;
 };
 
+// Keep cards, workspace headings and the architecture map on the same labels.
+export const roleStages = {
+  phase4b: {
+    name: "Supervised skill selection",
+    description: "Train the first selector from labelled examples of which skill to use for a goal.",
+  },
+  phase4r: {
+    name: "Reinforcement learning — skill selection",
+    description: "Use rewards from short Minecraft scenarios to improve which specialist the selector chooses.",
+  },
+  phase9: {
+    name: "Integration testing and qualification",
+    description: "Test a saved agent across the curriculum. Check success, survival and regressions with all weights frozen.",
+  },
+  phase10: {
+    name: "Reinforcement learning — full-game progression",
+    description: "Train the selector to combine specialist skills over longer Minecraft attempts. Each batch saves a new selector.",
+  },
+} as const;
+
 export const trainingPhases = [
   "Formalised problem",
   "Vision, perception & state",
@@ -27,10 +47,10 @@ export const trainingPhases = [
   "Hierarchical planner",
   "Spatial intelligence",
   "Memory systems",
-  "Skill arbitration",
-  "Player skills",
-  "Curriculum integration",
-  "End-to-end reinforcement learning",
+  "Skill selection",
+  "Specialist skill training",
+  roleStages.phase9.name,
+  "Full-game progression",
   "Sticking point detection",
   "Speedrunning",
 ] as const;
@@ -295,10 +315,8 @@ export const trainingStages = [
     id: "phase4b",
     phase: 7,
     code: "7A",
-    name: "Supervised pre-training",
+    ...roleStages.phase4b,
     icon: "experience_bottle",
-    description:
-      "Learn which skill to run as the world, player state, memory and plans change, even when the goal stays the same.",
     inputs:
       "Current objective, goal probabilities, memory, plan, local map, perception, player state and inventory. Missing encoder outputs have explicit presence flags.",
     outputs:
@@ -310,10 +328,8 @@ export const trainingStages = [
     id: "phase4r",
     phase: 7,
     code: "7B",
-    name: "Reinforcement learning",
+    ...roleStages.phase4r,
     icon: "compass",
-    description:
-      "Refine the pretrained skill selector in physical Minecraft scenarios. Use Arena lessons to practice and compare saved agents.",
     inputs:
       "The 7A selector, frozen player skills, current goal, inventory, player state, perception, memory and plan.",
     outputs:
@@ -491,10 +507,8 @@ export const trainingStages = [
     id: "phase9",
     phase: 9,
     code: "9",
-    name: "Curriculum integration",
+    ...roleStages.phase9,
     icon: "nether_bricks",
-    description:
-      "Combine components in staged scenarios so failures can be isolated before full-game runs.",
     inputs:
       "Trained components and controlled scenarios, including Nether-only and End-only tasks.",
     outputs:
@@ -534,10 +548,8 @@ export const trainingStages = [
     id: "phase10",
     phase: 10,
     code: "10",
-    name: "End-to-end reinforcement learning",
+    ...roleStages.phase10,
     icon: "dragon_egg",
-    description:
-      "Every run must update the Phase 7 selector using rewards from multi-step Minecraft attempts. Full-game training is planned.",
     inputs:
       "Integrated perception, skills, arbitration, maps, memory, world model and planner.",
     outputs:
@@ -588,8 +600,8 @@ export const sections = {
     phases: [2, 3, 4],
   },
   memory: { name: "Memory", label: "Phases 5–6", phases: [5, 6] },
-  arbitration: { name: "Skill arbitration", label: "7A–7B", phases: [7] },
-  skills: { name: "Player skills", label: "Phase 8", phases: [8] },
+  arbitration: { name: trainingPhases[7], label: "7A–7B", phases: [7] },
+  skills: { name: trainingPhases[8], label: "Phase 8", phases: [8] },
   loop: {
     name: "Training loop",
     label: "Phases 9–12",
@@ -665,6 +677,16 @@ export function curriculumCode(value: string) {
 
 export function originalPhase(stage: Stage) {
   return parseInt(stage.id.slice("phase".length), 10);
+}
+
+// Preserve searches people used before the dashboard labels changed.
+export function previousStageNames(stage: Stage) {
+  if (stage.phase === 7)
+    return "skill arbitration " + (stage.code === "7A" ? "supervised pre-training" : "");
+  if (stage.phase === 8) return "player skills";
+  if (stage.phase === 9) return "curriculum integration";
+  if (stage.phase === 10) return "end-to-end learning end-to-end reinforcement learning";
+  return "";
 }
 
 // A code search should never match a description or another phase's prefix.

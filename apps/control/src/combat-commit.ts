@@ -74,6 +74,7 @@ export function stageSkillCommit(
   trial: string,
   results: string,
   evolution?: string,
+  timing?: { serializationMs: number },
 ) {
   const { runId, episode } = metric;
   if (
@@ -91,7 +92,7 @@ export function stageSkillCommit(
     "episodes.jsonl":
       JSON.stringify({ runId, episode, at: metric.at, ...metric.interaction }) +
       "\n",
-  });
+  }, timing);
 }
 
 async function stageNeatCommit(
@@ -100,6 +101,7 @@ async function stageNeatCommit(
   runId: string,
   episode: number,
   lines: Partial<Record<FileName, string>>,
+  timing?: { serializationMs: number },
 ) {
   if (
     checkpoint.runId !== runId ||
@@ -122,7 +124,9 @@ async function stageNeatCommit(
         text: lines[file],
       };
   const temporary = "checkpoint." + randomUUID() + ".tmp";
+  const started = timing && performance.now();
   const data = JSON.stringify(checkpoint);
+  if (timing && started !== undefined) timing.serializationMs = performance.now() - started;
   const commit: Commit = {
     runId,
     episode,

@@ -84,7 +84,10 @@ export function leagueOpponents(plan: CombatFullRun): CombatChampion[] {
   const recent =
     plan.stages[plan.stageIndex - 1]?.champion ?? plan.champions?.at(-1);
   if (!recent) return [];
-  const older = (plan.champions ?? []).filter((c) => c.runId !== recent.runId);
+  // One place per encounter, represented by its most recent champion.
+  const older = [...new Map((plan.champions ?? [])
+    .filter(c=>c.runId!==recent.runId && c.session!==recent.session)
+    .map(c=>[c.session,c])).values()];
   const played = plan.league?.results ?? [];
   const previous = played.at(-1);
   const blocks = new Set(played.map((r) => r.challenger)).size;
@@ -95,6 +98,17 @@ export function leagueOpponents(plan: CombatFullRun): CombatChampion[] {
   return older.length
     ? [recent, older[Math.floor(blocks / 2) % older.length]]
     : [recent];
+}
+
+// A confirmed mob regression leaves the duel branch available to the
+// league, but the next encounter inherits the qualified pre-duel lineage.
+export function protectedTransfer(plan:CombatFullRun) {
+  const stage=plan.stages[plan.stageIndex], review=stage?.review;
+  if(plan.curriculum!=="catalog" || !stage?.duel || !review?.complete ||
+     plan.pendingStageIndex!==plan.stageIndex+1 || !review.prior ||
+     review.prior.session!==stage.session || !dropped(review.regressionDelta??0) ||
+     !dropped(review.repeatDelta??0))return;
+  return review.prior.runId;
 }
 
 export function duelTarget(

@@ -263,6 +263,7 @@ export interface RunSpec {
   combatOpponent?: CombatChampion;
   combatPractice?: {session: CombatSession; fromGeneration: number};
   combatMirroredFrom?: number;
+  combatNeatRevision?: 2;
   combatBaseline?: boolean;
   combatObjective?: "defeat" | "defend" | "retreat";
   combatResume?: string;
@@ -685,6 +686,7 @@ export interface Snapshot {
   phase7aCheckpoint?: string;
   phase7bCheckpoint?: string;
   phase10Checkpoint?: string;
+  phase12Checkpoint?: string;
   archive?: ArchiveState;
   runs: Run[];
   agents: AgentState[];
@@ -854,7 +856,7 @@ export interface CombatSwings {
   aim: number;
   range: number;
 }
-export type CombatArenaOperation = `event:${number}:${import("./arbitration.js").Hazard|"safe"}` | "release" | number | `tick:${number}` | `stream:${number}:${string}`;
+export type CombatArenaOperation = `course:${number}:${string}:${number}` | `event:${number}:${import("./arbitration.js").Hazard|"safe"}` | "release" | number | `tick:${number}` | `stream:${number}:${string}`;
 export type CombatArenaSnapshot = {
   cells: { alive: number; kills: number; damage: number }[];
   serverTick?: number;
@@ -918,6 +920,7 @@ export interface Transition {
   /** True for a verified trial success. */
   won?: boolean;
   combatBehavior?: CombatBehavior;
+  skillExercise?: { exercise: number; current: boolean };
   interactionAimProgress?: number;
 }
 export interface CombatBehavior {
@@ -962,6 +965,7 @@ export interface Environment {
   terrain?(layer: TerrainLayer): Promise<TerrainFrame | undefined>;
   /** Execute a requested Phase 3C skill through normal client controls. */
   createSkillTrial?(fixture: import("./phase3.js").SkillFixture, index: number): Promise<import("./phase3.js").SkillTrial>;
+  executePreview?(request: import("./preview.js").PreviewRequest): Promise<import("./interaction.js").SkillResult>;
   executeSkill?(request: import("./interaction.js").SkillRequest): Promise<import("./interaction.js").SkillResult>;
   prepareInteraction?(request: import("./interaction.js").SkillRequest): Promise<void>;
   inspectInteraction?(request: import("./interaction.js").SkillRequest): Promise<import("./interaction.js").InteractionTargetState>;

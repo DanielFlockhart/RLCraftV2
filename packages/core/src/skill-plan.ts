@@ -21,6 +21,7 @@ export type SkillSettings = {
 };
 export type SkillPanel = import("./neat-review.js").ReviewPanel;
 export type SkillScore = {
+  hotbar?: Record<number, { wins: number; trials: number }>;
   exercises?: Record<number, { wins: number; trials: number }>;
   modules?: { wins: number; trials: number }[];
   testedStep?: number;
@@ -59,11 +60,15 @@ export type SkillPlan = {
     repeat?: number;
     practice: boolean;
     exercise?: number;
+    exercises?: number[];
     reference: string;
     challenger: string;
   }>;
   repeatCheck?: boolean;
   adaptivePractice?: boolean;
+  sharedScreen?: boolean;
+  reviewSpacing?: 2;
+  trainingFlat?: boolean;
   revision?: number;
   retentionStep?: number;
   mixed?: boolean;

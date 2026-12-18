@@ -1,6 +1,8 @@
 import {sceneAnnotation} from "../../../packages/agents/src/scene-annotations.js";
 import {recordableEpisode} from "./observation-collection.js";
 import {exploration,routeSkill} from "./skill-router.js";
+import { screenSlot } from "../../../packages/core/src/phase3.js";
+import { miningCost, scoredExercise, SkillCredit } from "../../../packages/core/src/skill-credit.js";
 import { SkillTiming, sampleServerTick } from "./skill-timing.js";
 import {trainingEpisodes,episodeCheckpoint,neatMetrics} from "./training-episodes.js";
 import {curriculumSession,phaseGeneralist} from "../../../packages/core/src/phase3.js";
@@ -10,7 +12,9 @@ import { publishPhase3Checkpoint } from "./phase3-checkpoint.js";
 import { stageSkillCommit, stageCombatCommit, finishCombatCommit } from "./combat-commit.js";
 import {runArbitrated,readSelector} from "./arbitration-runner.js";
 import {loadCombatSkill} from "../../../packages/agents/src/combat-neat.js";
+import {previewAllowed,type PreviewRequest} from "../../../packages/core/src/preview.js";
 import {frozenInference} from "./curriculum-inference.js";
+import {gameRollout} from "./game-rollout.js";
 import {randomSurvival} from "./random-survival.js";
 import {buildScenario,verifyDelta} from "../../../packages/core/src/curriculum-fixtures.js";
 import {operations,type Episode,type DecisionTrace} from "../../../packages/core/src/curriculum.js";
@@ -42,6 +46,7 @@ import {
 } from "../../../packages/core/src/motor.js";
 import {
   combatReward,
+  duelDrawCredit,
   mirroredDuelArena,
   combatSkillBonus,
   combatSession,
@@ -301,7 +306,7 @@ process.on(
   "message",
   async (m: {
     type: string;
-    pilot?: import("../../../packages/core/src/interaction.js").SkillRequest;
+    pilot?: PreviewRequest;
     username?: string;
     frame?: CaptureFrame;
     layer?: import("@mlcraft/core").TerrainLayer;
@@ -314,13 +319,18 @@ process.on(
   }) => {
     if (m.type === "pilot-request") {
       const member=members.find(a=>a.state.username===m.username);
-      if(!spec.preview||!member?.env.executeSkill||!m.pilot||!["MINE","AIM"].includes(m.pilot.skill)||pilotBusy||stopping||paused||member.state.status!=="active"){
+      if(!previewAllowed(spec)||!member?.env.executePreview||!m.pilot||pilotBusy||stopping||paused||member.state.status!=="active"){
         send({type:"pilot-result",requestId:m.requestId!,error:"Pilot requires an active, idle Mineflayer preview"});
         return;
       }
       pilotBusy=true;
       try {
-        const result=await member.env.executeSkill(m.pilot);
+        // An already running controller can still send its original mining-only request.
+        const request=m.pilot;
+        const result=request.skill==="MINE" && request.until===undefined && request.dimension===undefined &&
+          !request.target.item && request.target.block && request.target.position && member.env.executeSkill
+          ? await member.env.executeSkill({...request,skill:"MINE"})
+          : await member.env.executePreview(request);
         send({type:"pilot-result",requestId:m.requestId!,result});
       } catch(err){send({type:"pilot-result",requestId:m.requestId!,error:(err as Error).message})}
       finally {pilotBusy=false}
@@ -517,6 +527,7 @@ const members: Array<{
   combatInitialTargets?: number;
   combatStatusIndex?: number;
   combatDamage?: number;
+  duelStats?: { healthLost:number; healthGained:number; drawCredit:number };
   combatSwings?: import("@mlcraft/core").CombatSwings;
   combatTargetId?: number;
   decisions?: TargetDecisions;
@@ -675,7 +686,7 @@ function reportTiming() {
     type: "timing",
     episode: timingEpisode,
     timing: {
-      ...(speedClock ? { speedrun: speedClock } : {}),
+      ...(speedClock || (spec.simulation?.fullGame && simulationClock) ? { speedrun: speedClock ?? simulationClock } : {}),
       sampledAt: Date.now(),
       totalElapsedMs: performance.now() - started,
       generationElapsedMs:
@@ -715,6 +726,10 @@ async function runSkillTrial(
   let observationMs = 0;
   const started = Date.now();
   const trial = await bounded(env.createSkillTrial!(fixture, index), 15000);
+  const revised=spec.stage==="skill" && spec.skill?.neatRevision===2;
+  const credit=revised ? new SkillCredit(fixture) : undefined;
+  const exercise=revised && spec.component==="pipeline"
+    ? scoredExercise(fixture,spec.seed,episode,spec.agents) : undefined;
   let actions = 0,
     failures = 0;
   const observe = async () => {
@@ -722,10 +737,15 @@ async function runSkillTrial(
     const raw = await bounded(Promise.resolve(env.observe(state.ticks)), 5000);
     shared?.rememberFrame(raw);
     const skill = trial.inspect();
+    // The owned dragon belongs only to this exercise. Keep the general
+    // combat target list and normal Minecraft observations unchanged.
+    const observed = skill.expeditionTarget && raw.combat
+      ? {...raw,combat:{...raw.combat,cues:undefined,targets:[skill.expeditionTarget]}}
+      : raw;
     if (diagnostics) observationMs = performance.now() - start;
     return {
       raw,
-      observation: { ...policyObservation(raw, skill.target), decisionState:shared?.decisionState, skill },
+      observation: { ...policyObservation(observed, skill.target,undefined,undefined,fixture.expedition?.op==="dragon" || spec.stage==="pvp"), decisionState:shared?.decisionState, skill },
     };
   };
   try {
@@ -776,14 +796,15 @@ async function runSkillTrial(
         -1,
         Math.min(1, range(observation) - range(current.observation)),
       );
+      const bonus=credit?.observe(observation.skill,after,tick)??0;
       const reward = after.motorFeedback?.reward ?? after.travel?.reward ?? (
-        (after.done ? 5 : 0) +
+        bonus + (after.done ? 5 : 0) +
         (after.health <= 0 ? -3 : 0) +
         (after.progress - observation.skill.progress) * 2 +
         progress * 0.12 +
         (Number(after.aligned) - Number(observation.skill.aligned)) * 0.25 -
         (after.error ? 0.1 : 0) -
-        (after.miningInputs? Math.max(0,observation.skill.health-after.health)*.25+
+        (revised ? miningCost(observation.skill,after) : after.miningInputs? Math.max(0,observation.skill.health-after.health)*.25+
           Number(action.miningSlot!==undefined && !observation.skill.miningInputs?.[16+action.miningSlot*3])*.01:0) -
         0.003);
       state.reward += reward;
@@ -796,6 +817,7 @@ async function runSkillTrial(
           nextObservation: current.observation,
           reward,
           won: after.done,
+          skillExercise: exercise,
           done,
         });
       if (done) break;
@@ -846,6 +868,7 @@ async function runSkillTrial(
       progress: last.progress,
       failures,
       lastError: last.error,
+      stalledAt:credit?.stalledAt,
       beforeHealth: initial.raw.health,
       afterHealth: current.raw.health,
       beforeFood: initial.raw.food,
@@ -858,6 +881,7 @@ async function runSkillTrial(
   }
 }
 async function main() {
+  let game:Awaited<ReturnType<typeof gameRollout>>|undefined;
   let hierarchy:ReturnType<typeof randomSurvival>|undefined;
   let combatStream: CombatTickStream | undefined;
   let streamAvailable = true;
@@ -876,6 +900,7 @@ async function main() {
     type: "log",
     level: "info",
     message:
+      spec.simulation?.fullGame ? (spec.simulation.fullGame.speedrun ? "Phase 12 speed training" : "Phase 10 full-game training")+" · "+spec.simulation.agent.name :
       spec.simulation ? "Survival simulation · "+spec.simulation.agent.name+" · reach the End, defeat the dragon and reach credits." : spec.stage === "pvp"
           ? `Minecraft combat ${spec.combat}: ${spec.component === "evaluation" ? "frozen evaluation" : "NEAT population training"}.`
         : spec.stage === "skill" ? "Phase 3 generalist "+spec.skill?.network+" in isolated Minecraft cells." : `${spec.mode} Â· ${spec.component} Â· ${spec.stage}. Policy and trainer are placeholders; no learning is performed.`,
@@ -914,7 +939,7 @@ async function main() {
           mode: spec.mode,
           runId: run.id,
           username,
-          skillTrial: spec.stage==="skill" || !!spec.simulation,
+          skillTrial: spec.stage==="skill" || !!spec.simulation || previewAllowed(spec),
           connection: {
             host: config.MC_HOST,
             port: config.MC_PORT,
@@ -961,6 +986,7 @@ async function main() {
           : plugin.createPolicy(username, spec),
       };
       members.push(member);
+      if(spec.simulation?.fullGame)game=await gameRollout(run,member.state,config.artifactDir,dir);
       if (spec.simulation) {
         if (!env.watchProgress || !run.world || config.MC_VERSION!=="1.18.1") throw Error("Missing Minecraft survival evidence");
         env.watchProgress(evidence=>{
@@ -970,6 +996,7 @@ async function main() {
           if (elapsed < 0) return;
           recordSplit(simulationClock, evidence);
           simulationMilestones[evidence.milestoneId] ??= elapsed;
+          game?.rewards.progress(evidence, elapsed);
         });
       } else if (spec.mode === "minecraft") {
         const supported = !!env.watchProgress && config.MC_VERSION === "1.18.1";
@@ -1086,6 +1113,9 @@ async function main() {
             const sample = job.fineTuneSelector && !job.heldOut ? exploration(scenario.seed,index) : undefined;
             for (const { op, fixture } of scenario.steps) {
               if (stopping) return;
+              const challenge=fixture.expedition;
+              const course=(verb:string)=>requestCombatStatus(`course:${index}:${verb}:${challenge!.side}`);
+              if(challenge?.before)await course(challenge.before);
               const skill = fixture.session;
               const observation = await bounded(
                 Promise.resolve(member.env.observe(member.state.ticks)),
@@ -1095,7 +1125,7 @@ async function main() {
               const {decisionState,...routing}=routeSkill(selector?.version===2?selector:undefined,
                 job.composition.sources,op,observation,context,{
                   air:survival?.air??20,burning:survival?.burning??!!observation.combat?.selfOnFire,
-                  threat:!!observation.combat?.targets.some(t=>t.sight?.visible),progress:0,
+                  threat:challenge?.op==="dragon"||!!observation.combat?.targets.some(t=>t.sight?.visible),progress:0,
                 },skill.network,sample?.());
               const selected=routing.selection?.selected;
               // A trial supplies task-specific inputs and verification. Never feed
@@ -1126,7 +1156,9 @@ async function main() {
               const ok =
                 row?.result.status === "SUCCESS" &&
                 verifyDelta(op, fixture, row.before!, row.after!);
+              if(ok&&challenge?.after)await course(challenge.after);
               const decision: DecisionTrace = {
+                ...(challenge ? {expedition:{dimension:challenge.dimension,evidence:ok?challenge.after:undefined}}:{}),
                 ...context,
                 ...routing,
                 skill: op,
@@ -1413,7 +1445,13 @@ async function main() {
                 travel[key] = (travel[key] ?? 0) + v;
             }
           }
+        const slots=spec.skill.screenSlots;
+        const screen=slots?.map(slot=>{
+          const group=results.filter((_,i)=>screenSlot(slots,episode,i)===slot);
+          return {slot,trials:group.length,wins:group.filter(r=>r.result.status==="SUCCESS").length};
+        });
         const outcome = {
+          ...(screen ? {screen} : {}),
           timing: diagnostics?.summary(elapsedMs, await firstTick, await lastTick),
           ...(fixture?.motorTask
             ? {
@@ -1430,13 +1468,16 @@ async function main() {
                   partition: fixture.player.partition,
                   seed: fixture.player.seed,
                   branch: fixture.player.branch,
+                  ...(fixture.player.branch === "3G.1" && fixture.player.lesson === 0
+                    ? { requestedSlot: fixture.setup.items[0].slot } : {}),
                 },
               }
             : {}),
           ...(fixture?.travel
             ? { travel: { ...travel, lesson: fixture.travel.lesson } }
             : {}),
-          ...(fixture?.mining ? { mining } : {}),
+          ...(fixture?.mining ? { mining: { ...mining, variant: fixture.mining.variant,
+            targetHeight: fixture.targets[0].y } } : {}),
           trials: results.length,
           successes,
           successRate: results.length ? successes / results.length : 0,
@@ -1479,13 +1520,16 @@ async function main() {
           }) + "\n";
         const resultLines =
           results
-            .map((row) => JSON.stringify({ episode, heldOut, ...row }))
+            .map((row,i) => JSON.stringify({ episode, heldOut, ...row,
+              ...(slots ? {candidate:screenSlot(slots,episode,i)} : {}) }))
             .join("\n") + "\n";
+        const checkpointStart = performance.now();
         const checkpoint = episodeCheckpoint(
           run,
           episode,
           await bounded(trainer.checkpoint()),
         );
+        const checkpointMs = performance.now() - checkpointStart;
         const evolution =
           report.generation && episode % trial.episodesPerEvolution === 0
             ? JSON.stringify({ episode, at: metric.at, ...report }) + "\n"
@@ -1496,6 +1540,8 @@ async function main() {
             results.some((row) => row.result.status === "INTERRUPTED")
           )
             break;
+          const io = diagnostics && spec.skill.neatRevision === 2 ? { serializationMs: 0 } : undefined;
+          const commitStart = performance.now();
           await commitTrial(
             stageSkillCommit(
               dir,
@@ -1504,9 +1550,18 @@ async function main() {
               trialLine,
               resultLines,
               evolution,
+              io,
             ),
             [metric],
           );
+          // Persist timing only after the journal has committed. The sidecar
+          // is optional and has no role in recovery or selection.
+          if (io) {
+            const commitMs = Math.max(0, performance.now() - commitStart - io.serializationMs);
+            await appendFile(resolve(dir, "skill-timing.jsonl"), JSON.stringify({
+              episode, checkpointMs, ...io, commitMs, elapsedMs, setupMs: diagnostics?.setupMs,
+            }) + "\n").catch(() => {});
+          }
         } else {
           await appendFile(
             resolve(dir, "metrics.jsonl"),
@@ -1743,6 +1798,8 @@ async function main() {
             if (spec.combatDuel) await bounded(m.env.apply({ look: { yaw: index % 2 ? Math.PI : 0, pitch: 0 } }));
             m.state.combatKills = 0;
             m.combatDamage = 0;
+            m.duelStats = spec.combatNeatRevision === 2 && spec.combatDuel && m.motorTrialActive
+              ? { healthLost: 0, healthGained: 0, drawCredit: 0 } : undefined;
             m.combatSwings = undefined;
             m.combatTargetId = undefined;
             m.decisions = expectedCombatTargets > 1 ? new TargetDecisions() : undefined;
@@ -1939,11 +1996,14 @@ async function main() {
             const survival = hierarchy
               ? await bounded(hierarchy.observe(before, m.state, Object.keys(simulationMilestones)), 10000)
               : undefined;
+            const vitals=game && m.env.survival?.();
+            const choice=game?await bounded(game.act(before,vitals?.air??20,!!vitals?.burning,
+              simulationDeaths,Object.keys(simulationMilestones)),60000):undefined;
             const action = frame?.action ?? (
               spec.component === "environment"
                 ? {}
                 : await bounded(
-                    m.policy.act({...policyObservation(before, m.target, undefined, m.combatTargetId, !!spec.simulation || spec.stage==="pvp"),survival}),
+                    m.policy.act({...policyObservation(before, m.target, undefined, m.combatTargetId, !!spec.simulation || spec.stage==="pvp"),survival,...choice}),
                     5000,
                   ));
             if (!frame) {
@@ -1955,6 +2015,7 @@ async function main() {
               Promise.resolve(m.env.observe(++m.state.ticks)),
               5000,
             );
+            game?.rewards.inventory(after);
             await recordInputs(m.state.username, "after", after.inputs, episode);
             let verifiedKills = 0;
             let verifiedWin = false;
@@ -2017,7 +2078,7 @@ async function main() {
                   toward < -0.03) behavior.disengageSteps++;
               }
             }
-            const speedReward = spec.simulation ? Number(!!simulationClock?.splits.credits) : spec.speedrun ? speedrunReward(speedClock?.splits.credits) : undefined;
+            const speedReward = spec.simulation?.fullGame?.speedrun ? speedrunReward(simulationClock?.splits.credits) : spec.simulation ? Number(!!simulationClock?.splits.credits) : spec.speedrun ? speedrunReward(speedClock?.splits.credits) : undefined;
             const value = speedReward ?? (
               spec.stage === "pvp"
                 ? combatObjective === "defeat"
@@ -2031,6 +2092,10 @@ async function main() {
               (spec.stage === "pvp"
                 ? combatObjective === "defeat" ? verifiedWin : retreatReached : false);
             m.state.reward += value;
+            if (m.duelStats) {
+              m.duelStats.healthLost += Math.max(0, before.health - after.health);
+              m.duelStats.healthGained += Math.max(0, after.health - before.health);
+            }
             m.state.health = after.health;
             m.state.food = after.food;
             m.state.inventory = after.inventory;
@@ -2170,8 +2235,14 @@ async function main() {
             const behavior = member.combatBehavior;
             if (behavior && cell.damage > (member.combatDamage ?? 0)) behavior.hits++;
             member.decisions?.record(timingTick,cell.kills - (member.state.combatKills ?? 0),cell.damage - (member.combatDamage ?? 0));
+            const opponent=members[member.combatStatusIndex! ^ 1];
+            const drawCredit=spec.combatNeatRevision===2 && spec.combatDuel && combatDefeatTraining &&
+              !combatHeldOut && !forceEndGeneration && !win && !member.motorSuccess &&
+              opponent && !opponent.motorSuccess && cell.alive===1 && status[member.combatStatusIndex! ^ 1]?.alive===1
+              ? duelDrawCredit(member.state.health,opponent.state.health) : 0;
+            if (member.duelStats) member.duelStats.drawCredit = drawCredit;
             const reward = combatObjective === "defeat"
-              ? (behavior ? combatSkillBonus(behavior) : 0) + 20 * Math.max(0, cell.kills - (member.state.combatKills ?? 0)) +
+              ? drawCredit + (behavior ? combatSkillBonus(behavior) : 0) + 20 * Math.max(0, cell.kills - (member.state.combatKills ?? 0)) +
                 combatDamageReward * Math.max(0, cell.damage - (member.combatDamage ?? 0)) -
                 (zeroDamageTimeout ? COMBAT_DEFEAT_TRAINING_ZERO_DAMAGE_TIMEOUT_PENALTY : 0)
               : win && !member.motorSuccess ? 20 : 0;
@@ -2248,6 +2319,13 @@ async function main() {
                 damagingTrials: members.filter(m => (m.combatDamage ?? 0) > 0).length,
                 skillBonus: members.reduce((v,m) => v + (m.combatBehavior ? combatSkillBonus(m.combatBehavior) : 0), 0),
                 ...(spec.combatDuel ? { duel: true, draws: activeTrials / 2 - successful.length } : {}),
+                ...(spec.combatDuel && spec.combatNeatRevision === 2 ? {
+                  duelStats: members.filter(m => m.duelStats).map(m => ({
+                    seat: m.combatStatusIndex, ...m.duelStats, dealt: m.combatDamage,
+                    remaining: m.state.health, closestRange: m.combatBehavior?.closestRange,
+                    cooldown: m.combatSwings?.cooldown,
+                  })),
+                } : {}),
                 ...(spec.combatOpponent ? { league: {
                   seat:(episode-1)%2, draws:activeTrials/2-successful.length,
                   wins:successful.filter(m=>m.combatStatusIndex!%2===(episode-1)%2).length,
@@ -2381,6 +2459,7 @@ async function main() {
           const trial=survivalResult(spec.simulation,run.id,run.world.generationId,spec.seed,simulationClock,
             Math.round(trainingElapsedMs),simulationDeaths,timingTick);
           trial.milestones = simulationMilestones;
+          await game?.finish(trial);
           await writeFile(resolve(dir,"survival.json"),JSON.stringify(trial));
         }
         const episodeRow = JSON.stringify({
@@ -2445,6 +2524,7 @@ async function main() {
       await completeTraining(checkpoint);
     }
   } finally {
+    game?.close();
     hierarchy?.close();
     combatStream?.close();
     delete playback.manual;

@@ -34,12 +34,23 @@ type Snapshot = AgentMemory & {
     duration: number;
   }[];
 };
+type DatasetReadiness = Record<
+  string,
+  {
+    worlds: number;
+    bothClasses: boolean;
+    outcomes: Record<string, number>;
+    missingSkills: string[];
+    missingLabels: string[];
+  }
+>;
 type Index = {
   sessions: Pick<
     Snapshot,
     "id" | "username" | "world" | "runId" | "objective" | "watch" | "at"
   >[];
   jobs: Job[];
+  selectors?: string[];
 };
 const endpoint = "/api/control/planning";
 const percent = (n: number) => Math.round(n * 100) + "%";
@@ -356,19 +367,26 @@ function Plans({ m, action }: { m: Snapshot; action: Action }) {
           disabled={
             !m.watch ||
             m.pilot ||
-            m.plans[0]?.steps[0]?.skill !== "MINE" ||
+            !m.plans[0]?.steps[0] ||
+            (m.previewMode !== "skills" &&
+              m.plans[0]?.steps[0]?.skill !== "MINE") ||
             !!m.plans[0]?.steps[0]?.blocked
           }
           onClick={() => action("start")}
         >
-          Start mining pilot
+          {m.previewMode === "skills"
+            ? "Start skill preview"
+            : "Start mining pilot"}
         </button>
         <button onClick={() => action("pause")}>Pause pilot</button>
         <button onClick={() => action("stop")}>Stop pilot</button>
       </div>
       <p>
-        The pilot can break observed blocks in a Mineflayer preview. Pause and
-        stop prevent the next dispatch. An in-flight action may finish.
+        {m.previewMode === "skills"
+          ? "This preview may move, mine, place workstations, use containers, craft and smelt for up to 32 steps."
+          : "The mining pilot can break observed blocks in a Mineflayer preview."}{" "}
+        Pause and stop prevent the next dispatch. An in-flight action may
+        finish.
       </p>
       {m.plans.map((plan, i) => (
         <details key={plan.id} open={i === 0}>
@@ -380,7 +398,10 @@ function Plans({ m, action }: { m: Snapshot; action: Action }) {
           <p>
             Simulation · {plan.simulation.steps} steps ·{" "}
             {plan.simulation.duration.toFixed(1)} s ·{" "}
-            {percent(plan.simulation.success)} success · {plan.simulation.stop}
+            {percent(plan.simulation.success)} success ·{" "}
+            {percent(plan.simulation.risk)} risk ·{" "}
+            {percent(plan.simulation.uncertainty)} uncertainty ·{" "}
+            {plan.simulation.stop}
           </p>
           {plan.steps.length > 0 && (
             <DependencyTree steps={plan.steps} objective={plan.objective} />
@@ -595,6 +616,9 @@ export function PlanningWorkspace({
     [busy, wait] = useState(false);
   const [objective, goal] = useState("stone-pick"),
     [amount, quantity] = useState(1),
+    [previewMode, preview] = useState("mining"),
+    [selector, selectModel] = useState(""),
+    [operation, transfer] = useState(""),
     [link, source] = useState(""),
     [model, choose] = useState(""),
     [goalModel, network] = useState(""),
@@ -612,6 +636,21 @@ export function PlanningWorkspace({
     [report, inspect] = useState(""),
     [sessions, samples] = useState<string[]>([]),
     [runIds, imports] = useState<string[]>([]);
+  const [readiness, showReadiness] = useState<DatasetReadiness>();
+  useEffect(() => {
+    let live = true;
+    if (!dataset || !online) return;
+    void read("/" + dataset + "/artifacts/dataset.json")
+      .then((v) => {
+        if (live) showReadiness(v.readiness);
+      })
+      .catch(() => {
+        if (live) warn("Cannot load dataset coverage");
+      });
+    return () => {
+      live = false;
+    };
+  }, [dataset, online]);
   const available = agents.filter(
     (a) =>
       a.status === "active" &&
@@ -672,8 +711,25 @@ export function PlanningWorkspace({
       wait(false);
     }
   }
+  const worlds = new Set(
+    [
+      ...data.sessions
+        .filter((s) => sessions.includes(s.id))
+        .map((s) => s.world),
+      ...runs
+        .filter((r) => runIds.includes(r.id))
+        .map((r) => r.world?.generationId),
+    ].filter(Boolean),
+  ).size;
   const config = {
     objective,
+    previewMode: planning ? previewMode : "mining",
+    selector:
+      planning && previewMode === "skills" ? selector || undefined : undefined,
+    operation:
+      planning && objective.startsWith("item:")
+        ? operation || undefined
+        : undefined,
     amount,
     weights,
     retries,
@@ -725,6 +781,45 @@ export function PlanningWorkspace({
                   onChange={(e) => goal(e.target.value)}
                 />
               </label>
+              <label>
+                Preview controls
+                <select
+                  value={previewMode}
+                  onChange={(e) => preview(e.target.value)}
+                >
+                  <option value="mining">Mining only</option>
+                  <option disabled={!data.selectors} value="skills">Multiple skills{data.selectors ? "" : " · update controller"}</option>
+                </select>
+              </label>
+              {previewMode === "skills" && (
+                <label>
+                  Skill arbitration
+                  <select
+                    value={selector}
+                    onChange={(e) => selectModel(e.target.value)}
+                  >
+                    <option value="">Planner ranking</option>
+                    {data.selectors?.map((id) => (
+                      <option key={id} value={id}>
+                        Phase 7 · {short(id)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+              {objective.startsWith("item:") && (
+                <label>
+                  Item objective
+                  <select
+                    value={operation}
+                    onChange={(e) => transfer(e.target.value)}
+                  >
+                    <option value="">Have in inventory</option>
+                    <option value="STORE">Store in a container</option>
+                    <option value="RETRIEVE">Retrieve from a container</option>
+                  </select>
+                </label>
+              )}
               <datalist id="objectives">
                 {[
                   "survival_complete",
@@ -844,7 +939,9 @@ export function PlanningWorkspace({
             }}
           >
             {m && !data.sessions.some((s) => s.id === m.id) && (
-              <option value={m.id}>{m.username} · {short(m.id)}</option>
+              <option value={m.id}>
+                {m.username} · {short(m.id)}
+              </option>
             )}
             {data.sessions.map((s) => (
               <option key={s.id} value={s.id}>
@@ -952,7 +1049,9 @@ export function PlanningWorkspace({
           <>
             <p>
               Choose verified sessions or completed interaction runs from four
-              or more world generations.
+              or more world generations. Selected {worlds} of 4 required worlds.
+              Each must contain usable outcomes. Check the dataset report for
+              skill coverage, missing labels, successes and failures.
             </p>
             <div className={styles.form}>
               <select
@@ -964,9 +1063,11 @@ export function PlanningWorkspace({
                 }
               >
                 {m && !data.sessions.some((s) => s.id === m.id) && (
-              <option value={m.id}>{m.username} · {short(m.id)}</option>
-            )}
-            {data.sessions.map((s) => (
+                  <option value={m.id}>
+                    {m.username} · {short(m.id)}
+                  </option>
+                )}
+                {data.sessions.map((s) => (
                   <option key={s.id} value={s.id}>
                     {s.username} · world {short(s.world)}
                   </option>
@@ -984,6 +1085,8 @@ export function PlanningWorkspace({
                   .filter(
                     (r) =>
                       r.status === "completed" &&
+                      r.spec.component !== "evaluation" &&
+                      !r.spec.simulation &&
                       ["skill", "interaction"].includes(r.spec.stage),
                   )
                   .map((r) => (
@@ -996,7 +1099,7 @@ export function PlanningWorkspace({
           </>
         )}
         <button
-          disabled={!online || busy}
+          disabled={!online || busy || (mode !== "synthetic" && worlds < 4)}
           onClick={() =>
             submit("/datasets", {
               mode,
@@ -1015,7 +1118,10 @@ export function PlanningWorkspace({
             Training set
             <select
               value={dataset}
-              onChange={(e) => datasetFor(e.target.value)}
+              onChange={(e) => {
+                showReadiness(undefined);
+                datasetFor(e.target.value);
+              }}
             >
               <option value="">Choose dataset</option>
               {datasets.map((j) => (
@@ -1049,6 +1155,36 @@ export function PlanningWorkspace({
             </select>
           </label>
         </div>
+        {readiness && (
+          <details open>
+            <summary>Recorded data coverage</summary>
+            {Object.entries(readiness).map(([split, r]) => (
+              <p key={split}>
+                <strong>{split}</strong> · {r.worlds} worlds ·{" "}
+                {Object.entries(r.outcomes)
+                  .map(([key, n]) => n + " " + key.toLowerCase())
+                  .join(" · ")}
+                {r.worlds === 0
+                  ? "Synthetic examples only"
+                  : !r.bothClasses
+                    ? " · Missing successes or failures"
+                    : ""}
+                {r.missingSkills.length > 0 && (
+                  <>
+                    <br />
+                    Missing skills · {r.missingSkills.join(", ")}
+                  </>
+                )}
+                {r.missingLabels.length > 0 && (
+                  <>
+                    <br />
+                    Missing labels · {r.missingLabels.join(", ")}
+                  </>
+                )}
+              </p>
+            ))}
+          </details>
+        )}
         <button
           disabled={!dataset || busy || !online}
           onClick={() =>

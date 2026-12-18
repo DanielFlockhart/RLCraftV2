@@ -22,12 +22,12 @@ Each recipe requires a fresh output increase. Table recipes require alignment wi
 | B. Workstations | Craft bowls at a table, Approach a distant table, Find a table behind a screen, Turn to a side table, Craft a furnace, Craft a chest, Craft a barrel |
 | C. Equipment | Wooden pickaxe, Stone pickaxe, Iron pickaxe, Stone axe, Iron shovel, Bucket, Shears |
 | D. Supplies | Bake bread, Build ladders, Craft a boat, Build a campfire, Make fences, Make a gate, Glass bottles |
-| E. Resource management | Use the last two planks, Keep spare planks, Use charcoal for torches, Find ingredients among clutter, Make eight sticks, Make two furnaces, Choose a chest over a table |
+| E. Resource management | Use the last two planks, Keep spare planks, Use charcoal for torches, Find ingredients among clutter, Make eight sticks, Make two furnaces, Craft a requested chest from eight planks |
 | F. Production chains | Logs to pickaxe, Craft and place a table then make bowls, Replace a worn axe, Logs to storage, Wheat to hay and back to bread, Logs to boat and torches, Make a bucket and a tool |
 
 ### 3F Placement and construction
 
-Every requested position must change to the specified block and consume the item. Side and overhead targets use the specified support face.
+Every requested position must change to the specified block and consume the item. Side and overhead targets use the specified support face. Crossings require a return to the near bank and a safe traverse over the deck. The shelter needs a complete roof and an accessible interior.
 
 | Module | Exercises in order |
 | --- | --- |
@@ -60,7 +60,7 @@ Check real window or block state, changed hunger and consumed items, or a bucket
 | A. Consumption | Eat an apple, Eat two portions, Select bread, Switch after a bite, Leave a partial stack, Eat at near-full hunger, Recover deep hunger |
 | B. Block interaction | Open a door, Open a gate, Raise a trapdoor, Power a lever, Press a button, Open a crafting table, Open storage |
 | C. Context | Choose the right gate, Reach a screened control, Open then close, Power switches in order, Reach a distant button, Approach from the side, Operate a gate and switch |
-| D. Water sources | Scoop nearby water, Reach a distant pool, Shallow basin, Elevated source, Ignore flowing water, Confined pool, Equip the empty bucket |
+| D. Water sources | Scoop nearby water, Reach a distant pool, Shallow basin, Elevated source, Pour a decoy flow then scoop the separate source, Confined pool, Equip the empty bucket |
 | E. Water placement | Ground water, Fill a trench, Raised basin, Channel a flow, Extinguish fire, Cover magma, Descend via water |
 | F. Water sequences | Relocate a source, Recover poured water, Refill at another pool, Drain two pools, Cross a channel and collect, Extinguish and recover, Collect, relocate and recover |
 
@@ -79,7 +79,7 @@ Require contact with water on escape courses, a grounded arrival and no damage o
 
 ### 3J Local search and pickup
 
-Search receives current sightings and the most recent visible position. Only gains above the starting inventory contribute to each item quota.
+Search receives current sightings and the most recent visible position. Only gains above the starting inventory contribute to each item quota. D05 rejects surplus items. F06 requires new gains in order, while F07 accepts the full list in any order.
 
 | Module | Exercises in order |
 | --- | --- |
@@ -92,7 +92,7 @@ Search receives current sightings and the most recent visible position. Only gai
 
 ### 3K Entity interaction
 
-Check sustained focus, consumed food, newly obtained milk or wool, or animal arrival near the lure destination.
+Check sustained focus, consumed food, newly obtained milk or wool, or animal arrival near the lure destination. Shearing also requires tool wear. Leading requires at least three blocks of animal movement after the lure is held.
 
 | Module | Exercises in order |
 | --- | --- |
@@ -105,7 +105,7 @@ Check sustained focus, consumed food, newly obtained milk or wool, or animal arr
 
 ### 3L Boat traversal
 
-Check the launched boat identity and mounted status. Route objectives require server-reported boat positions. Landing tasks also require dismount and arrival on foot.
+Check the launched boat identity and mounted status. Route objectives require server-reported boat positions. Stopping requires two small consecutive displacements near the marker and reversing requires a block of confirmed backward progress. Landing tasks also require dismount and arrival on foot.
 
 | Module | Exercises in order |
 | --- | --- |

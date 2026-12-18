@@ -91,6 +91,19 @@ export const miningSensors = [
     ["tool", "durability", "selected"].map((n) => n + "_" + i),
   ).flat(),
 ];
+export function additionalSensors(id:NetworkId) {
+  if(id==="3A.1")return ["legacy_lateral"];
+  if(id==="3B.1")return ["arrival_radius","speed_limit","final_waypoint","precision_stop"];
+  if(id==="3I.1")return ["clear_left","clear_forward","clear_right"];
+  return [];
+}
+export function additionalFeatures(id:NetworkId,o:PolicyObservation) {
+  const s=o.skill!;
+  if(id==="3A.1")return [s.motorFeedback?.legacyRight??s.motorFeedback?.inputs[1]??0];
+  if(id==="3B.1")return s.travel?.arrival??[0,0,0,0];
+  if(id==="3I.1")return s.player?.clearance??[0,0,0];
+  return [];
+}
 export function stageSchema(
   id: NetworkId,
   motorVersion?: number,

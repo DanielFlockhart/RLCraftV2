@@ -34,6 +34,39 @@ def frame(tick):
 
 
 class RepresentationTests(unittest.TestCase):
+    def test_prefetch_preserves_shuffled_batches_and_resume_rng(self):
+        from perception_data import observation_loader
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            sources = []
+            for index, world in enumerate(("a", "b", "c")):
+                sources.append({"world": world, "id": world})
+                (root / world).mkdir()
+                with (root / world / "inputs.jsonl").open("w") as stream:
+                    for tick in range(13):
+                        f = frame(tick)
+                        f["channels"]["self.vitals"]["data"]["health"] = 20 - (tick + 13 * index) / 10
+                        print(json.dumps({"username": "a", "frame": f, "episode": 1, "phase": "before"}), file=stream)
+            directory = root / "perception" / "dataset" / "output"
+            directory.mkdir(parents=True)
+            meta = prepare(directory, sources, "instrumented", 100)
+            (directory / "dataset.json").write_text(json.dumps(meta))
+            for stage in ("2d", "2g"):
+                def collect(workers):
+                    loader = observation_loader(directory, "train", stage, 8, 5, workers=workers)
+                    try:
+                        torch.manual_seed(42)
+                        batches = [(batch, torch.rand(3)) for batch in loader]
+                        return batches, torch.get_rng_state()
+                    finally:
+                        loader.dataset.release()
+
+                serial, expected = collect(0)
+                parallel, actual = collect(1)
+                self.assertGreater(len(serial), 1)
+                torch.testing.assert_close(parallel, serial, rtol=0, atol=0)
+                self.assertTrue(torch.equal(actual, expected))
+
     def setUp(self):
         torch.set_num_threads(1)
         torch.manual_seed(42)

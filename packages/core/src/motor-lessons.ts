@@ -27,12 +27,12 @@ export const motorNames = [
 export const motorGoals = [
   "Hold still for 20 ticks|Walk 2 blocks|Walk 5 blocks|Walk 15 blocks|Back up without turning|Move left without turning|Move right without turning|Combine forward and strafe|Combine back and strafe|Brake on the stop signal|Follow a variable direction",
   "Hold yaw and pitch for 20 ticks|Turn 15° left|Turn 15° right|Rotate 90°|Rotate 180°|Turn 270° in the requested direction|Raise pitch|Lower pitch|Correct both angles|Hold within 2°|Track the moving sight for 20 ticks",
-  "Maintain heading while walking|Turn without losing speed|Face the goal and approach|Back away facing the marker|Strafe left facing the marker|Strafe right facing the marker|Trace a clockwise circle facing its centre|Circle anticlockwise facing inwards|Travel sideways facing ahead|Reverse at the signal|Acquire both markers in order",
-  "Reach sprint speed|Sustain sprint for 12 blocks|Return to walking speed|Brake after a sprint|Accelerate over 2 blocks|Slow before stopping|Reverse your momentum|Sprint around a corner|Alternate walk, sprint and walk|Match the moving marker's speed|Brake after an unpredictable sprint signal",
+  "Maintain heading while walking|Turn without losing speed|Face the goal and approach|Back away facing the marker|Strafe left facing the marker|Strafe right facing the marker|Trace a clockwise circle facing its centre|Circle anticlockwise facing inwards|Travel sideways with an independent viewing angle|Reverse at the signal|Acquire both markers in order",
+  "Reach sprint speed|Sustain sprint for 12 blocks|Return to walking speed|Brake after a sprint|Accelerate over 2 blocks|Slow before stopping|Reverse your momentum after a sprint|Sprint around a corner|Alternate walk, sprint and walk|Match the moving marker's speed|Brake after an unpredictable sprint signal",
   "Jump and land in place|Jump forwards|Jump backwards|Jump sideways|Land one block higher|Clear the wall in the air|Take off while sprinting|Clear one missing block|Clear two missing blocks|Land inside a quarter block|Complete three distinct jumps",
   "Hold sneak for 10 ticks|Walk while sneaking|Move half a block|Stop at block centre|Approach the edge safely|Hold the edge for 20 ticks|Back towards the edge sneaking|Stay on the narrow strip|Turn 90° without drifting|Land on the single block|Align with the block face",
   "Cross the shallows|Float at the surface for 20 ticks|Swim horizontally|Surface from depth|Dive to the lower marker|Return to dry ground|Climb the ladder|Descend the ladder|Brake after sliding on ice|Walk across soul sand|Drop safely without jumping",
-  "Turn then approach and brake|Sprint jump then brake|Strafe while following a moving sight|Retreat then turn around|Stop facing the block|Cross ice and soul sand|Recover from lateral displacement|Reorient after a forced turn|Stop and resume on cue|Execute three seeded commands|Combine sprint, jump, sneak and aim without reset",
+  "Turn then approach and brake|Sprint jump then brake|Strafe while following a moving sight|Retreat then turn around|Approach diagonally and stop facing the block|Cross ice and soul sand|Recover from lateral displacement|Reorient after a forced turn|Stop and resume on cue|Execute three seeded commands|Combine sprint, jump, sneak and aim without reset",
 ].flatMap((s) => [...s.split("|"), "Pass a frozen review of this module"]);
 motorGoals[95] = "Cover all 88 exercises, scoring at least 80% in every module";
 
@@ -54,10 +54,17 @@ export function motorSample(
   const sample = skillSample(s, seed, episode, agents, frozen);
   const step = sample.step;
   const lesson = motorStep(step, sample.ordinal, seed, s.mixed);
+  const paired =
+    !s.mixed &&
+    s.step === 1 &&
+    sample.partition === "train" &&
+    s.rehearsal?.includes(0);
   // Reserve a distinct strip of each cell for each evaluation partition.
   return motorCourse(
     lesson,
-    sample.key(lesson),
+    paired
+      ? (seed ^ Math.imul(sample.trial.evolution + 1, 0x9e3779b9)) >>> 0
+      : sample.key(lesson),
     frozen ? 2 : sample.held ? 1 : 0,
   );
 }
@@ -271,11 +278,12 @@ export function motorCourse(
       }
       break;
     case "C09":
-      go(0, d * side);
+      go(0, d * side, "walk", (side * pi) / 6);
       break;
     case "C10":
     case "D07":
-      go(d);
+      if (code === "D07") sprint(d);
+      else go(d);
       go(-2);
       break;
     case "C11":
@@ -386,6 +394,8 @@ export function motorCourse(
       go(7);
       break;
     case "F09":
+      box(-1, 1, 0, 1, "air", -1, 1);
+      box(0, 0, 0, 1, "stone", 0, 0);
       turn((side * pi) / 2);
       break;
     case "F10":
@@ -396,8 +406,11 @@ export function motorCourse(
       break;
     case "F11":
     case "H05":
-      box(d + 1, d + 1, 2, 3, "stone", 0, 0);
-      stop(d);
+      {
+        const z = code === "H05" ? side * 2 : 0;
+        box(d + 1, d + 1, 2, 3, "stone", z, z);
+        stop(d, z);
+      }
       break;
     case "G01":
       box(2, 5, 2, 2, "water");

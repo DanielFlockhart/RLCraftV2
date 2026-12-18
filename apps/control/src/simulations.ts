@@ -52,6 +52,7 @@ export function registerSimulations(
   scheduler: Scheduler,
   root: string,
   adapter: SurvivalAdapter,
+  reserved: () => boolean = () => false,
 ) {
   const db = store.simulations;
   const checkpoint = (id: string) => join(root, id, "checkpoint.json");
@@ -119,7 +120,7 @@ export function registerSimulations(
   }
   const busy = () => !!db.active() || working || starting;
   function idle() {
-    if (busy() || needsRelease)
+    if (reserved() || busy() || needsRelease)
       throw Error("Wait for the current simulation to finish saving");
     adapter.assertIdle();
   }
@@ -370,7 +371,7 @@ export function registerSimulations(
   });
   return {
     tick,
-    busy,
+    busy: () => busy() || needsRelease,
     close: async () => {
       closing = true;
       clearInterval(timer);

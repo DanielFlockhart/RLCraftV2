@@ -1,3 +1,4 @@
+import {expeditionTrial} from "./expedition-trial.js";
 import {playerTrial} from "./player-trial.js";
 import { motorTracker,motorKeys,type MotorFrame } from "../../../core/src/motor-feedback.js";
 import { travelTracker } from "../../../core/src/travel-feedback.js";
@@ -16,7 +17,14 @@ import type {
 import { arenaCellOrigin, arenaSpawn } from "../../../core/src/arenas.js";
 
 // Loaded only for skill sessions. Keep the pinned combat backend intact.
+import { runPreview } from "./preview.js";
+import type { PreviewRequest } from "../../../core/src/preview.js";
 export class SkillMinecraftEnvironment extends MinecraftEnvironment {
+  async executePreview(request: PreviewRequest) {
+    const bot = this["bot"];
+    if (this["failure"] || !bot) throw this["failure"] ?? Error("Preview disconnected");
+    return runPreview(bot, request, (r) => this.executeSkill(r));
+  }
   createSurvivalPolicy(agent: SimulationSource, root: string) {
     return new SurvivalPolicy(agent, root, () => {
       const bot = this["bot"];
@@ -55,6 +63,7 @@ export async function createSkillTrial(
   index: number,
   apply: (a: Action) => Promise<void>,
 ): Promise<SkillTrial> {
+  if(f.expedition && !["log","planks"].includes(f.expedition.op))return expeditionTrial(b,f,index,apply);
   if(f.player)return playerTrial(b,f,index,apply);
   if(f.mining)return miningTrial(b,f,index,apply);
   const { network: id, step: k } = f.session;
@@ -67,7 +76,7 @@ export async function createSkillTrial(
   const spawn = arenaSpawn(f.arena, index);
   if(f.motorTask){
     const task=f.motorTask;
-    const tracker=motorTracker(task,spawn);
+    const tracker=motorTracker(task,spawn,f.session.neatRevision===2);
     b.clearControlStates();
     await b.look(task.startYaw,0,true);
     function frame():MotorFrame{
@@ -102,12 +111,31 @@ export async function createSkillTrial(
     const track=travelTracker(f.travel,spawn,targets.map(t=>t.offset(.5,0,.5)));
     const lesson=f.travel.lesson;
     await b.look(f.yaw,0,true);
+    // F01 starts in contact with the wall. Establish the blocked state
+    // before handing control over so avoidance is never penalised.
+    if(lesson===40){
+      b.clearControlStates();
+      b.setControlState("forward",true);
+      try {
+        for(let i=0;i<20;i++){
+          await b.waitForTicks(1);
+          const e=b.entity as typeof b.entity & {isCollidedHorizontally?:boolean};
+          const state=track({position:e.position,velocity:e.velocity,ground:e.onGround,
+            water:false,collision:!!e.isCollidedHorizontally,health:b.health,oxygen:b.oxygenLevel??20});
+          if(state.travel.blocked) break;
+        }
+      } finally { b.clearControlStates(); }
+    }
     return {inspect(){
       const entity=b.entity as typeof b.entity & {isInWater?:boolean;isCollidedHorizontally?:boolean};
       const water=entity.isInWater || b.blockAt(entity.position.floored())?.name==="water";
       const state=track({position:entity.position,velocity:entity.velocity,ground:entity.onGround,water,collision:!!entity.isCollidedHorizontally,
         health:b.health,oxygen:b.oxygenLevel??20});
-      return {...state,task:lesson>=32&&lesson<38?"3B.2":lesson>=24&&lesson<31?"3B.3":"3B.1",
+      return {...state,travel:{...state.travel,...(f.session.neatRevision===2 ? {
+          arrival:[f.travel!.radius/2, f.travel!.precision ? .06 : 1,
+            Number(state.travel.stats.waypoints>=targets.length-1),Number(f.travel!.precision)]
+        } : {})},
+        task:lesson>=32&&lesson<38?"3B.2":lesson>=24&&lesson<31?"3B.3":"3B.1",
         aligned:false,visible:true,held:false,ready:true,mounted:false,submerged:water,hungry:false,loaded:false,fuelled:false,
         health:b.health,oxygen:b.oxygenLevel??20,food:b.food,step:0};
     },async apply(a){await apply({controls:a.controls,look:a.look});},async close(){await apply({});}};

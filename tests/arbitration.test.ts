@@ -90,7 +90,7 @@ function assignment(lesson: string): Assignment {
 }
 test("All arbitration fixtures support managed Mineflayer setups and disjoint held-out seeds", () => {
   assert.equal(arbitrationLessons.length, 19);
-  assert.equal(lessons.filter((l) => !l.blocked).length, 42);
+  assert.equal(lessons.filter((l) => !l.blocked).length, 56);
   for (const l of [
     ...arbitrationLessons,
     ...lessons.filter((l) => l.stage === "phase9g"),

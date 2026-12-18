@@ -1,0 +1,784 @@
+diff --git a/apps/dashboard/lib/training-stages.ts b/apps/dashboard/lib/training-stages.ts
+--- a/apps/dashboard/lib/training-stages.ts
++++ b/apps/dashboard/lib/training-stages.ts
+@@ -19,6 +19,26 @@
+   evaluation: string;
+ };
+ 
++// Keep cards, workspace headings and the architecture map on the same labels.
++export const roleStages = {
++  phase4b: {
++    name: "Supervised skill selection",
++    description: "Train the first selector from labelled examples of which skill to use for a goal.",
++  },
++  phase4r: {
++    name: "Reinforcement learning — skill selection",
++    description: "Use rewards from short Minecraft scenarios to improve which specialist the selector chooses.",
++  },
++  phase9: {
++    name: "Integration testing and qualification",
++    description: "Test a saved agent across the curriculum. Check success, survival and regressions with all weights frozen.",
++  },
++  phase10: {
++    name: "Reinforcement learning — full-game progression",
++    description: "Train the selector to combine specialist skills over longer Minecraft attempts. Each batch saves a new selector.",
++  },
++} as const;
++
+ export const trainingPhases = [
+   "Formalised problem",
+   "Vision, perception & state",
+@@ -27,10 +47,10 @@
+   "Hierarchical planner",
+   "Spatial intelligence",
+   "Memory systems",
+-  "Skill arbitration",
+-  "Player skills",
+-  "Curriculum integration",
+-  "End-to-end reinforcement learning",
++  "Skill selection",
++  "Specialist skill training",
++  roleStages.phase9.name,
++  "Full-game progression",
+   "Sticking point detection",
+   "Speedrunning",
+ ] as const;
+@@ -295,10 +315,8 @@
+     id: "phase4b",
+     phase: 7,
+     code: "7A",
+-    name: "Supervised pre-training",
++    ...roleStages.phase4b,
+     icon: "experience_bottle",
+-    description:
+-      "Learn which skill to run as the world, player state, memory and plans change, even when the goal stays the same.",
+     inputs:
+       "Current objective, goal probabilities, memory, plan, local map, perception, player state and inventory. Missing encoder outputs have explicit presence flags.",
+     outputs:
+@@ -310,10 +328,8 @@
+     id: "phase4r",
+     phase: 7,
+     code: "7B",
+-    name: "Reinforcement learning",
++    ...roleStages.phase4r,
+     icon: "compass",
+-    description:
+-      "Refine the pretrained skill selector in physical Minecraft scenarios. Use Arena lessons to practice and compare saved agents.",
+     inputs:
+       "The 7A selector, frozen player skills, current goal, inventory, player state, perception, memory and plan.",
+     outputs:
+@@ -491,10 +507,8 @@
+     id: "phase9",
+     phase: 9,
+     code: "9",
+-    name: "Curriculum integration",
++    ...roleStages.phase9,
+     icon: "nether_bricks",
+-    description:
+-      "Combine components in staged scenarios so failures can be isolated before full-game runs.",
+     inputs:
+       "Trained components and controlled scenarios, including Nether-only and End-only tasks.",
+     outputs:
+@@ -534,10 +548,8 @@
+     id: "phase10",
+     phase: 10,
+     code: "10",
+-    name: "End-to-end reinforcement learning",
++    ...roleStages.phase10,
+     icon: "dragon_egg",
+-    description:
+-      "Every run must update the Phase 7 selector using rewards from multi-step Minecraft attempts. Full-game training is planned.",
+     inputs:
+       "Integrated perception, skills, arbitration, maps, memory, world model and planner.",
+     outputs:
+@@ -588,8 +600,8 @@
+     phases: [2, 3, 4],
+   },
+   memory: { name: "Memory", label: "Phases 5–6", phases: [5, 6] },
+-  arbitration: { name: "Skill arbitration", label: "7A–7B", phases: [7] },
+-  skills: { name: "Player skills", label: "Phase 8", phases: [8] },
++  arbitration: { name: trainingPhases[7], label: "7A–7B", phases: [7] },
++  skills: { name: trainingPhases[8], label: "Phase 8", phases: [8] },
+   loop: {
+     name: "Training loop",
+     label: "Phases 9–12",
+@@ -667,6 +679,16 @@
+   return parseInt(stage.id.slice("phase".length), 10);
+ }
+ 
++// Preserve searches people used before the dashboard labels changed.
++export function previousStageNames(stage: Stage) {
++  if (stage.phase === 7)
++    return "skill arbitration " + (stage.code === "7A" ? "supervised pre-training" : "");
++  if (stage.phase === 8) return "player skills";
++  if (stage.phase === 9) return "curriculum integration";
++  if (stage.phase === 10) return "end-to-end learning end-to-end reinforcement learning";
++  return "";
++}
++
+ // A code search should never match a description or another phase's prefix.
+ export function matchesPhase(stage: Stage, query: string) {
+   const match = /^(?:phase\s*)?(\d+)([a-z]?)$/i.exec(query);
+diff --git a/apps/dashboard/lib/training-progress.ts b/apps/dashboard/lib/training-progress.ts
+--- a/apps/dashboard/lib/training-progress.ts
++++ b/apps/dashboard/lib/training-progress.ts
+@@ -1,4 +1,4 @@
+-import { stageCode } from "./training-stages";
++import { roleStages, stageCode } from "./training-stages";
+ import {
+   arbitrationComponents,
+   curriculumComponents,
+@@ -47,22 +47,19 @@
+ export function isWorkspaceStage(id?: string): id is MemoryStage {
+   return !!id && Object.hasOwn(memoryStages, id);
+ }
++function roleCard(id: keyof typeof roleStages): [string, string] {
++  const {name, description} = roleStages[id];
++  return [name, description];
++}
++
+ export const components = {
+   ...memoryStages,
+   ...curriculumComponents,
+   ...arbitrationComponents,
+-  phase4b: [
+-    "Supervised pre-training",
+-    "Select a skill from goals, observed surroundings, player state, memory and plans.",
+-  ],
+-  phase4r: [
+-    "Reinforcement learning",
+-    "Refine skill selection through goal-driven Minecraft scenarios.",
+-  ],
+-  phase10: [
+-    "End-to-end learning",
+-    "Every run updates the Phase 7 selector through reinforcement learning.",
+-  ],
++  phase4b: roleCard("phase4b"),
++  phase4r: roleCard("phase4r"),
++  phase9: roleCard("phase9"),
++  phase10: roleCard("phase10"),
+   phase12: [
+     "Speedrunning",
+     "Minimise full-game completion time after consistent survival wins.",
+@@ -246,8 +243,18 @@
+   return ["running", "queued", "pausing", "paused"].includes(status);
+ }
+ 
++// The same 9A–9N lesson can be a selector rollout or a frozen assessment.
++// Use the recorded training intent before looking at the lesson prefix.
++export function assessmentRuns<T extends {fineTuneSelector?: boolean; queue: string[]}>(
++  runs: T[], arena: boolean,
++) {
++  return runs.filter((run) =>
++    !run.fineTuneSelector && run.queue[0]?.startsWith(arena ? "4" : "9"),
++  );
++}
++
+ export function runStage({ spec }: Run) {
+-  if (spec.simulation) return undefined;
++  if (spec.simulation) return "fullGame" in spec.simulation && spec.simulation.fullGame ? "phase10" : undefined;
+   if (spec.speedrun) return "phase12";
+   if (spec.curriculum?.fineTuneSelector)
+     return spec.curriculum.lesson.startsWith("4R") ||
+@@ -278,7 +285,8 @@
+ 
+ export function runName(run: Run) {
+   if (run.spec.simulation)
+-    return "Simulate · " + (run.spec.simulation.agent?.name ?? "Survival");
++    return (runStage(run) === "phase10" ? "Phase 10 · Full-game training · " : "Simulate · ") +
++      (run.spec.simulation.agent?.name ?? "Survival");
+   const id = runStage(run);
+   const name =
+     id === "phase0"
+diff --git a/apps/dashboard/components/training-stages.tsx b/apps/dashboard/components/training-stages.tsx
+--- a/apps/dashboard/components/training-stages.tsx
++++ b/apps/dashboard/components/training-stages.tsx
+@@ -17,6 +17,7 @@
+ import type { Metric, Run } from "@mlcraft/core";
+ import {
+   matchesPhase,
++  previousStageNames,
+   trainingGroups,
+   trainingGroup,
+   trainingSections,
+@@ -235,6 +236,7 @@
+   const query = search.trim().toLowerCase();
+   const matches = (stage: Stage) =>
+     matchesPhase(stage, query) ?? [
++      previousStageNames(stage),
+       stage.name,
+       "phase " + stage.code,
+       trainingGroup(stage).name,
+@@ -368,7 +370,7 @@
+         {showRoadmap && stages.length > 0 && (
+           <p className={styles.hint}>
+             {completedStages.length} of {trainingStages.length} stages marked
+-            complete. Phases 7 and 10 are checked automatically as selector checkpoints are saved. Other checks are personal.
++            complete. A saved selector checks off 7A, 7B or 10. Other checks are personal. Phase 9 qualification comes from evaluation results.
+           </p>
+         )}
+         {trainingGroups.map(({ phase, stages: members, name, parent, label }) => {
+@@ -398,7 +400,12 @@
+                             <MinecraftIcon name={stage.icon} size={31} />
+                           </span>
+                           <div>
+-                            <span className={styles.code}>Phase {stage.code}</span>
++                            <span className={styles.code}>
++                              Phase {stage.code}
++                              {stage.phase === 9 ? " · Test only" :
++                                stage.phase === 8 ? " · Trains a skill" :
++                                stage.phase === 7 || stage.phase === 10 ? " · Trains the selector" : ""}
++                            </span>
+                             <h3>{name}</h3>
+                           </div>
+                           <ArrowUpRight size={18} />
+diff --git a/apps/dashboard/components/architecture-map.tsx b/apps/dashboard/components/architecture-map.tsx
+--- a/apps/dashboard/components/architecture-map.tsx
++++ b/apps/dashboard/components/architecture-map.tsx
+@@ -32,6 +32,7 @@
+ import { memoryFlow } from "../lib/memory-flow";
+ import {
+   matchesPhase,
++  previousStageNames,
+   sections,
+   stageCode,
+   trainingGroups,
+@@ -63,7 +64,6 @@
+ const names: Partial<Record<TrainingStageId, string>> = {
+   phase1b: "State representations",
+   phase1d: "Goal prediction with partial data",
+-  phase10: "End-to-end learning",
+ };
+ 
+ const filters = ["All", "Available", "Planned"] as const;
+@@ -566,6 +566,7 @@
+         : "",
+       stage.phase === 7 ? "neural skill classifier arbitration" : "",
+       names[stage.id],
++      previousStageNames(stage),
+       stage.phase === 8 ? "Generalist training" : "",
+       isTrainer(stage.id) ? components[stage.id].join(" ") : "",
+     ].some((text) => text?.toLowerCase().includes(query));
+diff --git a/apps/dashboard/components/use-training-history.ts b/apps/dashboard/components/use-training-history.ts
+--- a/apps/dashboard/components/use-training-history.ts
++++ b/apps/dashboard/components/use-training-history.ts
+@@ -181,14 +181,14 @@
+       const batch = history.curriculum?.find(r => r.fineTuneSelector && (r.mode==="Skill scenarios")===physical);
+       const model = history.selectors?.find(m => m.method === "reinforce" && m.runs?.includes(batch?.id??""));
+       if(batch?.status==="completed" && model?.status==="completed")return {status:"completed",detail:"Selector updated · mean reward "+model.meanReward?.toFixed(2),
+-        metric:{label:"Training completion",rate:model.successRate??0}};
++        metric:{label:"Training success rate",rate:model.successRate??0}};
+       if (batch?.status === "running" || model?.status==="running") return {status:"running",detail:batch && batch.cursor >= batch.queue.length?"Updating selector":physical && batch ? "Scenario "+(batch.cursor+1)+" / "+batch.queue.length : "Collecting episode rewards"};
+       if (batch) return {status:batch.status==="paused"?"paused":"unavailable",detail:"Selector training · "+(model?.status??batch.status)};
+       if(physical && history.physicalScenarios === false) return {status:"unavailable",detail:skillScenarios.length+" scenarios · restart controller"};
+       if(physical) return history.selectors?.some(m=>m.status==="completed"&&m.method!=="reinforce")
+         ? {status:"ready",detail:skillScenarios.length+" Minecraft scenarios"}
+-        : {status:"unavailable",detail:"Pre-train a selector in 7A"};
+-      return {status:"ready",detail:"Required · update the Phase 7 selector with rewards"};
++        : {status:"unavailable",detail:"Train a selector in 7A"};
++      return {status:"ready",detail:"Saves a new selector checkpoint"};
+     }
+     if(id==="phase4b"){
+       const list=history.selectors;
+diff --git a/apps/dashboard/components/selector-pretraining.tsx b/apps/dashboard/components/selector-pretraining.tsx
+--- a/apps/dashboard/components/selector-pretraining.tsx
++++ b/apps/dashboard/components/selector-pretraining.tsx
+@@ -36,11 +36,11 @@
+       )}
+       <section className={s.banner}>
+         <div className={s.line}>
+-          <h3>Neural skill selector</h3>
++          <h3>Learn from labelled examples</h3>
+           <span className={s.pill}>Phase 7A</span>
+         </div>
+         <p>
+-          The same goal can require different skills. To get wood, the agent
++          Each example teaches the selector which specialist to use. To get wood, the agent
+           might mine a tree, pick up a dropped log or retrieve one from a
+           remembered cache. A threat can interrupt any of those choices.
+         </p>
+@@ -69,9 +69,8 @@
+           </div>
+         </div>
+         <p>
+-          Next, <Link href={arena}>7B · Reinforcement learning</Link> uses real
+-          Minecraft outcomes to refine a copy of this selector. Phase 10 updates
+-          it again during end-to-end training.
++          Save the first selector here. Then use <Link href={arena}>7B</Link> to
++          refine it with rewards from Minecraft scenarios.
+         </p>
+         <div className={s.line}>
+           <button
+diff --git a/apps/dashboard/components/skill-selector.tsx b/apps/dashboard/components/skill-selector.tsx
+--- a/apps/dashboard/components/skill-selector.tsx
++++ b/apps/dashboard/components/skill-selector.tsx
+@@ -26,12 +26,12 @@
+         <small>Neural skill selector</small>
+         <strong>64 hidden units · ReLU</strong>
+         <span>7A · {selectorLessons.length} supervised lessons</span>
+-        <span>7B · Minecraft reinforcement learning</span>
+-        <span>10 · End-to-end update</span>
++        <span>7B · Scenario rewards</span>
++        <span>10 · Progression rewards</span>
+       </div>
+       <ArrowRight size={17} />
+       <div>
+-        <small>12 outputs · Softmax</small>
++        <small>12 specialist skills · Phase 8</small>
+         <div className={styles.codes}>
+           {generalistIds.map((id) => (
+             <b key={id} title={components[networkPhase(id)][0]}>
+diff --git a/apps/dashboard/components/selector-reinforcement.tsx b/apps/dashboard/components/selector-reinforcement.tsx
+--- a/apps/dashboard/components/selector-reinforcement.tsx
++++ b/apps/dashboard/components/selector-reinforcement.tsx
+@@ -18,6 +18,7 @@
+ import { SelectorPreview } from "./skill-selector";
+ import s from "./curriculum.module.css";
+ 
++const sharedScenarios = skillScenarios.filter(s=>lessons.some(l=>l.id===s.id)).length;
+ const setup = "/?view=training&stage=phase4r";
+ const short = (id?: string) => id?.slice(0, 8);
+ 
+@@ -72,19 +73,16 @@
+     <div className={s.workspace}>
+       <section className={s.banner}>
+         <div className={s.line}>
+-          <h3>Skill selection from episode rewards</h3>
++          <h3>{physical ? "Choose the right skill" : "Combine skills over longer attempts"}</h3>
+           <span className={s.pill}>
+-            {physical ? "Step 2 of 2 · 7B" : "Required · Phase 10"}
++            {physical ? "7B" : "10"} · Trains the selector
+           </span>
+         </div>
+         <p>
+           {physical ? (
+             <>
+-              Start with a{" "}
+-              <Link href="/?view=training&stage=phase4b">7A checkpoint</Link>.
+-              The agent chooses a skill from live observations and a goal. For
+-              example, it may need to stop mining, eat, then finish gathering
+-              materials for planks.
++              Start with a <Link href="/?view=training&stage=phase4b">7A selector</Link> or a saved 7B candidate.
++              Train on {skillScenarios.length} short scenarios, such as pausing mining to eat and then returning to work.
+             </>
+           ) : (
+             <>
+@@ -94,12 +92,10 @@
+               </Link>{" "}
+               or a{" "}
+               <Link href="/?view=training&stage=phase4r">7B checkpoint</Link>.
+-              The agent explores different skills during longer tasks.
++              The selector learns when to switch skills as the agent progresses towards the End.
+             </>
+           )}{" "}
+-          Every run must finish a REINFORCE update and save a new selector
+-          checkpoint. The original agent, skill networks and input models stay
+-          frozen.
++          Each batch saves a new selector. Specialist skills and input models stay frozen.
+         </p>
+         <div className={s.stats}>
+           <div>
+@@ -120,9 +116,13 @@
+           </div>
+         </div>
+         <p>
+-          These runs use the managed curriculum world. Unrestricted full-game
+-          training is still planned. Evaluation and comparison runs never update
+-          weights.
++          {physical ? (
++            <>{sharedScenarios} of these exercises also appear in <Link href="/?view=training&stage=phase9">Phase 9</Link>.
++              Here, rewards train the selector. In Phase 9, held-out trials test the saved agent for qualification.</>
++          ) : (
++            <>This controller trains on multi-step curriculum scenarios. Fresh survival worlds require the Phase 10 trainer update.
++              Test a saved candidate in <Link href="/?view=training&stage=phase9">Phase 9</Link>.</>
++          )}
+         </p>
+         {!online ? (
+           <p role="status">Controller offline</p>
+@@ -141,10 +141,10 @@
+       )}
+       <section className={s.card}>
+         <h3>
+-          {physical ? "Minecraft scenario course" : "End-to-end training"}
++          {physical ? "Scenario training" : "Progression training"}
+         </h3>
+         <p>
+-          Save an agent with a trained selector and at least two player skills
++          Save an agent with a trained selector and at least two specialist skills
+           in{" "}
+           <Link href={setup + "&configure=1"} onNavigate={onConfigure}>
+             Phase 7B Configuration
+@@ -362,7 +362,7 @@
+                         " · " +
+                         skillScenarios.find((l) => l.id === j.queue[j.cursor])
+                           ?.name
+-                    : j.queue[0]}{" "}
++                    : j.queue[0] === "10.survival" ? "Full-game progression" : "Progression scenario · " + j.queue[0]}{" "}
+                   · {j.compositions[0].name}
+                 </h3>
+                 <span className={s.pill}>
+diff --git a/apps/dashboard/components/curriculum-workspace.tsx b/apps/dashboard/components/curriculum-workspace.tsx
+--- a/apps/dashboard/components/curriculum-workspace.tsx
++++ b/apps/dashboard/components/curriculum-workspace.tsx
+@@ -47,6 +47,7 @@
+ import { SelectorReinforcement } from "./selector-reinforcement";
+ import { base, readCurriculum as read } from "./use-selector-training";
+ import type { SelectorJob as Selector } from "../../../packages/core/src/skill-selector";
++import { assessmentRuns } from "../lib/training-progress";
+ const tabs = [
+   "Training",
+   "Overview",
+@@ -207,9 +208,10 @@
+     };
+   }, [online, needsInventory, version]);
+   const config = configs.find((c) => c.id === composition) ?? configs[0];
++  const assessments = assessmentRuns(jobs, phase4);
+   const current =
+-    jobs.find((r) => r.id === id) ??
+-    jobs.find((r) =>
++    (tab === "Live" ? jobs : assessments).find((r) => r.id === id) ??
++    assessments.find((r) =>
+       !group
+         ? r.queue[0].startsWith("9")
+         : r.queue.some((k) => k.startsWith(group.code + ".")),
+@@ -388,7 +390,7 @@
+         .filter((t) => phase4 || !["Training", "Comparison"].includes(t))
+         .map((t) => (
+           <button key={t} aria-pressed={tab === t} onClick={() => show(t)}>
+-            {phase4 && t === "Overview" ? "Arena lessons" : t}
++            {phase4 && t === "Overview" ? "Arena lessons" : t === "Training" ? "Train selector" : t}
+           </button>
+         ))}
+     </div>
+@@ -412,7 +414,7 @@
+         <div className={s.line}>
+           <Link href={href(phase4 ? "phase4r" : "phase9")}>
+             <Layers3 size={16} />
+-            {phase4 ? "Skill arbitration" : "Curriculum"}
++            {phase4 ? "7B · Arena lessons" : "9 · Integration tests"}
+           </Link>
+           <span> / </span>
+           <select
+@@ -431,8 +433,16 @@
+               </option>
+             ))}
+           </select>
+-          <span className={s.pill}>{status}</span>
++          <span className={s.pill}>{active?.fineTuneSelector ? "Selector " + status : status}</span>
+         </div>
++        <p>
++          {phase4 ? (
++            <>Practise or compare saved agents with fixed weights. Use <button onClick={() => show("Training")}>Train selector</button> to save a new 7B checkpoint.</>
++          ) : (
++            <>Test a saved agent with all weights frozen. Evaluation, Full Curriculum and
++              Regression can qualify lessons. Practice and Diagnostic runs help identify weak skills.</>
++          )}
++        </p>
+         <div className={s.stats}>
+           {stats.map(([k, v]) => (
+             <div key={k}>
+@@ -475,50 +485,42 @@
+           {error} <button onClick={() => warn("")}>Dismiss</button>
+         </div>
+       )}
+-      {active?.fineTuneSelector && active.cursor >= active.queue.length ? (
++      {active && (
+         <div className={s.line}>
+           <Activity size={15} />
+-          Updating the skill selector
+-          <Link
+-            href={href(
+-              active.mode === "Skill scenarios" ? "phase4r" : "phase10",
+-            )}
+-          >
+-            View selector training
+-          </Link>
++          {active.fineTuneSelector ? (
++            <>
++              {active.mode === "Skill scenarios" ? "7B" : "10"} · Selector training · {active.status}
++              <Link href={href(active.mode === "Skill scenarios" ? "phase4r" : "phase10")}>
++                View selector training
++              </Link>
++            </>
++          ) : (
++            <>
++              {active.mode} ·{" "}
++              {stageCode(active.queue[Math.floor(active.cursor / active.compositions.length)] ?? "Finished")}
++              {" "}· {active.status}
++            </>
++          )}
++          {(!active.fineTuneSelector || active.cursor < active.queue.length) && (
++            <>
++              <button onClick={() => { select(active.id); show("Live"); }}>
++                Monitor
++              </button>
++              {[active.status === "paused" ? "resume" : "pause", "cancel"].map(
++                (action) => (
++                  <button
++                    key={action}
++                    disabled={busy || !online}
++                    onClick={() => act("/runs/" + active.id + "/" + action)}
++                  >
++                    {action}
++                  </button>
++                ),
++              )}
++            </>
++          )}
+         </div>
+-      ) : (
+-        active && (
+-          <div className={s.line}>
+-            <Activity size={15} />
+-            {active.mode} ·{" "}
+-            {stageCode(
+-              active.queue[
+-                Math.floor(active.cursor / active.compositions.length)
+-              ] ?? "Finished",
+-            )}{" "}
+-            · {active.status}
+-            <button
+-              onClick={() => {
+-                select(active.id);
+-                show("Live");
+-              }}
+-            >
+-              Monitor
+-            </button>
+-            {[active.status === "paused" ? "resume" : "pause", "cancel"].map(
+-              (a) => (
+-                <button
+-                  key={a}
+-                  disabled={busy || !online}
+-                  onClick={() => act("/runs/" + active.id + "/" + a)}
+-                >
+-                  {a}
+-                </button>
+-              ),
+-            )}
+-          </div>
+-        )
+       )}
+       {tab === "Overview" && (
+         <>
+@@ -1043,11 +1045,9 @@
+       )}
+       {tab === "History" && (
+         <section className={s.card}>
+-          <h3>Curriculum runs</h3>
+-          {!jobs.length && <p>No recorded runs.</p>}
+-          {jobs
+-            .filter((r) => r.queue[0].startsWith(phase4 ? "4" : "9"))
+-            .map((r) => (
++          <h3>{phase4 ? "Arena runs" : "Integration test history"}</h3>
++          {!assessments.length && <p>No recorded runs.</p>}
++          {assessments.map((r) => (
+               <div key={r.id} className={s.row}>
+                 <div>
+                   <strong>
+@@ -1089,7 +1089,9 @@
+             <section className={s.card}>
+               <div className={s.line}>
+                 <h3>
+-                  {current.mode} · {short(current.id)}
++                  {current.fineTuneSelector
++                    ? current.mode === "Skill scenarios" ? "7B · Selector training" : "10 · Progression training"
++                    : current.mode} · {short(current.id)}
+                 </h3>
+                 <span>{current.status}</span>
+                 <button onClick={() => show("History")}>Switch run</button>
+diff --git a/apps/dashboard/app/page.tsx b/apps/dashboard/app/page.tsx
+--- a/apps/dashboard/app/page.tsx
++++ b/apps/dashboard/app/page.tsx
+@@ -37,7 +37,8 @@
+   TrainingStages,
+   PlannedTrainingStage,
+ } from "../components/training-stages";
+-import { trainingDestination, trainingStages, type TrainingStageId } from "../lib/training-stages";
++import { TrainingRoles } from "../components/training-roles";
++import { sections as trainingSections, trainingDestination, trainingStages, type TrainingStageId } from "../lib/training-stages";
+ import { InputEditor, isConnectedAgent } from "../components/inputs";
+ import { AgentFleet } from "../components/agent-fleet";
+ import { BackendSelector } from "../components/backends";
+@@ -229,6 +230,9 @@
+     } else if (requested === "training") {
+       setView(params.get("run") ? "overview" : "training");
+       setSelected(params.get("run") ?? "");
++      if (!params.has("stage") && params.get("section") === "skills") {
++        setTrainingFilters({roadmap:false, search:"", section:trainingSections.skills.name});
++      }
+       const next = trainingDestination(params);
+       setDestination(next);
+       const stage = trainingStages.find((entry) => entry.id === next.id);
+@@ -543,11 +547,15 @@
+                       checked={completedStages.includes(trainingStage)}
+                       onChange={() => toggleStage(trainingStage)}
+                     />
+-                    Phase {selectedTrainingStage?.code} complete
++                    Phase {selectedTrainingStage?.code}{" "}
++                    {selectedTrainingStage?.phase === 7 || trainingStage === "phase10"
++                      ? "checkpoint saved"
++                      : selectedTrainingStage?.phase === 9 ? "reviewed" : "complete"}
+                   </label>
+                 </div>
+               )}
+               {selectedTrainingStage && <WorkspaceNav phase={selectedTrainingStage.phase} />}
++              {selectedTrainingStage && <TrainingRoles stage={selectedTrainingStage} />}
+               {!trainingStage && (
+                 <TrainingStages
+                   runs={runs}
+diff --git a/apps/dashboard/components/training-roles.tsx b/apps/dashboard/components/training-roles.tsx
+new file mode 100644
+--- /dev/null
++++ b/apps/dashboard/components/training-roles.tsx
+@@ -0,0 +1,35 @@
++import Link from "next/link";
++import type { trainingStages } from "../lib/training-stages";
++import styles from "./training-roles.module.css";
++
++const roles = [
++  ["7A", "Learn from examples", "stage=phase4b"],
++  ["7B", "Train skill selection", "stage=phase4r"],
++  ["8", "Train specialist skills", "section=skills"],
++  ["9", "Test a saved agent", "stage=phase9"],
++  ["10", "Train for progression", "stage=phase10"],
++] as const;
++
++export function TrainingRoles({
++  stage,
++}: {
++  stage: (typeof trainingStages)[number];
++}) {
++  if (stage.phase < 7 || stage.phase > 10) return null;
++  const current = stage.phase === 7 ? stage.code : String(stage.phase);
++  return (
++    <nav aria-label="Skill training and evaluation" className={styles.roles}>
++      {roles.map(([code, label, query]) => (
++        <Link
++          key={code}
++          href={"/?view=training&" + query}
++          aria-current={current === code ? "step" : undefined}
++          prefetch={false}
++        >
++          <span>{code}</span>
++          {label}
++        </Link>
++      ))}
++    </nav>
++  );
++}
+diff --git a/apps/dashboard/components/training-roles.module.css b/apps/dashboard/components/training-roles.module.css
+new file mode 100644
+--- /dev/null
++++ b/apps/dashboard/components/training-roles.module.css
+@@ -0,0 +1,37 @@
++.roles {
++  display: flex;
++  flex-wrap: wrap;
++  gap: 6px;
++  margin: -8px 0 20px;
++}
++.roles a {
++  display: flex;
++  flex: 1 1 148px;
++  align-items: center;
++  gap: 8px;
++  padding: 9px 11px;
++  border: 1px solid #2b4034;
++  border-radius: 8px;
++  background: var(--panel);
++  color: #c4d7ca;
++  font-size: 12px;
++  font-weight: 600;
++  line-height: 1.35;
++}
++.roles span {
++  color: var(--green);
++  font-variant-numeric: tabular-nums;
++}
++.roles a:hover,
++.roles a[aria-current] {
++  background: #193726;
++  border-color: #72bc8c;
++  color: var(--green);
++}
++.roles a[aria-current] {
++  box-shadow: inset 0 -2px var(--green);
++}
++.roles a:focus-visible {
++  outline: 2px solid var(--green);
++  outline-offset: 2px;
++}
+diff --git a/apps/dashboard/components/training-stages.module.css b/apps/dashboard/components/training-stages.module.css
+--- a/apps/dashboard/components/training-stages.module.css
++++ b/apps/dashboard/components/training-stages.module.css
+@@ -343,6 +343,10 @@
+ .identity {
+   gap: 13px;
+ }
++.identity > div {
++  min-width: 0;
++  overflow-wrap: anywhere;
++}
+ .identity > svg {
+   margin: 0 0 auto auto;
+   flex: none;
+diff --git a/tests/architecture-sections.test.ts b/tests/architecture-sections.test.ts
+--- a/tests/architecture-sections.test.ts
++++ b/tests/architecture-sections.test.ts
+@@ -2,6 +2,9 @@
+ import test from "node:test";
+ import type { Run } from "@mlcraft/core";
+ import {
++  components,
++  assessmentRuns,
++  runName,
+   isGoal,
+   isWorkspaceStage,
+   runStage,
+@@ -15,6 +18,7 @@
+   curriculumCode,
+   trainingDestination,
+   matchesPhase,
++  previousStageNames,
+   originalPhase,
+   stageCode,
+   sections,
+@@ -22,6 +26,37 @@
+   trainingStages,
+   workspaceSection,
+ } from "../apps/dashboard/lib/training-stages.js";
++
++test("stage cards and navigation distinguish training from qualification", () => {
++  for (const [id, expected, legacy] of [
++    ["phase4b", "Supervised skill selection", "supervised pre-training"],
++    ["phase4r", "Reinforcement learning — skill selection", "skill arbitration"],
++    ["phase9", "Integration testing and qualification", "curriculum integration"],
++    ["phase10", "Reinforcement learning — full-game progression", "end-to-end"],
++  ] as const) {
++    const stage = trainingStages.find(s=>s.id===id)!;
++    assert.equal(stage.name, expected);
++    assert.equal(components[id][0], stage.name);
++    assert.ok(previousStageNames(stage).includes(legacy));
++  }
++  assert.equal(sections.skills.name, "Specialist skill training");
++  assert.equal(trainingGroups[8].stages.length,12);
++  assert.match(components.phase9[1], /weights frozen/);
++});
++
++test("shared lessons stay in the correct workspace and history", () => {
++  const shared = {queue:["9A.3"],fineTuneSelector:true};
++  const assessment = {queue:["9A.3"]};
++  const arena = {queue:["4C.4"]};
++  assert.deepEqual(assessmentRuns([shared,assessment,arena],false),[assessment]);
++  assert.deepEqual(assessmentRuns([shared,assessment,arena],true),[arena]);
++  const run = (spec:unknown)=>({spec} as Run);
++  assert.equal(runStage(run({curriculum:{...shared,lesson:"9A.3",selectorStage:"7B"}})), "phase4r");
++  assert.equal(runStage(run({curriculum:{...shared,lesson:"9A.3",selectorStage:"10"}})), "phase10");
++  assert.equal(runStage(run({simulation:{}})), undefined);
++  assert.match(runName(run({simulation:{fullGame:{}}})), /^Phase 10/);
++  assert.match(runName(run({simulation:{}})), /^Simulate/);
++});
+ 
+ test("7A keeps the supervised link while 7B owns arena suites and agent setup", () => {
+   const destination = (stage: string) =>

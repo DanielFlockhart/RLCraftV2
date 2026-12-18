@@ -29,7 +29,7 @@ async function proxy(
     req.method === "POST" && /^analytics\/(query|export|refresh)$/.test(route);
   const modelRoute=req.method==="GET"?["arbitration/models","arbitration/readiness"].includes(route):req.method==="POST"&&/^arbitration\/models(?:\/[a-f0-9-]+\/(?:promote|cancel))?$/.test(route)
   const curriculumRoute=req.method==="GET"
-    ? /^(?:arbitration|curriculum)\/(?:catalog|components|compositions|runs(?:\/[a-f0-9-]+(?:\/(?:episodes|decisions|report))?)?)$/.test(route)
+    ? route==="curriculum/diagnostics" || /^(?:arbitration|curriculum)\/(?:catalog|components|compositions|runs(?:\/[a-f0-9-]+(?:\/(?:episodes|decisions|report))?)?)$/.test(route)
     : req.method==="POST" && /^(?:arbitration|curriculum)\/(?:world|compositions(?:\/validate)?|compare|runs(?:\/[a-f0-9-]+\/(?:pause|resume|cancel|retry))?)$/.test(route);
   const simulationRoute = req.method === "GET"
     ? /^simulations(?:\/catalog|\/[a-f0-9-]+(?:\/(?:trials|export))?)?$/.test(route)

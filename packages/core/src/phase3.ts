@@ -185,9 +185,12 @@ export const networkPhase = (id: NetworkId) =>
   `phase3${id[1].toLowerCase()}` as `phase3${Lowercase<NetworkId extends `3${infer P}.${number}` ? P : never>}`;
 export const phaseGeneralist = (id:NetworkId) => (id.slice(0,2)+".1") as NetworkId;
 export interface SkillSession {
+  /** Unmarked workers retain the original training contract. */
+  neatRevision?: 2;
   skillVersion?:1|2;
   motorVersion?: 1 | 2;
   rehearsal?: number[];
+  repairs?: number[];
   revisionStart?:number;
   rebatch?: boolean;
   diagnostics?: boolean;
@@ -198,6 +201,7 @@ export interface SkillSession {
   planId?: string;
   segment?: number;
   candidate?: number;
+  screenSlots?: number[];
   panel?: import("./skill-plan.js").SkillPanel;
   recall?: { runId: string; slot?: number };
   step: number;
@@ -210,9 +214,13 @@ export interface SkillSession {
 }
 // Curriculum fixtures keep task IDs for observations, while the run identifies its frozen phase model.
 export const curriculumSession = (task:SkillSession, model?:SkillSession) => ({
-  ...task, network:phaseGeneralist(task.network),generalist:true as const,
+  ...task, neatRevision:model?.neatRevision, network:phaseGeneralist(task.network),generalist:true as const,
   motorVersion:model?.motorVersion, travelVersion:model?.travelVersion, skillVersion:model?.skillVersion,
 });
+// Rotate cell assignments without touching the population RNG.
+export function screenSlot(slots:readonly number[],episode:number,agent:number) {
+  return slots[(episode-1+agent)%slots.length];
+}
 export const skillSessionName = (s: SkillSession) =>
   (s.generalist ? s.network.slice(0, 2) + " general" : s.network) +
   "/" +
@@ -253,6 +261,7 @@ export const networkOperations: Partial<Record<NetworkId, Operation[]>> = {
   "3L.1": ["launch", "mount", "dismount"],
 };
 export interface SkillFixture {
+  expedition?: import("./expeditions.js").Challenge;
   player?:import("./player-fixtures.js").PlayerTask;
   motorTask?: import("./motor-lessons.js").MotorTask;
   travel?: import("./travel-lessons.js").TravelTask;
@@ -272,7 +281,9 @@ export interface SkillFixture {
   operations: Operation[];
 }
 export interface SkillFeedback {
-  player?:{inputs:number[];objective:number;kind:string;failure?:string;evidence:string[]};
+  expeditionTarget?: {id:number;type:string;position:ArenaPoint};
+  player?:{inputs:number[];objective:number;kind:string;failure?:string;evidence:string[];
+    clearance?:number[];diagnostics?:Record<string,number|string>};
   motorFeedback?: import("./motor-feedback.js").MotorFeedback;
   travel?: import("./travel-feedback.js").TravelFeedback;
   task?: NetworkId;

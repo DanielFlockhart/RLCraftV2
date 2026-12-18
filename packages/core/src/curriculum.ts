@@ -6,7 +6,7 @@ import type {
   ArbitrationMetrics,
   summarise,
 } from "./arbitration.js";
-export const curriculumVersion = 2;
+export const curriculumVersion = 3;
 export const modes = [
   "Practice",
   "Evaluation",
@@ -29,6 +29,23 @@ export const gates = {
   final: 80,
 };
 export const operations = {
+  survey: ["3B.1",0,"Leave the observed resource and revisit its site"],
+  shortcut: ["3B.1",0,"Choose the nearer gap through the wall"],
+  finishRoute: ["3B.1",0,"Reach the far side by the shorter route"],
+  approach: ["3B.1",0,"Approach the portal frame"],
+  frame: ["3F.1",0,"Complete the obsidian frame"],
+  light: ["3H.1",1,"Light the completed obsidian frame"],
+  enterNether: ["3B.1",0,"Cross the Nether threshold"],
+  fortress: ["3B.1",0,"Locate the Nether brick arch"],
+  returnNether: ["3B.1",0,"Return through the Nether portal"],
+  castEye: ["3H.1",1,"Launch an eye of ender"],
+  stronghold: ["3B.1",0,"Follow the eye to the stronghold"],
+  room: ["3B.1",0,"Locate the portal room"],
+  insertEye: ["3H.1",1,"Install the final eye of ender"],
+  enterEnd: ["3B.1",0,"Enter the active End portal"],
+  island: ["3B.1",0,"Approach the dragon landing site"],
+  dragon: ["3D.1",0,"Defeat the arena dragon"],
+  exitEnd: ["3B.1",0,"Cross the End exit portal"],
   observe: ["3C.1", 0, "Acquire the coal target"],
   walk: ["3B.1", 0, "Reach the marker"],
   detour: ["3B.1", 2, "Navigate around the obstacle"],
@@ -70,6 +87,9 @@ export const curriculumTasks: NetworkId[] = [
 ];
 export const curriculumGeneralists = [...new Set(curriculumTasks.map(phaseGeneralist))];
 export type Op = keyof typeof operations;
+export const expeditionStarts = new Set<Op>([
+  "survey", "shortcut", "approach", "fortress", "castEye", "stronghold", "room", "island",
+]);
 export type Phase9Id =
   `phase9${"a" | "b" | "c" | "d" | "e" | "f" | "g" | "h" | "i" | "j" | "k" | "l" | "m" | "n"}`;
 export type ScenarioSpec = {
@@ -119,9 +139,8 @@ function stage(
     }),
   };
 }
-const nether = "Requires fortress detection or verified portal travel",
-  end = "Requires dragon and exit portal event verification",
-  portal = "Requires a managed stronghold and portal transitions";
+const netherTrip: Op[] = ["approach","frame","light","enterNether","fortress","returnNether"];
+const endTrip: Op[] = ["castEye","stronghold","room","insertEye","enterEnd","island","dragon","exitEnd"];
 export const curriculum = [
   stage("a", "Component integration", [
     [
@@ -244,7 +263,7 @@ export const curriculum = [
     [
       "Stale memory",
       "Reject a missing resource and recover",
-      "Requires a mid-episode terrain change",
+      ["survey","log"],
     ],
   ]),
   stage("i", "Advanced planning", [
@@ -256,12 +275,12 @@ export const curriculum = [
     [
       "Compare routes",
       "Choose the lower-cost feasible route",
-      "Requires alternative route execution",
+      ["shortcut","finishRoute"],
     ],
     [
       "Dependency recovery",
       "Replace an inaccessible prerequisite",
-      "Requires dynamic fixture changes",
+      ["survey","log","planks"],
     ],
     [
       "Multiple objectives",
@@ -281,7 +300,7 @@ export const curriculum = [
       "Collect a diamond using an iron pickaxe",
       ["diamond"],
     ],
-    ["Prepare Nether entry", "Complete and activate a portal", portal],
+    ["Prepare Nether entry", "Complete and activate a portal", ["approach","frame","light"]],
   ]),
   stage(
     "k",
@@ -289,16 +308,16 @@ export const curriculum = [
     [
       ["Nether navigation", "Reach a safe Nether waypoint", ["detour"]],
       ["Nether supplies", "Collect the requested Nether supplies", ["quartz"]],
-      ["Fortress", "Reach the target fortress", nether],
-      ["Portal return", "Return through the entry portal", nether],
+      ["Fortress", "Reach the target fortress", ["fortress"]],
+      ["Portal return", "Return through the entry portal", ["fortress","returnNether"]],
     ],
     "Nether",
   ),
   stage("l", "Stronghold and portal progression", [
     ["Prepare eyes", "Craft the required eyes", ["eyes"]],
-    ["Locate stronghold", "Locate a stronghold using eyes", portal],
-    ["Find portal room", "Reach the portal room", portal],
-    ["Activate portal", "Enter the End through an activated portal", portal],
+    ["Locate stronghold", "Locate a stronghold using eyes", ["castEye","stronghold"]],
+    ["Find portal room", "Reach the portal room", ["stronghold","room"]],
+    ["Activate portal", "Enter the End through an activated portal", ["room","insertEye","enterEnd"]],
   ]),
   stage(
     "m",
@@ -310,8 +329,8 @@ export const curriculum = [
         "Reach the marked destination in the End",
         ["detour"],
       ],
-      ["Dragon encounter", "Complete the controlled encounter", end],
-      ["Exit portal", "Verify End return through the exit portal", end],
+      ["Dragon encounter", "Complete the controlled encounter", ["island","dragon"]],
+      ["Exit portal", "Verify End return through the exit portal", ["island","exitEnd"]],
     ],
     "End",
   ),
@@ -324,12 +343,12 @@ export const curriculum = [
         "Gather wood, craft planks, mine iron, smelt and store it",
         ["log", "planks", "iron", "smelt", "storeIron"],
       ],
-      ["Nether expedition", "Complete a Nether round trip", nether],
-      ["End expedition", "Complete the End objectives and return", end],
+      ["Nether expedition", "Complete a Nether round trip", netherTrip],
+      ["End expedition", "Complete the End objectives and return", endTrip],
       [
         "Cross-dimension exam",
         "Complete the continuous progression route",
-        portal,
+        [...netherTrip,...endTrip],
       ],
     ],
     "Multiple",
@@ -539,6 +558,8 @@ export type Episode = {
   reason?: string;
 };
 export type EvaluationResult = {
+  timing?: import("./speedrun.js").TimedAttempt;
+  progress?: import("./simulation.js").GameReward[];
   lesson: string;
   composition: string;
   arbitration?: ReturnType<typeof summarise>;
@@ -551,7 +572,12 @@ export type EvaluationResult = {
   passed: boolean;
   regression: boolean;
 };
+export const speedGameLesson = "12.speedrun";
+export const fullGameLesson = "10.survival";
 export type CurriculumRun = {
+  fullGame?: boolean;
+  speedrun?: boolean;
+  speedBaseline?: number;
   matchedSeeds?: string[];
   fineTuneSelector?: boolean;
   version: number;

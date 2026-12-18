@@ -21,14 +21,26 @@ export type RotationTurn = {
   status: string;
   // Absent on a turn already in flight when upgrading the controller.
   baseMinutes?: number;
+  // Only new turns adapt mid-visit. Preserve the remaining time on older turns.
+  review?: string;
+  exam?: number;
+  retry?: { at: number; reason: string; count: number; step: number };
   allocation?: {
-    kind: "normal" | "behind" | "corrective" | "maintenance";
+    kind:
+      | "normal"
+      | "behind"
+      | "productive"
+      | "improving"
+      | "exam"
+      | "corrective"
+      | "maintenance";
     minutes: number;
     target?: string;
+    reason?: string;
   };
 };
 export type RotationCommand =
-  "start" | "pause" | "resume" | "next" | "stop" | "configure";
+  "start" | "pause" | "resume" | "next" | "stop" | "retry" | "configure";
 export type RotationStatus = {
   state:
     | "stopped"
@@ -43,5 +55,6 @@ export type RotationStatus = {
   current: RotationTurn[];
   next: RotationPhase[];
   saved: Partial<Record<RotationPhase, number>>;
+  suspended?: Partial<Record<RotationPhase, { reason: string; at: number }>>;
   error?: string;
 };

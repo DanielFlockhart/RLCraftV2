@@ -60,6 +60,11 @@ export function skillFixture(
     if (session.network.startsWith("3C")) {
       const lesson = step;
       const sample = session.mixed ? Math.floor(ordinal / size) : ordinal;
+      // The paired T11 scenario always has even seq. Balance both heights in
+      // both scenario positions without changing material, yaw or frozen seeds.
+      const pairedHeight = session.neatRevision===2 && !session.mixed && !frozen &&
+        !heldOut && session.step===10 && lesson===10 && session.rehearsal?.includes(9)
+          ? (Math.floor(trial.evolution/2)+seed)%2 : undefined;
       return miningFixture(
         session,
         lesson,
@@ -67,6 +72,7 @@ export function skillFixture(
         seq,
         frozen,
         seed + sample + (heldOut ? 7 : 0),
+        pairedHeight,
       );
     }
     if (session.network === "3A.1" || session.network === "3B.1") {

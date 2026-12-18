@@ -1,6 +1,7 @@
 import { playerExercise } from "../packages/core/src/player-lessons.js";
 import { motorStep } from "../packages/core/src/motor-lessons.js";
 import { travelStep } from "../packages/core/src/travel-lessons.js";
+import { miningExercise } from "../packages/core/src/skill-sampling.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -177,6 +178,7 @@ test("controller launches, transfers, verifies and promotes real generalist chec
               JSON.stringify({
                 episode: i + 1,
                 heldOut: true,
+                ...(network === "3C.1" ? { mining: {variant: miningExercise(spec.skill!.step, i, spec.seed)} } : {}),
                 ...(network === "3A.1"
                   ? {
                       motorSkills: {

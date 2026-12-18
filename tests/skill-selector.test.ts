@@ -461,6 +461,92 @@ test("the control API trains an export that TypeScript can run with a changing i
     );
     assert.deepEqual(await readSelector(agent, dir), model);
   }
+  // Exercise the controller-to-Python speed manifest with a sampled action.
+  const child = randomUUID(),
+    id = randomUUID(),
+    ms = 1800000;
+  const row = {
+    child,
+    agent: "alice",
+    episode: 1,
+    composition: agent.id,
+    lesson: "12.speedrun",
+    heldOut: false,
+    seed: 43,
+  };
+  const timed: CurriculumRun = {
+    ...batches.at(-1)!,
+    id,
+    speedrun: true,
+    fullGame: true,
+    speedBaseline: 0.5,
+    ticks: 100000,
+    status: "running",
+    selectorUpdate: undefined,
+    children: [child],
+    rollouts: [child],
+    queue: [row.lesson],
+    results: [
+      {
+        lesson: row.lesson,
+        composition: agent.id,
+        failures: {},
+        meanMs: ms,
+        trials: 1,
+        success: 100,
+        survival: 100,
+        score: 100,
+        passed: true,
+        regression: false,
+        timing: {
+          id: child,
+          generation: "speed",
+          startedAt: 1,
+          status: "completed",
+          speedrun: true,
+          splits: { "enter-end": 800, "kill-dragon": 900, credits: ms },
+        },
+      },
+    ],
+  };
+  batches.push(timed);
+  await mkdir(join(dir, child));
+  await writeFile(
+    join(dir, child, "decisions.jsonl"),
+    JSON.stringify({ ...row, ...rollout, tick: 0 }),
+  );
+  await writeFile(
+    join(dir, child, "curriculum.jsonl"),
+    JSON.stringify({ ...row, ms, steps: 1, success: true, survived: true }),
+  );
+  await writeFile(
+    join(dir, child, "survival.json"),
+    JSON.stringify({
+      child,
+      agent: agent.id,
+      steps: 10,
+      seed: 43,
+      deaths: 0,
+      generation: "speed",
+      ms,
+      endMs: 800,
+      dragonMs: 900,
+      creditsMs: ms,
+      success: true,
+    }),
+  );
+  const speed = await trainer.fineTune(id);
+  for (let i = 0; i < 400 && trainer.list()[0].status === "running"; i++)
+    await delay(150);
+  const result = trainer.list()[0];
+  assert.equal(result.status, "completed", result.error);
+  assert.equal(result.stage, "12");
+  assert.equal(result.meanReward, 2 / 3);
+  const candidate = JSON.parse(
+    await readFile(join(dir, "arbitration", speed.id, "model.json"), "utf8"),
+  );
+  assert.ok(probability(candidate) > original);
+  assert.deepEqual(await readSelector(agent, dir), model);
   assert.equal(
     routeSkill(model, sources, "log", { ...raw, food: 5 }, {}, normal, "3C.1")
       .selection?.selected,

@@ -200,7 +200,7 @@ export function createSimulationRuntime(
       )
         throw Error("Simulation requires a fresh survival world");
       const inputs = motorInputConfig();
-      if (tag.agent.random) {
+      if (tag.agent.random || tag.fullGame) {
         inputs.limits.blockRadius = 4;
         for (const id of [
           "self.inventory",
@@ -220,7 +220,7 @@ export function createSimulationRuntime(
         component: "evaluation",
         agents: 1,
         episodes: 1,
-        ticksPerEpisode: 100000,
+        ticksPerEpisode: tag.fullGame?.ticks ?? 100000,
         tickMs: 100,
         seed,
         inputs,

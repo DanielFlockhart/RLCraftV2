@@ -1,4 +1,5 @@
 import type {SelectorJob} from "../../../packages/core/src/skill-selector";
+import {diagnose,type Finding} from "../../../packages/core/src/diagnostics";
 import {trainingHistory} from "../lib/training-servers";
 import {secondaryPhase} from "../../../packages/core/src/training-rotation";
 import {networkPhase} from "../../../packages/core/src/phase3";
@@ -33,6 +34,8 @@ type History = ObservationHistory & {
   collectionStatus?: CollectionStatus;
   selectors?: SelectorJob[]|null;
   physicalScenarios?: boolean;
+  findings?:Finding[];
+  partialDiagnostics?:boolean;
   generalists?:SkillPlan[]|null;
   miningUnavailable?: boolean;
   primaryUnavailable?: boolean;
@@ -46,7 +49,7 @@ type History = ObservationHistory & {
   plans: Partial<Record<Skill, Plan[] | null>>;
 };
 
-function useTrainingHistory(online: boolean) {
+export function useTrainingHistory(online: boolean) {
   const [history, setHistory] = useState<History>({ plans: {} });
   useEffect(() => {
     if (!online) return;
@@ -79,7 +82,7 @@ function useTrainingHistory(online: boolean) {
         read<NonNullable<History["planning"]>>("planning"),
         read<CurriculumRun[]>("curriculum/runs"),
         read<SelectorJob[]>("arbitration/models"),
-        read<{skillScenarios?: boolean}>("arbitration/catalog"),
+        read<{skillScenarios?: boolean;diagnostics?:boolean}>("arbitration/catalog"),
         read<SpeedrunReport>("speedruns"),
         read<SkillPlan[]>("phase3/skills/full-runs"),
         miningPlans(),
@@ -87,15 +90,34 @@ function useTrainingHistory(online: boolean) {
         read<{jobs:NonNullable<ObservationHistory["datasets"]>}>("datasets"),
         ...fullRunSkills.map((id) => read<Plan[]>(id + "/full-runs")),
       ] as const);
+      const skills=trainingHistory(generalists,mining);
+      const reports=catalog?.diagnostics?await read<Finding[]>("curriculum/diagnostics"):null;
       if (signal.aborted) return;
+      const findings=[...(reports??diagnose(curriculum??[])),...diagnose([],skills??[])];
+      const seen=new Set<string>();
+      for(const j of [...(perception?.jobs??[])].sort((a,b)=>b.createdAt-a.createdAt)){
+        if(j.kind!=="model"||j.status!=="completed"||!j.stage||!/^2[a-g]$/.test(j.stage)||seen.has(j.stage))continue;
+        seen.add(j.stage);
+        if(j.qualification?.passed===false)findings.push({source:j.id,title:"Perception qualification",
+          target:"phase"+j.stage,evidence:"The latest completed model missed its qualification gate.",
+          action:"Review held-out metrics and add examples for weak classes before repeating qualification.",count:1});
+      }
+      for(const p of plans[3]??[]){
+        const step=p.stages[p.stageIndex];
+        if(!step||step.champion||step.continuous||!["paused","running"].includes(p.status)||(step.failedReviews??0)<2)continue;
+        findings.push({source:p.id,target:"phase3d",title:"Combat · "+step.session,
+          evidence:step.failedReviews+" failed reviews without a champion.",
+          action:"Review losses for this loadout and repeat the combat stage before advancing.",count:step.failedReviews!});
+      }
       setHistory((prev) => ({
-        ...prev,recordings,datasets:datasets?.jobs??null,
+        ...prev,findings:findings.sort((a,b)=>b.count-a.count),
+        partialDiagnostics:!reports||!generalists||mining===null||!perception||!plans[3],recordings,datasets:datasets?.jobs??null,
         goals:
           goals?.jobs
             .filter((job) => !job.stageId || isGoal(job.stageId))
             .sort((a, b) => b.createdAt - a.createdAt) ?? null,
         physicalScenarios:catalog?.skillScenarios===true,
-        selectors:selectors?.filter(m=>m.kind==="skill-selector")??null,planning,curriculum,speedruns,generalists: trainingHistory(generalists, mining),
+        selectors:selectors?.filter(m=>m.kind==="skill-selector")??null,planning,curriculum,speedruns,generalists:skills,
         miningUnavailable: mining === null || (mining === undefined && generalists === null),
         primaryUnavailable: generalists === null,
         collectionStatus: perception ? {collections:perception.collections,queue:perception.queue} : undefined,
@@ -164,31 +186,37 @@ export function useTrainingProgress(
 
   function progressFor(id: ComponentId): Progress {
     if (!online) return { status: "offline", detail: "No connection" };
+    if(id==="phase11"){
+      const items=history.findings;
+      return !items?{status:"loading",detail:"Checking reviews"}:{status:"ready",detail:items.length+" findings"+(history.partialDiagnostics?" · partial history":"")};
+    }
     if (id === "phase12") {
       const status = history.speedruns;
       if (!status) return status === null
         ? { status: "unavailable", detail: "History unavailable" }
         : { status: "loading", detail: "Checking full runs" };
-      const run = runs.find(r => r.spec.speedrun && active(r.status));
+      const batch = history.curriculum?.find(r=>r.speedrun);
+      if(batch?.status==="completed")return {status:"completed",detail:"Speed selector checkpoint saved"};
+      if(batch?.status==="running" || batch?.status==="paused")return {status:batch.status,detail:"Timed survival and selector update"};
       return {
-        status: run?.status ?? (status.ready && status.trainerAvailable ? "ready" : "unavailable"),
-        detail: run ? "Timed attempt" : !status.ready ? "Awaiting consistent wins" : status.trainerAvailable ? "Qualified" : "Awaiting full-game trainer",
+        status: (status.ready && status.trainerAvailable ? "ready" : "unavailable"),
+        detail: !status.ready ? "Awaiting consistent wins" : status.trainerAvailable ? "Qualified" : "Awaiting full-game trainer",
         metric: {label:"Verified wins", rate:status.wins/speedrunGate.window, value:status.wins+" / "+speedrunGate.window}
       };
     }
     if (id === "phase10" || id === "phase4r") {
       const physical = id === "phase4r";
-      const batch = history.curriculum?.find(r => r.fineTuneSelector && (r.mode==="Skill scenarios")===physical);
+      const batch = history.curriculum?.find(r => !r.speedrun && r.fineTuneSelector && (r.mode==="Skill scenarios")===physical);
       const model = history.selectors?.find(m => m.method === "reinforce" && m.runs?.includes(batch?.id??""));
       if(batch?.status==="completed" && model?.status==="completed")return {status:"completed",detail:"Selector updated · mean reward "+model.meanReward?.toFixed(2),
-        metric:{label:"Training completion",rate:model.successRate??0}};
+        metric:{label:"Training success rate",rate:model.successRate??0}};
       if (batch?.status === "running" || model?.status==="running") return {status:"running",detail:batch && batch.cursor >= batch.queue.length?"Updating selector":physical && batch ? "Scenario "+(batch.cursor+1)+" / "+batch.queue.length : "Collecting episode rewards"};
       if (batch) return {status:batch.status==="paused"?"paused":"unavailable",detail:"Selector training · "+(model?.status??batch.status)};
       if(physical && history.physicalScenarios === false) return {status:"unavailable",detail:skillScenarios.length+" scenarios · restart controller"};
       if(physical) return history.selectors?.some(m=>m.status==="completed"&&m.method!=="reinforce")
         ? {status:"ready",detail:skillScenarios.length+" Minecraft scenarios"}
-        : {status:"unavailable",detail:"Pre-train a selector in 7A"};
-      return {status:"ready",detail:"Required · update the Phase 7 selector with rewards"};
+        : {status:"unavailable",detail:"Train a selector in 7A"};
+      return {status:"ready",detail:"Saves a new selector checkpoint"};
     }
     if(id==="phase4b"){
       const list=history.selectors;

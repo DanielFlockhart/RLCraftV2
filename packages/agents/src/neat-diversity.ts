@@ -1,4 +1,5 @@
 import type { Genome, SpeciesLineage } from "./neat-learning.js";
+import type { ScoredTrial } from "./neat-selection.js";
 
 type Group = SpeciesLineage & { members: Genome[]; offspring: number };
 type Rates = { addNode: number; addConnection: number; addFeedback: number };
@@ -154,6 +155,7 @@ type Origin = {
   retest?: boolean;
 };
 type Point = Origin & {
+  trials?: ScoredTrial[];
   hidden: number;
   depth: number;
   feedback: number;
@@ -195,6 +197,9 @@ export function emptyDiversity(): Diversity {
   return { archive: [], history: [], origins: [], stale: 0 };
 }
 type Hooks = {
+  actionKey?: (genome:Genome)=>string;
+  rehearsal?: {joint:Genome[];current:Genome[]};
+  scores?: Map<number,ScoredTrial[]>;
   adaptiveCombat?: boolean;
   random: () => number;
   copy: (g: Genome) => Genome;
@@ -238,6 +243,7 @@ export function reproduce(
     return {
       ...(state.origins[i] ?? { kind: "seed", parents: [], structural: false }),
       species: groupOf.get(g)!.id,
+      ...(hooks.scores?.has(i) ? {trials:hooks.scores.get(i)} : {}),
       fitness: g.fitness,
       wins: g.wins,
       hidden,
@@ -249,7 +255,8 @@ export function reproduce(
         bucket(depth, [2, 5, 9, 15]),
     };
   });
-  const archive = new Map(state.archive.map((entry) => [entry.cell, entry]));
+  // Behaviour cells compete only on the current matched scored pair.
+  const archive = new Map(state.archive.filter(e=>!e.cell.startsWith("pair/")).map((entry) => [entry.cell, entry]));
   // Refresh the incumbent's score on the same scenarios as its challengers.
   let retested = 0;
   for (const [i, g] of pop.entries()) {
@@ -266,6 +273,11 @@ export function reproduce(
       prior = archive.get(cell);
     if (!prior || compare(g, prior.genome) < 0)
       archive.set(cell, { cell, ...current(g), genome: g });
+  }
+  if(hooks.rehearsal) for(const g of hooks.rehearsal.joint) {
+    const trials=points[slotOf.get(g)!].trials!;
+    const cell="pair/"+Number(trials.find(t=>t.current)!.won)+Number(trials.find(t=>!t.current)!.won);
+    if(!archive.has(cell)) archive.set(cell,{cell,...current(g),genome:g});
   }
   state.archive = [...archive.values()];
   const record = state.record;
@@ -343,17 +355,37 @@ export function reproduce(
   // Select the highest ranked distinct retained policies after niche protection.
   const slots = new Map(next.map((g, i) => [identity(g), i]));
   state.finalistSlots = [0];
-  for (const g of ranks) {
-    if (state.finalistSlots.length >= Math.min(3, size)) break;
-    const key = hashes.get(g)!;
-    let slot = slots.get(key);
-    if (slot === undefined && active.has(groupOf.get(g)!) && keep(g, "elite")) {
-      slot = next.length - 1;
-      slots.set(key, slot);
+  const keys=new Set([hooks.actionKey?.(elite) ?? hashes.get(elite)!]);
+  const nichesSeen=new Set([hooks.behavior?.(slotOf.get(elite)!)]);
+  function nominate(order:Genome[], distinctBehavior=false) {
+    for(const g of order) {
+      if(state.finalistSlots!.length>=Math.min(3,size)) return;
+      const signature=hooks.behavior?.(slotOf.get(g)!);
+      if(distinctBehavior && nichesSeen.has(signature))continue;
+      const key=hashes.get(g)!;
+      const actionKey=hooks.actionKey?.(g)??key;
+      if(keys.has(actionKey))continue;
+      let slot=slots.get(key);
+      if(slot===undefined && active.has(groupOf.get(g)!) && keep(g,"elite")) {
+        slot=next.length-1;
+        slots.set(key,slot);
+      }
+      if(slot===undefined)continue;
+      state.finalistSlots!.push(slot);
+      keys.add(actionKey);
+      nichesSeen.add(signature);
+      return;
     }
-    if (slot !== undefined && !state.finalistSlots.includes(slot))
-      state.finalistSlots.push(slot);
   }
+  if(hooks.rehearsal) {
+    nominate(hooks.rehearsal.joint);
+    nominate(hooks.rehearsal.current);
+  } else if(hooks.actionKey) {
+    nominate(ranks);
+    nominate(ranks.filter(g=>g.wins===elite.wins),true);
+  }
+  nominate(ranks);
+  nominate(ranks);
   const cells = state.archive;
   // Cycle even expired cells through actual trials. An identical elite already
   // in the population can double as the retest without occupying a second slot.

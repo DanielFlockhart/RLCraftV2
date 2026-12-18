@@ -1,6 +1,7 @@
 """Train and inspect Phase 2 encoders from recorded policy observations."""
 import argparse
 import json
+import os
 import time
 from pathlib import Path
 
@@ -473,7 +474,7 @@ def compare_baseline(model, train_rows, test_rows):
             "training_support": dict(zip(model.extra, extra_support.int().tolist()))}
 
 
-def train(root, output, stage, epochs, parents=(), freeze=False, width=32, window=3):
+def train(root, output, stage, epochs, parents=(), freeze=False, width=32, window=3, *, workers=0):
     torch.manual_seed(42)
     metadata = json.loads((root / "dataset.json").read_text())
     version = metadata.get("version", 1)
@@ -499,7 +500,7 @@ def train(root, output, stage, epochs, parents=(), freeze=False, width=32, windo
         previous = output / "training-state.pt"
         if not previous.exists() or json.loads((output / "config.json").read_text()).get("semantic_detail"):
             model.head = SemanticHead(metadata["rgb_width"], len(model.classes))
-    loaders = {split: observation_loader(root, split, stage, window)
+    loaders = {split: observation_loader(root, split, stage, window, workers=workers)
                for split in ("train", "validation", "test")}
     for parent in parents:
         saved = json.loads((parent / "config.json").read_text())
@@ -658,10 +659,11 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("options", type=json.loads)
     args = parser.parse_args()
-    torch.set_num_threads(2)
     output, options = args.output, args.options
     if options.get("manifest"):
         options = json.loads((output.parent/"sources.json").read_text())
+    training = not options.get("predict") and "sources" not in options
+    torch.set_num_threads(int(os.getenv("PERCEPTION_THREADS", "4")) if training else 2)
     if options.get("predict"):
         import sys
         print(json.dumps(predict(output, json.load(sys.stdin)), allow_nan=False))
@@ -673,8 +675,11 @@ if __name__ == "__main__":
     else:
         def job(key):
             return output.parent.parent / key / "output"
+        workers = int(os.getenv("PERCEPTION_WORKERS", "1"))
+        print(json.dumps({"event": "perception_runtime", "threads": torch.get_num_threads(), "workers": workers}))
         train(job(options["datasetId"]), output, options["stage"], options["epochs"],
-              [job(key) for key in options["parents"]], options["freeze"], options.get("width",32),options.get("window",3))
+              [job(key) for key in options["parents"]], options["freeze"], options.get("width",32),options.get("window",3),
+              workers=workers)
         if (options["stage"] == "2d" and options.get("width",32) == 32 and
                 not options["freeze"] and len(options["parents"]) == 5):
             dataset = job(options["datasetId"])

@@ -3,7 +3,7 @@ import { trainingStages, type TrainingStageId } from "./training-stages";
 
 type MemoryId = Extract<MemoryStage, `phase${5 | 6}${string}`>;
 type Flow = {
-  mode: "Automatic" | "Optional model" | "Shared model";
+  mode: "Goal model" | "Automatic" | "Optional model" | "Shared model";
   inputs: string;
   outputs: string;
   evaluation: string;
@@ -59,8 +59,8 @@ const flows: Record<MemoryId, Flow> = {
     outputs: "Up to four nearby exploration targets ranked by score.",
     evaluation:
       "Compare the selected boundary with safer unexplored alternatives.",
-    uses: [],
-    note: "The map displays these scores. Random survival simulation can use the top frontier when a step lacks a target. The live planner does not use this ranking to drive exploration.",
+    uses: [{ result: "Exploration targets", targets: ["phase8d"] }],
+    note: "The optional skill preview can approach a low-risk frontier when no source is known. Each movement is followed by a new observation.",
   },
   phase5e: {
     mode: "Automatic",
@@ -156,8 +156,110 @@ const flows: Record<MemoryId, Flow> = {
   },
 };
 
+const planning: Partial<Record<TrainingStageId, Flow>> = {};
+function connect(
+  id: TrainingStageId,
+  mode: Flow["mode"],
+  result: string,
+  targets: TrainingStageId[],
+  note: string,
+) {
+  const stage = trainingStages.find((s) => s.id === id)!;
+  planning[id] = {
+    mode,
+    inputs: stage.inputs,
+    outputs: stage.outputs,
+    evaluation: stage.evaluation,
+    uses: [{ result, targets }],
+    note,
+  };
+}
+for (const id of [
+  "phase1a",
+  "phase1c",
+  "phase1d",
+  "phase1e",
+  "phase1f",
+] as const)
+  connect(
+    id,
+    "Goal model",
+    "Goal scores",
+    ["phase8c", "phase4b"],
+    "Choose one Phase 2 model. The planner compares its recommendation with each proposed action. Skill selection can use the goal probabilities.",
+  );
+for (const [id, label] of [
+  ["phase7a", "State changes"],
+  ["phase7b", "Feasibility"],
+  ["phase7c", "Duration"],
+  ["phase7d", "Risk"],
+  ["phase7e", "Progress"],
+] as const)
+  connect(
+    id,
+    "Optional model",
+    label,
+    ["phase7f", "phase8c"],
+    "Forecasts use previous verified attempts when a shared checkpoint or a trained output is unavailable.",
+  );
+connect(
+  "phase7f",
+  "Automatic",
+  "Simulated outcomes",
+  ["phase8c"],
+  "Roll forward up to five supported steps. Risk, uncertainty and missing prerequisites can stop the simulation early.",
+);
+connect(
+  "phase8a",
+  "Automatic",
+  "Requirements",
+  ["phase8b"],
+  "Expand the requested quantity into resources, tools and workstations.",
+);
+connect(
+  "phase8b",
+  "Automatic",
+  "Candidate steps",
+  outcomes,
+  "Compare up to eight alternatives. Each proposed step receives a forecast.",
+);
+connect(
+  "phase8c",
+  "Automatic",
+  "Ranked steps",
+  ["phase4b", "phase8d"],
+  "Rank executable plans first. An optional selector can choose between supported first steps.",
+);
+connect(
+  "phase8d",
+  "Automatic",
+  "Observed results",
+  ["phase6b", "phase8e", "phase8g"],
+  "Only an explicitly started preview can dispatch actions. Recheck the outcome before recording progress.",
+);
+connect(
+  "phase8e",
+  "Automatic",
+  "Revised constraints",
+  ["phase8b"],
+  "Retry eligible targets and stop for fresh observations after an uncertain outcome.",
+);
+connect(
+  "phase8f",
+  "Shared model",
+  "Learned utility",
+  ["phase8c"],
+  "A trained utility head can adjust the deterministic score when labelled examples are available.",
+);
+connect(
+  "phase8g",
+  "Automatic",
+  "Next milestone",
+  ["phase8a"],
+  "Use observed milestone evidence to skip completed objectives. Some milestones still require unsupported actions.",
+);
 export function memoryFlow(id: TrainingStageId): Flow | undefined {
-  return Object.hasOwn(flows, id) ? flows[id as MemoryId] : undefined;
+  return Object.hasOwn(flows, id) ? flows[id as MemoryId] : planning[id];
 }
 
 export function memorySources(id: TrainingStageId) {

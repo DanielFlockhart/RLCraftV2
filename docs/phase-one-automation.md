@@ -46,6 +46,12 @@ The evaluator reads the two local training databases in read-only mode. It copie
 
 Datasets shows progress under **Gameplay qualification**. Each lesson runs 40 baseline trials followed by 40 candidate trials. Local records, copies and the server are under `phase-one/evaluations/<id>`. Use `--resume <evaluation-uuid>` after a failed comparison to recheck the saved hashes, keep completed lesson pairs and rerun incomplete lessons from the start. A new evaluation without that flag starts a fresh matched set. Trials from different compositions are never merged.
 
+## Perception training performance
+
+The perception queue uses four PyTorch CPU threads and one separate process to prepare recorded observation batches. Each loader worker opens its own read-only connection to the frame database and prefetches up to two batches. The trainer keeps the original batch size, shuffle order and temporal windows. The first batch of each pass includes worker startup time.
+
+Set `PERCEPTION_THREADS` and `PERCEPTION_WORKERS` in the controller's environment or project `.env` before starting the controller. Use `2` and `0` respectively to restore the previous CPU and loading behaviour. The job log records the settings in `perception_runtime`. Changes take effect when a new training process starts. Let the current epoch finish to avoid repeating its unsaved work.
+
 ## Pause and recovery
 
 **Pause after scene** affects only collection. **Pause training** affects the perception queue. 1G and player skill training have separate controls. Resume through the same page. An unfinished scene can be re-recorded. Inventory generation resumes at committed batches, and encoder training restores weights, optimiser, RNG and history from the last saved epoch. Interrupted dataset imports restart from the published world journals. A partially completed paired benchmark can rerun from its start.

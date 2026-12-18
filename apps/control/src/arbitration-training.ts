@@ -133,9 +133,11 @@ export function training(
       kind: neural ? "skill-selector" : undefined,
       method: rl ? "reinforce" : neural ? "supervised" : undefined,
       stage: batch
-        ? batch.mode === "Skill scenarios"
-          ? "7B"
-          : "10"
+        ? batch.speedrun
+          ? "12"
+          : batch.mode === "Skill scenarios"
+            ? "7B"
+            : "10"
         : undefined,
       parent: parent?.id,
       parentHash: parent?.hash,
@@ -160,6 +162,23 @@ export function training(
                 episodes: batch.trials * batch.agents,
                 lessons: batch.queue,
                 stage: job.stage,
+                ...(batch.speedrun
+                  ? {
+                      speedBaseline: batch.speedBaseline,
+                      timingsByChild: Object.fromEntries(
+                        children!.map((id, i) => [id, batch.results[i].timing]),
+                      ),
+                    }
+                  : batch.fullGame
+                    ? {
+                        progressByChild: Object.fromEntries(
+                          children!.map((id, i) => [
+                            id,
+                            batch.results[i].progress,
+                          ]),
+                        ),
+                      }
+                    : {}),
               }
             : neural
               ? selectorCurriculum()
@@ -204,7 +223,8 @@ export function training(
           if (neural) validateSelector(model);
           if (
             rl &&
-            (model.parent !== parent?.id ||
+            (model.stage !== job.stage ||
+              model.parent !== parent?.id ||
               model.parentHash !== parent?.hash ||
               !Number.isFinite(model.meanReward) ||
               model.episodes !==

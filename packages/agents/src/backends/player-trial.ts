@@ -8,6 +8,7 @@ import type {
   SkillFeedback,
 } from "../../../core/src/phase3.js";
 import { arenaCellOrigin } from "../../../core/src/arenas.js";
+import { OperationRetry } from "./operation-retry.js";
 import { objectiveKinds } from "../skill-policy.js";
 
 const vector = (p: ArenaPoint) => new Vec3(p.x, p.y, p.z);
@@ -51,7 +52,18 @@ export async function playerTrial(
   let attempted = false,
     verified = false,
     touchedWater = false,
-    reversed = false;
+    turned = false,
+    lost = false,
+    reacquired = false;
+  let lureStart: Vec3 | undefined;
+  let selectedAnimal: Entity | undefined;
+  let reverseDistance = 0,
+    settled = 0;
+  let lastLaunchCheck = "no launch request";
+  const revised=f.session.neatRevision===2;
+  const retry=new OperationRetry();
+  const stats=retry.stats;
+  let holdLaunchUntil=0;
   let sight: Vec3 | undefined,
     boat: Entity | undefined,
     confirmed: Vec3 | undefined;
@@ -84,7 +96,30 @@ export async function playerTrial(
       data.readDoubleBE(12),
       data.readDoubleBE(20),
     );
-    if (!inside(next)) return;
+    if (!inside(next) || !boat || boat.id !== vehicle()?.id) return;
+    const goal = current();
+    if (goal.kind === "sail" && confirmed) {
+      const d = next.minus(confirmed);
+      const distance = flat(next, confirmed);
+      if (goal.reverse && speed < 0) {
+        const backwards =
+          d.x * Math.sin(b.entity.yaw) + d.z * Math.cos(b.entity.yaw);
+        reverseDistance += Math.max(
+          0,
+          Math.min(
+            backwards,
+            flat(confirmed, pos(goal.at).offset(0.5, 0, 0.5)) -
+              flat(next, pos(goal.at).offset(0.5, 0, 0.5)),
+          ),
+        );
+      }
+      settled =
+        goal.stop &&
+        distance < 0.025 &&
+        flat(next, pos(goal.at).offset(0.5, 0, 0.5)) < 1.15
+          ? settled + 1
+          : 0;
+    }
     confirmed = next;
     // Mineflayer suspends ordinary player physics while mounted.
     b.entity.position.update(next);
@@ -116,6 +151,11 @@ export async function playerTrial(
       ),
       food: b.food,
       health: b.health,
+      wear:
+        g.kind === "shear"
+          ? (b.inventory.items().find((t) => t.name === "shears")
+              ?.durabilityUsed ?? 0)
+          : 0,
     };
   }
   let start = snapshot();
@@ -133,6 +173,17 @@ export async function playerTrial(
         (e) => e.name === "item" && wool(e.getDroppedItem()?.name ?? ""),
       );
       if (drop) return drop;
+    }
+    if (g.animalStart && g.animal) {
+      // Bind once to the animal at the requested start, never the nearest decoy.
+      selectedAnimal ??= Object.values(b.entities ?? {})
+        .filter((e) => e.name === g.animal && inside(e.position))
+        .sort(
+          (a, b) =>
+            flat(a.position, center(pos(g.animalStart!))) -
+            flat(b.position, center(pos(g.animalStart!))),
+        )[0];
+      return selectedAnimal;
     }
     if (g.animal)
       return nearest(
@@ -192,9 +243,22 @@ export async function playerTrial(
         ? false
         : !!at && b.canSeeBlock(at);
     if (ep && visible) sight = ep;
+    if(revised) {
+      if(visible)stats.firstSight??=actionCount;
+      if(reacquired)stats.reacquired??=actionCount;
+      if(!!e && visible)stats.entitySight??=actionCount;
+      if(submerged) {
+        stats.minOxygen=Math.min(Number(stats.minOxygen??20),b.oxygenLevel??20);
+        stats.lastSubmerged=actionCount;
+      }
+    }
+    if (g.reacquire && turned) {
+      if (!visible) lost = true;
+      else if (lost) reacquired = true;
+    }
     const lead = kind === "lead" && !!e && flat(e.position, player) < 5;
     const target =
-      kind === "pickup"
+      kind === "pickup" || g.hidden
         ? (sight ?? eyes)
         : kind === "walk" || kind === "sail" || lead
           ? navigate(q)
@@ -211,7 +275,12 @@ export async function playerTrial(
         : kind === "pickup"
           ? false
           : (b.blockAtCursor(4.5)?.position.equals(ref) ?? false);
-    const held = !!g.item && b.heldItem?.name === g.item;
+    const held =
+      !!g.item &&
+      b.heldItem?.name === g.item &&
+      (kind !== "equip" ||
+        task.branch !== "3E.1" ||
+        !b.heldItem.durabilityUsed);
     const inventory = count(g.item),
       now = snapshot(),
       gain = now.out - start.out;
@@ -223,6 +292,23 @@ export async function playerTrial(
       water(player.floored()) || water(player.offset(0, -0.1, 0).floored());
     if (wet) touchedWater = true;
     if (g.safe && b.health < start.health) failure = "DAMAGE";
+    if (
+      g.minHeight !== undefined &&
+      (task.branch === "3F.2" ||
+        (task.branch === "3I.1" && task.lesson === 20)) &&
+      player.y < origin.y + g.minHeight - 0.25
+    )
+      failure = "FELL";
+    if (kind === "launch" && !boat && !error)
+      lastLaunchCheck = !water(q)
+        ? "no water"
+        : !held
+          ? "not held"
+          : !aligned
+            ? "not aligned"
+            : eyes.distanceTo(target) >= 4.5
+              ? "out of range"
+              : "ready";
     if (b.health <= 0) failure = "AGENT_DIED";
     let pass = false,
       partial = 0;
@@ -266,20 +352,32 @@ export async function playerTrial(
         break;
       }
       case "fill":
-        pass = attempted && gain > 0 && !water(q) && delta < 0;
+        pass =
+          attempted &&
+          gain === 1 &&
+          delta === -1 &&
+          (!water(q) || Number(at?.getProperties().level) > 0);
         break;
       case "pour":
         pass =
-          attempted && gain > 0 && water(q) && (!g.flow || water(pos(g.flow)));
+          attempted &&
+          gain === 1 &&
+          delta === -1 &&
+          water(q) &&
+          Number(at?.getProperties().level) === 0 &&
+          (!g.flow || water(pos(g.flow)));
         break;
       case "walk":
         pass =
           !mounted &&
           flat(player, target) < 0.92 &&
-          Math.abs(target.y - player.y) < 1.15 &&
-          (g.water && !g.safe
-            ? wet || b.entity.onGround
-            : b.entity.onGround && !submerged) &&
+          Math.abs(target.y - player.y) <
+            (g.minHeight !== undefined ? 0.4 : 1.15) &&
+          (g.submerged
+            ? submerged && water(eyes.floored())
+            : g.water && !g.safe
+              ? wet || b.entity.onGround
+              : b.entity.onGround && !submerged) &&
           (!g.water || touchedWater);
         break;
       case "pickup": {
@@ -287,7 +385,14 @@ export async function playerTrial(
           .slice(0, step + 1)
           .filter((o) => o.item === g.item)
           .reduce((n, o) => n + o.count, 0);
-        pass = inventory - (initialItems.get(g.item) ?? 0) >= need;
+        const gained = inventory - (initialItems.get(g.item) ?? 0);
+        if (g.exact && gained > need) failure = "EXCESS_PICKUP";
+        if (g.ordered && start.item > (initialItems.get(g.item) ?? 0))
+          failure = "OUT_OF_ORDER";
+        pass =
+          gained >= need &&
+          (!g.ordered || delta >= g.count) &&
+          (!g.reacquire || reacquired);
         partial = sight ? 0.25 : 0;
         break;
       }
@@ -296,15 +401,23 @@ export async function playerTrial(
           focus = aligned && visible ? focus + 1 : 0;
           observed = actionCount;
         }
-        pass = focus >= g.count;
+        pass = focus >= g.count && (!g.reacquire || reacquired);
         break;
       case "feed":
         pass = !!interacted && delta === -1;
         break;
       case "lead":
+        if (e && held) lureStart ??= e.position.clone();
         pass =
           !!e &&
           held &&
+          !!lureStart &&
+          flat(e.position, lureStart) >= 3 &&
+          (!g.separate ||
+            !nearest(
+              (other) =>
+                other.name === "sheep" && flat(other.position, e.position) < 3,
+            )) &&
           flat(e.position, navigate(q)) < 2.2 &&
           flat(player, navigate(q)) < 2;
         break;
@@ -312,7 +425,7 @@ export async function playerTrial(
         pass = !!interacted && gain > 0 && delta < 0;
         break;
       case "shear":
-        pass = !!interacted && gain > 0;
+        pass = !!interacted && gain > 0 && now.wear > start.wear;
         break;
       case "launch":
         pass = !!boat?.isValid && inside(boat.position) && delta === -1;
@@ -328,18 +441,30 @@ export async function playerTrial(
           mounted &&
           !!confirmed &&
           flat(confirmed, target) < 1.15 &&
-          (!g.stop || Math.abs(speed) < 0.025) &&
-          (!g.reverse || reversed);
+          (!g.stop || (Math.abs(speed) < 0.025 && settled >= 2)) &&
+          (!g.reverse || reverseDistance >= 1);
         break;
     }
+    if (pass && step === goals.length - 1 && task.branch === "3F.2") {
+      pass = goals.every(
+        (o) => o.kind !== "place" || b.blockAt(pos(o.at))?.name === o.item,
+      );
+    }
     if (pass && step < goals.length && !failure) {
+      if(revised) {
+        stats.lastProgress=actionCount;
+        stats["confirmed_"+kind]=actionCount;
+      }
       if (interacted && (kind === "shear" || kind === "feed"))
         seenAnimals.add(interacted.id);
       evidence.push(
         [kind, g.item || g.animal, g.count].filter(Boolean).join(" "),
       );
       step++;
-      attempted = verified = touchedWater = reversed = false;
+      attempted = verified = touchedWater = turned = lost = reacquired = false;
+      selectedAnimal = undefined;
+      lureStart = undefined;
+      reverseDistance = settled = 0;
       interacted = sight = undefined;
       focus = 0;
       if (step < goals.length) {
@@ -358,6 +483,23 @@ export async function playerTrial(
         b.blockAt(ahead.offset(0, h, 0))?.name ?? "",
       ),
     );
+    const clearance=revised && task.branch==="3I.1" ? [-1,0,1].map(side=>{
+      const yaw=b.entity.yaw-side*Math.PI/4;
+      for(let n=1;n<=3;n++) {
+        const at=player.offset(-Math.sin(yaw)*n,0,-Math.cos(yaw)*n);
+        if([0,1].some(h=>b.blockAt(at.offset(0,h,0).floored())?.boundingBox!=="empty"))return (n-1)/3;
+      }
+      return 1;
+    }):undefined;
+    if(revised) {
+      if(aligned)stats.firstAligned??=actionCount;
+      if(eyes.distanceTo(target)<4.5)stats.firstInRange??=actionCount;
+      if(held)stats.firstHeld??=actionCount;
+      if(clearance)stats.bestClearance=Math.max(Number(stats.bestClearance??0),...clearance);
+      if(kind==="launch")stats.launchStatus=lastLaunchCheck;
+      if(g.animal)stats.animalStatus=!e?"search":e.name!==g.animal?"wrong species":
+        !visible?"obstructed":!held?"item":!aligned?"aim":!interacted?"interaction":"inventory";
+    }
     const inputs = [
       ...objectiveKinds.map((k) => +(kind === k)),
       Math.min(1, g.count / 64),
@@ -384,8 +526,12 @@ export async function playerTrial(
       player: {
         inputs,
         objective: step,
+        ...(revised ? {diagnostics:{...stats},clearance} : {}),
         kind,
-        evidence: [...evidence],
+        evidence:
+          kind === "launch" && !done
+            ? [...evidence, lastLaunchCheck]
+            : [...evidence],
         failure,
       },
       target,
@@ -422,7 +568,6 @@ export async function playerTrial(
       speed = 0;
       return;
     }
-    if (speed < 0) reversed = true;
     // The server reports accepted vehicle positions through ViewerGuard.
     b._client.write("steer_boat", {
       leftPaddle: !!thrust || !!c.right,
@@ -442,8 +587,15 @@ export async function playerTrial(
       if (failure || step >= goals.length) return;
       error = undefined;
       actionCount++;
+      if (current().reacquire && sight && !turned) {
+        await b.look(b.entity.yaw + Math.PI, 0, true);
+        turned = true;
+        focus = 0;
+        return;
+      }
       await apply(
-        furnace ? {} : { controls: vehicle() ? {} : a.controls, look: a.look },
+        furnace || (revised && actionCount<=holdLaunchUntil) ? {} :
+          { controls: vehicle() ? {} : a.controls, look: a.look },
       );
       if (vehicle()) await steer(a);
       const prior = step,
@@ -461,6 +613,12 @@ export async function playerTrial(
         q = pos(g.at),
         block = b.blockAt(q),
         e = entity();
+      let request=false;
+      const permit=(context:string)=>{
+        request=revised;
+        return !revised || retry.allow(actionCount,op,b.entity.position,
+          [step,context,b.heldItem?.name,b.heldItem?.count,block?.name].join(":"));
+      };
       try {
         if (
           op === "equip" &&
@@ -476,7 +634,15 @@ export async function playerTrial(
             "feed",
           ].includes(g.kind)
         ) {
-          const item = b.inventory.items().find((t) => t.name === g.item);
+          const item = b.inventory
+            .items()
+            .find(
+              (t) =>
+                t.name === g.item &&
+                (g.kind !== "equip" ||
+                  task.branch !== "3E.1" ||
+                  !t.durabilityUsed),
+            );
           // In equipment exercises the policy must choose the requested hotbar slot.
           if (
             g.kind === "equip" &&
@@ -492,7 +658,12 @@ export async function playerTrial(
               a.hotbarSlot > 8
             )
               return;
-            b.setQuickBarSlot(a.hotbarSlot);
+            if(revised) {
+              stats.firstSlot??=a.hotbarSlot;
+              stats.firstSlotCorrect??=Number(a.hotbarSlot===item.slot-36);
+              if(a.hotbarSlot!==b.quickBarSlot)stats.switches=Number(stats.switches??0)+1;
+            }
+            if(!revised || a.hotbarSlot!==b.quickBarSlot) b.setQuickBarSlot(a.hotbarSlot);
           } else if (item && !s.held) await b.equip(item, "hand");
           if (g.kind === "equip") attempted = true;
           return;
@@ -510,6 +681,7 @@ export async function playerTrial(
             const table = g.table ? block : null;
             const recipe = b.recipesFor(itemId(g.item), null, 1, table)[0];
             if (recipe) {
+              if(revised) stats.firstRecipe??=actionCount;
               await b.craft(recipe, 1, table ?? undefined);
               attempted = true;
             }
@@ -525,7 +697,15 @@ export async function playerTrial(
               support &&
               block?.name === "air"
             ) {
+              if(revised) {
+                stats.face=face.toString();
+                stats.support=support.name;
+                stats.range=b.entity.position.distanceTo(q);
+                stats.overlap=Number(flat(b.entity.position,center(q))<.8 && Math.abs(b.entity.position.y-q.y)<1.8);
+              }
+              if(!permit([support.name,face.toString(),stats.overlap].join(":")))break;
               await b.placeBlock(support, face);
+              if(revised)retry.accepted();
               attempted = true;
             }
             break;
@@ -599,6 +779,7 @@ export async function playerTrial(
           }
           case "consume":
             if (op === "consume" && s.held && s.hungry) {
+              if(revised)stats.firstConsume??=actionCount;
               await b.consume();
               attempted = true;
             }
@@ -641,6 +822,7 @@ export async function playerTrial(
               e?.name === g.animal &&
               e
             ) {
+              if(revised)stats.firstInteraction??=actionCount;
               await b.activateEntity(e);
               interacted = e;
               await b.waitForTicks(2);
@@ -654,8 +836,21 @@ export async function playerTrial(
               s.inRange &&
               s.held &&
               block
-            )
+            ) {
+              if(revised && (boat?.isValid || actionCount<=holdLaunchUntil))break;
+              if(!permit(q.toString()))break;
+              if(revised) {
+                await apply({});
+                holdLaunchUntil=actionCount+2;
+              }
+              lastLaunchCheck = "awaiting boat entity";
               boat = await b.placeEntity(block, new Vec3(0, 1, 0));
+              if(revised) {
+                stats.boatSpawn=actionCount;
+                retry.accepted();
+              }
+              lastLaunchCheck = "awaiting inventory debit";
+            }
             break;
           case "mount":
             if (op === "mount" && boat && s.inRange && !s.mounted) {
@@ -674,6 +869,7 @@ export async function playerTrial(
         }
       } catch (cause) {
         error = String(cause).slice(0, 160);
+        if(request)retry.failed(actionCount,error);
       }
     },
     async close() {

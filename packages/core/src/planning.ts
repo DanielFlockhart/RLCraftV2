@@ -133,7 +133,23 @@ export type SpatialMap = {
   dimension?: string;
   frontiers: (Point & { score: number })[];
 };
+export type ActionContext = {
+  item: string;
+  objective: string;
+  skill: string;
+  quantity: number;
+  tool?: string;
+  workstation?: string;
+  stationReady: boolean;
+  needs: Record<string, number>;
+  inventory: Record<string, number>;
+};
 export type Experience = {
+  context?: ActionContext;
+  goalLabel?: string;
+  observedAt?: number;
+  goalInput?: Record<string, unknown>;
+  memoryInput?: { model: string; features: number[] };
   id: string;
   at: number;
   world: string;
@@ -190,6 +206,7 @@ export type PlanStep = {
   blocked?: string;
   prediction: OutcomePrediction;
   waypoints?: Point[];
+  station?: string;
 };
 export type Plan = {
   id: string;
@@ -199,6 +216,8 @@ export type Plan = {
   explanation: string;
   status: "ready" | "partial" | "blocked" | "completed";
   simulation: {
+    health?: number;
+    food?: number;
     inventoryDelta: Record<string, number>;
     duration: number;
     success: number;
@@ -254,6 +273,13 @@ export type AgentMemory = {
   retries: number;
   goalModel?: string;
   recommendation?: string;
+  goalEstimate?: { feasibility: number; progress: number };
+  previewMode?: "mining" | "skills";
+  operation?: string;
+  selector?: string;
+  goalScores?: Record<string, number>;
+  transferred?: number;
+  pilotSteps?: number;
   model?: string;
   embedding?: number[];
   learned?: Record<string, OutcomePrediction>;

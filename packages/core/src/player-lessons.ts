@@ -9,7 +9,7 @@ export const courses = {
     "Workstations|Craft bowls at a table|Approach a distant table|Find a table behind a screen|Turn to a side table|Craft a furnace|Craft a chest|Craft a barrel",
     "Equipment|Wooden pickaxe|Stone pickaxe|Iron pickaxe|Stone axe|Iron shovel|Bucket|Shears",
     "Supplies|Bake bread|Build ladders|Craft a boat|Build a campfire|Make fences|Make a gate|Glass bottles",
-    "Resource management|Use the last two planks|Keep spare planks|Use charcoal for torches|Find ingredients among clutter|Make eight sticks|Make two furnaces|Choose a chest over a table",
+    "Resource management|Use the last two planks|Keep spare planks|Use charcoal for torches|Find ingredients among clutter|Make eight sticks|Make two furnaces|Craft a requested chest from eight planks",
     "Production chains|Logs to pickaxe|Craft and place a table then make bowls|Replace a worn axe|Logs to storage|Wheat to hay and back to bread|Logs to boat and torches|Make a bucket and a tool",
   ],
   "3F": [
@@ -32,7 +32,7 @@ export const courses = {
     "Consumption|Eat an apple|Eat two portions|Select bread|Switch after a bite|Leave a partial stack|Eat at near-full hunger|Recover deep hunger",
     "Block interaction|Open a door|Open a gate|Raise a trapdoor|Power a lever|Press a button|Open a crafting table|Open storage",
     "Context|Choose the right gate|Reach a screened control|Open then close|Power switches in order|Reach a distant button|Approach from the side|Operate a gate and switch",
-    "Water sources|Scoop nearby water|Reach a distant pool|Shallow basin|Elevated source|Ignore flowing water|Confined pool|Equip the empty bucket",
+    "Water sources|Scoop nearby water|Reach a distant pool|Shallow basin|Elevated source|Pour a decoy flow then scoop the separate source|Confined pool|Equip the empty bucket",
     "Water placement|Ground water|Fill a trench|Raised basin|Channel a flow|Extinguish fire|Cover magma|Descend via water",
     "Water sequences|Relocate a source|Recover poured water|Refill at another pool|Drain two pools|Cross a channel and collect|Extinguish and recover|Collect, relocate and recover",
   ],

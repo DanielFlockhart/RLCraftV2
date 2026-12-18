@@ -207,3 +207,45 @@ test("parking a partial population, switching phases and resuming reproduces uni
     learner.checkpoint().resumeState,
   );
 });
+
+test("combat can rotate after a failed launch with no committed episode, but a damaged journal still blocks the switch", async (t) => {
+  await using tmp = await mkdtempDisposable(
+    join(tmpdir(), "rotation-failure-"),
+  );
+  const store = new Store(":memory:");
+  t.after(() => store.close());
+  const artifacts = join(tmp.path, "runs");
+  const slot = createSlot({
+    store,
+    artifacts,
+    data: tmp.path,
+    maxAgents: 32,
+    scheduler: { hasMinecraftWorkers: () => false } as unknown as Scheduler,
+    drain: async () => {},
+    booting: () => false,
+    accepts: () => true,
+  });
+  await slot.sync("hold");
+  await slot.sync("3D");
+  const plan = store.combatFullRuns()[0];
+  const id = randomUUID();
+  plan.stages[0].runIds.push(id);
+  store.saveCombatFullRun(plan);
+  store.saveRun({
+    id,
+    status: "failed",
+    episode: 0,
+    spec: {
+      mode: "minecraft",
+      stage: "pvp",
+      component: "pipeline",
+      combatFullRunId: plan.id,
+    },
+  } as Run);
+  assert.equal((await slot.sync("hold")).status, "ready");
+  await slot.sync("3D");
+  const dir = join(artifacts, id);
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, "combat-commit.json"), "{}");
+  await assert.rejects(slot.sync("hold"), /identity mismatch/);
+});

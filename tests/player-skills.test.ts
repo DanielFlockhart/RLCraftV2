@@ -248,7 +248,7 @@ test("full runs examine every exercise, retain earlier exams and optionally ente
           const n =
             t.step === length - 1
               ? (length / 8) * 7
-              : t.step % 8 === 7
+              : network === "3G.1" && t.step === 0 ? 9 : t.step % 8 === 7
                 ? 7
                 : t.panel === "screen"
                   ? 4

@@ -1,9 +1,13 @@
 import { generalistIds, phaseGeneralist, type NetworkId } from "./phase3.ts";
-import { lessons, operations, type Op } from "./curriculum.ts";
+import { expeditionStarts, lessons, operations, type Op } from "./curriculum.ts";
 
 // These describe a task and what is known about it. No lesson, fixture, selected
 // network, source checkpoint or teacher action is part of the feature vector.
 const objectives = {
+  survey:"destination",shortcut:"destination",finishRoute:"destination",approach:"destination",
+  frame:"barrier",light:"passage",enterNether:"destination",fortress:"destination",returnNether:"return",
+  castEye:"eyes",stronghold:"destination",room:"destination",insertEye:"eyes",enterEnd:"destination",
+  island:"destination",dragon:"safety",exitEnd:"return",
   observe: "inspect",
   turn: "inspect",
   walk: "destination",
@@ -145,7 +149,7 @@ export type SelectorJob = {
   created: number;
   kind?: "skill-selector";
   method?: "supervised" | "reinforce";
-  stage?: "7B" | "10";
+  stage?: "7B" | "10" | "12";
   parent?: string;
   parentHash?: string;
   runs?: string[];
@@ -772,7 +776,8 @@ export const selectorLessons: {
   channel?: string;
 }[] = [
   ...lessons
-    .filter((l) => !l.blocked && l.steps.length)
+    // Preserve the Phase 7A training distribution and existing label counts.
+    .filter((l) => !l.blocked && l.steps.length && !expeditionStarts.has(l.steps[0]))
     .map((l) => ({
       name: l.id + " · " + l.name,
       steps: l.steps.map((op): Step => [

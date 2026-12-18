@@ -1,5 +1,6 @@
 import type { ArenaPoint, ArenaSpec, AgentSetup } from "./index.js";
 import type { SkillFixture, SkillSession } from "./phase3.js";
+import { miningExercise } from "./skill-sampling.ts";
 import {
   deep,
   exotic,
@@ -21,12 +22,13 @@ export function miningFixture(
   seq: number,
   frozen: boolean,
   sample: number,
+  heightBit?: number,
 ): SkillFixture {
   let state = key;
   const random = () =>
     (state = (Math.imul(state, 1664525) + 1013904223) >>> 0) / 4294967296;
   const choose = (xs: string[]) => xs[Math.floor(random() * xs.length)];
-  const v = lesson % 16 === 15 ? lesson - 15 + (sample % 15) : lesson;
+  const v = miningExercise(lesson, 0, sample);
   const aim = v < 16,
     extract = v >= 32;
   const group: Record<number, string[]> = {
@@ -86,7 +88,7 @@ export function miningFixture(
       : v === 2
         ? 2 + (key % 2)
         : v === 10
-          ? (key % 2) * 4
+          ? (heightBit ?? key % 2) * 4
           : 0;
   let targets = [point(x, y, z)];
   let environment = "quarry";
@@ -101,7 +103,12 @@ export function miningFixture(
   }
   if (v === 8) put("stone_slab", point(x, 0, z + 1));
   if (v === 9 || v === 13) put("stone", point(5, 0, 8), point(9, 2, 8));
-  if (v === 14) targets.push(point(7 - side * 3, 1, 6));
+  if (v === 14) {
+    // A matching decoy behind a sealed glass shell is not a valid target.
+    const decoy = 7 - side * 3;
+    put("glass", point(decoy - 1, 0, 5), point(decoy + 1, 2, 7));
+    put(item, point(decoy, 1, 6));
+  }
   if (v === 30 || extract) targets.push(point(x, 1, z));
   if (v === 36 || v === 46)
     targets = [-1, 0, 1].map((n) => point(x + n * (v === 46 ? 3 : 1), 0, z));

@@ -60,12 +60,18 @@ export function recordRetention(p: SkillPlan, delta: number) {
   const original = repeat
     ? rate(p.scores.at(-3)!) - rate(p.scores.at(-4)!)
     : delta;
+  const gaps = Object.entries(challenger.exercises??{}).flatMap(([key,s])=>{
+    const baseline=reference.exercises?.[Number(key)];
+    return s.trials && baseline?.trials && rate(baseline)-rate(s)>1e-9
+      ? [{step:Number(key),loss:rate(baseline)-rate(s)}] : [];
+  }).sort((a,b)=>b.loss-a.loss).map(g=>g.step);
   (p.retention ??= {})[step] = {
     round: p.round,
     delta: original,
     repeat: repeat ? delta : undefined,
     practice: drop && repeat,
-    exercise: weakExercise(challenger),
+    exercise: gaps[0]??weakExercise(challenger),
+    ...(gaps.length>1 ? {exercises:gaps} : {}),
     reference: reference.runId,
     challenger: challenger.runId,
   };

@@ -1,7 +1,7 @@
 import { neatActions, actionIndex, type NeatAction } from "../../core/src/neat-actions.js";
 import { skillRebatchEpisode } from "../../core/src/motor.js";
 import {NeatPolicy,NeatTrainer} from "./neat-runtime.js";
-import {stageSchema,stageFeatures} from "./skill-policy.js";
+import {stageSchema,stageFeatures,additionalFeatures,additionalSensors} from "./skill-policy.js";
 import type {
   Action,
   ModelInspection,
@@ -20,12 +20,12 @@ import {
   NeatPopulation,
   SPECIES_STAGNATION_GENERATIONS,
 
-  upgradeNeatSchema,
+  upgradeNeatSchema, validGenome,
 } from "./neat-learning.js";
 import { motorBehaviorNiche, MotorTrialBehavior, type MotorBehavior } from "./motor-diversity.js";
 
 import { combatBudget, combatSpeciesTarget } from "./neat-diversity.js";
-import { skillSessionName, networkPhase, skillGeneralistIds } from "../../core/src/phase3.js";
+import { screenSlot, skillSessionName, networkPhase, skillGeneralistIds } from "../../core/src/phase3.js";
 import { skillFeatures, skillSensors, skillSignals } from "./skill-policy.js";
 const inputNames = [
   "target_dx",
@@ -183,6 +183,19 @@ export class MotorNeat extends NeatPopulation<MotorBehavior> {
         ["mounted", "dismount", 0.4],
         ["submerged", "jump", 1],
       );
+    if(this.spec.skill?.neatRevision===2) {
+      const id=this.spec.skill.network;
+      if(id==="3A.1") {
+        links.length=0;
+        links.push(["heading_error","yaw_delta",4],["elevation_error","pitch_delta",4],
+          ["desired_forward","forward",2],["desired_forward","back",-2],
+          ["desired_right","right",2],["desired_right","left",-2]);
+      }
+      if(id==="3G.1" && this.random()<.5) {
+        for(let i=0;i<9;i++)links.push(["requested_slot_"+i,("slot_"+i) as NeatAction,1.25]);
+        links.push(["goal_equip","equip",1.2]);
+      }
+    }
     const seeded = new Set<number>();
     for (const [sensor, control, weight] of links) {
       const from = this.featureNames.indexOf(sensor),
@@ -213,9 +226,13 @@ export class MotorNeat extends NeatPopulation<MotorBehavior> {
     if (spec.stage === "skill" && spec.component === "pipeline" &&
         (!spec.skill?.generalist || !skillGeneralistIds.includes(spec.skill.network)))
       throw Error("Skill training requires a phase generalist");
+    const frozen = spec.skill && spec.motorSource && artifactRoot
+      ? JSON.parse(readFileSync(resolve(artifactRoot,spec.motorSource,"checkpoint.json"),"utf8")) : undefined;
+    if(frozen && spec.skill) spec={...spec,skill:{...spec.skill,neatRevision:frozen.neatRevision}};
     const schema=spec.skill && (spec.skill.generalist || spec.skill.foundationRunId) ? stageSchema(spec.skill.network,spec.skill.motorVersion,spec.skill.skillVersion):undefined;
     const names = spec.skill
-      ? [...inputNames, ...skillSensors,...(schema?.inputs??[])]
+      ? [...inputNames, ...skillSensors,...(schema?.inputs??[]),
+          ...(spec.skill.neatRevision===2 ? additionalSensors(spec.skill.network) : [])]
       : spec.interaction
         ? interactionInputNames
         : inputNames;
@@ -278,20 +295,36 @@ export class MotorNeat extends NeatPopulation<MotorBehavior> {
     if (spec.motorSource) {
       const root = this.artifactRoot;
       if (!root) throw new Error("Motor checkpoint directory is unavailable");
-      const checkpoint = this.upgradeCheckpoint(
-        JSON.parse(
-          readFileSync(
-            resolve(root, spec.motorSource, "checkpoint.json"),
-            "utf8",
-          ),
-        ),
-      );
+      const checkpoint = this.upgradeCheckpoint(frozen ?? JSON.parse(
+        readFileSync(resolve(root,spec.motorSource,"checkpoint.json"),"utf8")));
       if (checkpoint.network !== this.spec.skill?.network || !!checkpoint.generalist !== !!this.spec.skill?.generalist)
         throw new Error("Wrong skill checkpoint");
       this.loadCandidate(checkpoint, spec.skill?.candidate, this.featureNames, neatActions);
+      if(spec.skill?.screenSlots) {
+        for(const slot of spec.skill.screenSlots) {
+          const genome=checkpoint.population?.[slot];
+          if(!validGenome(genome) || slot>=this.genomes.length)throw Error("Missing shared screen candidate");
+          this.genomes[slot]=this.copy(genome);
+        }
+      }
     }
   }
-  private upgradeCheckpoint(checkpoint: unknown) {
+  override assign(index:number) {
+    const slots=this.spec.skill?.screenSlots;
+    if(this.spec.component==="evaluation" && slots)
+      this.assignGenome(index,screenSlot(slots,this.episode+1,index));
+    else super.assign(index);
+  }
+  private upgradeCheckpoint(checkpoint: any) {
+    if(this.spec.skill?.neatRevision===2 && checkpoint.neatRevision!==2) {
+      if(this.spec.component==="pipeline" && !this.spec.motorTransfer &&
+          checkpoint.runId===this.spec.motorResume && checkpoint.resumeState?.evaluated?.length)
+        throw Error("Upgrade NEAT only on a completed generation");
+      // Route the original lateral genes to their exact old signal. The
+      // corrected sensor starts disconnected in inherited policies.
+      if(this.spec.skill.network==="3A.1" && Array.isArray(checkpoint.inputs))
+        checkpoint={...checkpoint,inputs:checkpoint.inputs.map((n:string)=>n==="desired_right"?"legacy_lateral":n)};
+    }
     return upgradeNeatSchema(checkpoint, this.featureNames, neatActions);
   }
   act(index: number, observation: PolicyObservation): Action {
@@ -302,17 +335,25 @@ export class MotorNeat extends NeatPopulation<MotorBehavior> {
       this.featureNames,
       () =>
         skill
-          ? [...motorFeatures(observation), ...skillFeatures(observation), ...(this.extended?stageFeatures(skill.network,observation,skill.motorVersion,skill.skillVersion):[])]
+          ? [...motorFeatures(observation), ...skillFeatures(observation), ...(this.extended?stageFeatures(skill.network,observation,skill.motorVersion,skill.skillVersion):[]),
+            ...(skill.neatRevision===2 ? additionalFeatures(skill.network,observation) : [])]
           : motorFeatures(observation),
     );
-    if (skill && output)
-      return skillSignals(
+    if (skill && output) {
+      const action=skillSignals(
         skill.network,
         observation,
         neatActions,
         output,
         this.extended,
       );
+      if(skill.neatRevision===2 && observation.skill?.miningInputs?.[5]) {
+        delete action.operation;
+        delete action.miningSlot;
+        delete action.cancelDig;
+      }
+      return action;
+    }
     if (!output) return {};
     const sneak =
       this.spec.stage === "interaction"
@@ -347,6 +388,7 @@ export class MotorNeat extends NeatPopulation<MotorBehavior> {
       kind: "neat-rl",
       ...(this.spec.skill
         ? {
+            ...(this.spec.skill.neatRevision ? {neatRevision:this.spec.skill.neatRevision} : {}),
             ...(this.spec.skill.skillVersion?{skillVersion:this.spec.skill.skillVersion}:{}),
             ...(this.spec.skill.motorVersion?{motorVersion:this.spec.skill.motorVersion}:{}),
             ...(this.spec.skill.travelVersion?{travelVersion:this.spec.skill.travelVersion}:{}),
@@ -414,7 +456,7 @@ export class MotorNeat extends NeatPopulation<MotorBehavior> {
         population: this.genomes.length,
         generation: this.generation,
         species: this.species,
-        ...(candidate !== undefined && this.spec.component !== "evaluation"
+        ...(candidate !== undefined && (this.spec.component !== "evaluation" || this.spec.skill?.screenSlots)
           ? { genomeIndex: candidate }
           : {}),
         ...(role === "policy" && candidate === undefined

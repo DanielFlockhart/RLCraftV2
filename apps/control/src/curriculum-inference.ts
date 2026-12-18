@@ -10,7 +10,7 @@ import { readFileSync } from "node:fs";
 import { config, root } from "./config.js";
 import type { AgentInputFrame, AgentState, Observation } from "@mlcraft/core";
 import { emptyMemory, observeMemory, coord } from "./spatial-memory.js";
-import { features, generatePlans } from "./planner.js";
+import { actionContext, features, generatePlans } from "./planner.js";
 import { progressionInput } from "./goal-validation.js";
 import type { Assignment, Op } from "../../../packages/core/src/curriculum.js";
 import type { SkillFixture } from "../../../packages/core/src/phase3.js";
@@ -36,6 +36,33 @@ export function observationWindow(size = 3) {
   };
 }
 
+export function curriculumPlan(
+  m: ReturnType<typeof emptyMemory>,
+  op: Op,
+  f: Pick<SkillFixture, "item" | "output" | "quantity">,
+  sharedPlanks = false,
+) {
+  const item = sharedPlanks ? "oak_planks" : f.output || f.item || "waypoint";
+  const operation = (
+    {
+      deposit: "STORE",
+      storeIron: "STORE",
+      withdraw: "RETRIEVE",
+      table: "PLACE",
+      furnace: "PLACE",
+      eat: "EAT",
+      equip: "EQUIP",
+      equipIron: "EQUIP",
+    } as Partial<Record<Op, string>>
+  )[op];
+  m.objective = op === "back" ? "return_waypoint" : "item:" + item;
+  m.operation = sharedPlanks ? undefined : operation;
+  // Gain objectives require new output even if the inventory already has some.
+  m.amount =
+    (sharedPlanks ? 4 : f.quantity) +
+    (m.operation ? 0 : (m.inventory[item] ?? 0));
+  return generatePlans(m)[0];
+}
 export function frozenInference(job: Assignment) {
   const sources = job.composition.sources;
   const perceptionConfig = sources.perception
@@ -116,15 +143,16 @@ export function frozenInference(job: Assignment) {
       const window = observationWindow(historySize);
       const rememberFrame = (raw: Observation) =>
         sources.perception && raw.inputs ? window(raw.inputs) : undefined;
-      const inspect = async (raw: Observation, op: Op, f: SkillFixture) => {
+      const inspect = async (raw: Observation, op: Op, f?: SkillFixture) => {
         const frame = raw.inputs;
         if (!frame) throw Error("Missing curriculum observation");
         observeMemory(m, frame, agent, episode, []);
         // Return targets must have been seen before leaving the starting area.
         // Each agent has a private map, even when several share the same seed.
         firstMap ??= structuredClone(m.map);
+        const stale=job.lesson==="9H.4" && op==="log";
         const recall =
-          op === "back" ||
+          stale || op === "back" ||
           (job.lesson === "9H.2" && op === "log") ||
           (job.lesson === "9H.3" && op === "withdraw");
         const landmark =
@@ -137,22 +165,27 @@ export function frozenInference(job: Assignment) {
                     !l.depleted,
                 )
                 .sort((a, b) => a.y - b.y)[0];
-        let recalled: typeof f.targets | undefined;
-        if (recall && landmark && firstMap.dimension === m.map.dimension) {
+        let recalled: SkillFixture["targets"] | undefined;
+        if (f && recall && landmark && firstMap.dimension === m.map.dimension) {
           const origin = arenaCellOrigin(f.arena, index);
           const point = {
             x: Math.floor(landmark.x) - origin.x - 1,
             y: Math.floor(landmark.y) - origin.y - 1,
             z: Math.floor(landmark.z) - origin.z - 1,
           };
-          if (
+          if(stale){
+            const old=m.map.cells[coord(landmark)];
+            const replacement=m.map.locations.some(l=>l.block==="oak_log"&&!l.depleted&&
+              f.targets.some(t=>t.x===Math.floor(l.x)-origin.x-1 && t.z===Math.floor(l.z)-origin.z-1));
+            if(old===0 && replacement)recalled=f.targets;
+          } else if (
             f.targets.some(
               (t) => t.x === point.x && t.y === point.y && t.z === point.z,
             )
           )
             recalled = f.targets.map((_, i) => ({ ...point, y: point.y + i }));
         }
-        const item = f.output || f.item || "waypoint";
+        const item = f?.output || f?.item || "waypoint";
         const objective =
           (
             {
@@ -162,16 +195,18 @@ export function frozenInference(job: Assignment) {
               table: "table",
             } as Partial<Record<Op, string>>
           )[op] ?? "survival_complete";
-        m.objective = op === "back" ? "return_waypoint" : "item:" + item;
-        const plan = generatePlans(m)[0];
+        if (!f) m.objective = "survival_complete";
+        const plan = f
+          ? curriculumPlan(m, op, f, ["9A.3", "4R.1"].includes(job.lesson))
+          : generatePlans(m)[0];
         const source = m.map.locations.find(
           (l) => l.item === item && !l.depleted,
         );
-        const vector = features(m, {
+        const first = plan?.steps[0];
+        const vector = features(m, first ?? {
           item,
-          // Forecast the planner proposal without disclosing the fixture label.
-          skill: plan?.steps[0]?.skill ?? "EXPLORE",
-          quantity: f.quantity,
+          skill: "EXPLORE",
+          quantity: f?.quantity ?? 1,
           target: source?.id,
         });
         const p = m.map.position;
@@ -196,7 +231,8 @@ export function frozenInference(job: Assignment) {
             frames: rememberFrame(raw),
             candidate: {
               features: vector,
-              item,
+              item: first?.item ?? item,
+              context: first ? actionContext(m, first) : undefined,
               map,
               sequence: [...m.history, vector].slice(-8),
               memories: m.history.slice(-8),

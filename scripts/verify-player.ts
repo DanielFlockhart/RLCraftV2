@@ -63,6 +63,7 @@ try {
   await once(b, "spawn", { signal: AbortSignal.timeout(45000) });
   const cases: [NetworkId, number][] = [
     ["3E.1", 40],
+    ["3E.1", 42],
     ["3F.1", 8],
     ["3G.1", 0],
     ["3G.1", 1],
@@ -72,12 +73,15 @@ try {
     ["3H.1", 9],
     ["3H.1", 8],
     ["3H.1", 24],
+    ["3H.1", 28],
+    ["3H.1", 33],
     ["3H.1", 41],
     ["3I.1", 24],
     ["3J.1", 0],
     ["3K.1", 25],
     ["3K.1", 8],
     ["3K.1", 16],
+    ["3L.1", 13],
     ["3L.1", 16],
     ["3L.1", 18],
     ["3L.1", 32],
@@ -87,11 +91,13 @@ try {
     const key = network + "/" + step;
     if (process.argv.length > 2 && !process.argv.slice(2).includes(key))
       continue;
+    const pier = network === "3L.1" && step === 13;
     const f = skillFixture(
       { network, generalist: true, skillVersion: 2, step, population: 8 },
-      42,
+      pier ? 6096 : 42,
+      pier ? 6 : 1,
       1,
-      1,
+      pier,
     );
     await server.prepareArena(randomUUID(), run, f.arena, 1);
     await server.setupAgent(randomUUID(), username, f.setup);
@@ -109,6 +115,12 @@ try {
         if (s.done || s.player?.failure) break;
         const g = f.player!.objectives[s.player!.objective];
         const target = new Vec3(s.target.x, s.target.y, s.target.z);
+        // Walk around the pier before launching from the clear lane.
+        const aroundPier =
+          pier &&
+          g.kind === "launch" &&
+          Math.abs(target.x - b.entity.position.x) > 0.4;
+        if (aroundPier) target.z = b.entity.position.z;
         const d = target.minus(b.entity.position.offset(0, 1.62, 0));
         const distance = Math.hypot(d.x, d.z);
         const look = {
@@ -157,7 +169,7 @@ try {
           operation = "equip";
         await trial.apply({
           look,
-          operation,
+          operation: aroundPier ? undefined : operation,
           hotbarSlot:
             g.kind === "equip"
               ? b.inventory.slots
@@ -167,6 +179,7 @@ try {
           controls: {
             jump: g.kind === "walk" && s.submerged,
             forward:
+              aroundPier ||
               g.kind === "walk" ||
               g.kind === "pickup" ||
               (g.kind === "mount" && distance > 2.8) ||

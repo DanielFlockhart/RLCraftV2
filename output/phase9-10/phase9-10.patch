@@ -1,0 +1,2970 @@
+diff --git a/apps/control/src/app.ts b/apps/control/src/app.ts
+--- a/apps/control/src/app.ts
++++ b/apps/control/src/app.ts
+@@ -1561,6 +1561,10 @@
+     })().finally(() => { interactionWorldPreparation = undefined; });
+     return interactionWorldPreparation;
+   }
++  let gameReserved=false;
++  const simulations = registerSimulations(
++    app,store,simulation.scheduler,config.artifactDir,simulation.adapter,()=>gameReserved,
++  );
+   const closeCurriculum = registerCurriculum(
+     app,
+     store,
+@@ -1630,9 +1634,8 @@
+         reason: state.ready ? "" : "Prepare the dedicated curriculum world",
+       };
+     },
+-  );
+-  const simulations = registerSimulations(
+-    app, store, simulation.scheduler, config.artifactDir, simulation.adapter,
++    {adapter:simulation.adapter,scheduler:simulation.scheduler,busy:simulations.busy,
++      reserve:value=>{gameReserved=value;}},
+   );
+   app.get("/phase3c/world", async()=>interactionWorldState());
+   app.get("/phase3c/sessions", async () => interactionSessions);
+@@ -3462,7 +3465,7 @@
+     clearInterval(sample);
+     clearInterval(prune);
+     lag.disable();
+-    closeCurriculum();
++    await closeCurriculum();
+     await simulations.close();
+     await simulation.scheduler.close();
+     await simulation.server.stop();
+diff --git a/apps/control/src/arbitration-training.ts b/apps/control/src/arbitration-training.ts
+--- a/apps/control/src/arbitration-training.ts
++++ b/apps/control/src/arbitration-training.ts
+@@ -160,6 +160,9 @@
+                 episodes: batch.trials * batch.agents,
+                 lessons: batch.queue,
+                 stage: job.stage,
++                ...(batch.fullGame ? {
++                  progressByChild: Object.fromEntries(children!.map((id,i)=>[id,batch.results[i].progress])),
++                } : {}),
+               }
+             : neural
+               ? selectorCurriculum()
+diff --git a/apps/control/src/curriculum-control.ts b/apps/control/src/curriculum-control.ts
+--- a/apps/control/src/curriculum-control.ts
++++ b/apps/control/src/curriculum-control.ts
+@@ -1,3 +1,5 @@
++import { launchGame, verifyGame, type GameHost } from "./full-game.js";
++import { fullGameLesson } from "../../../packages/core/src/curriculum.js";
+ import { matchedSeeds } from "../../../packages/core/src/perception-gameplay.js";
+ import {
+   phaseGeneralist,
+@@ -72,7 +74,7 @@
+   scenarios: z.array(z.string()).min(1).max(skillScenarios.length).optional(),
+   difficulty: z.int().min(1).max(4),
+   trials: z.int().min(1).max(200),
+-  ticks: z.int().min(20).max(2000),
++  ticks: z.int().min(20).max(100000),
+   seed: z.int().min(0).max(2147483647),
+   agents: z.int().min(1).max(8),
+   threshold: z.int().min(1).max(100).default(85),
+@@ -88,6 +90,7 @@
+   root: string,
+   launch: LaunchLesson,
+   world: (prepare: boolean) => Promise<{ ready: boolean; reason: string }>,
++  game?: GameHost & {reserve:(busy:boolean)=>void},
+ ) {
+   const runs = () => store.curriculumRecords<CurriculumRun>("run");
+   const selectorJobs = training(app, store, root, runs);
+@@ -259,6 +262,14 @@
+     }
+   let closing = false,
+     working = false;
++  let preparing:AbortController|undefined;
++  let usingServer=false;
++  async function releaseGame(){
++    if(!usingServer)return;
++    await game!.adapter.release?.();
++    usingServer=false;
++    game!.reserve(false);
++  }
+   async function tick() {
+     if (closing || working) return;
+     const r = runs().find((r) => r.status === "running");
+@@ -268,7 +279,7 @@
+     working = true;
+     try {
+       const i = r.cursor,
+-        lesson = lessons.find(
++        lesson = r.fullGame ? {id:fullGameLesson,networks:[],stage:"phase10",blocked:undefined,events:undefined} : lessons.find(
+           (l) => l.id === r.queue[Math.floor(i / r.compositions.length)],
+         )!,
+         composition = r.compositions[i % r.compositions.length];
+@@ -290,7 +301,7 @@
+           throw Error(
+             lesson.blocked ?? "Missing champions: " + missing.join(", "),
+           );
+-        if (!(await world(false)).ready)
++        if (!r.fullGame && !(await world(false)).ready)
+           throw Error("Prepare the dedicated curriculum world");
+         const checked = await validate(composition);
+         if (
+@@ -313,7 +324,15 @@
+           offset:
+             (r.mode === "Skill scenarios" ? r.cursor : r.attempt) * r.trials,
+         };
+-        const child = await launch(job, r);
++        if(r.fullGame){
++          if(!game || game.busy())throw Error("Survival server unavailable");
++          game.reserve(true);
++          usingServer=true;
++          preparing=new AbortController();
++        }
++        const child = r.fullGame ? await launchGame(game!,store,r,preparing!.signal) : await launch(job, r);
++        if(closing && r.fullGame){game!.scheduler.action(child.id,"cancel");return;}
++        preparing=undefined;
+         r.child = child.id;
+         r.children.push(child.id);
+         save(r);
+@@ -351,6 +370,15 @@
+         )
+       )
+         throw Error("Incomplete or mismatched trial evidence");
++      let progress: ReturnType<typeof verifyGame>["progress"] | undefined;
++      if(r.fullGame){
++        const proof=verifyGame(r,child,JSON.parse(await readFile(join(root,child.id,"survival.json"),"utf8")));
++        progress=proof.progress;
++        if(rows[0].seed!==proof.seed || rows[0].success!==proof.success || rows[0].survived!==proof.survived ||
++           r.rollouts?.some(id=>store.getRun(id)?.world?.generationId===child.world?.generationId))
++          throw Error("Mismatched survival evidence or reused world");
++        await releaseGame();
++      }
+       if (r.mode === "Comparison" && i%2===1 && r.compositions.length===2) {
+         const previousChild=r.children.at(-2);
+         if(previousChild && matchedSeeds(await read<Episode>(previousChild,"curriculum"),rows))
+@@ -366,6 +394,7 @@
+         r.regression,
+         previous?.success,
+       );
++      if (progress) result.progress = progress;
+       if (
+         lesson.events ||
+         (composition.arbitration && ["9F.3", "9F.4"].includes(lesson.id))
+@@ -422,6 +451,7 @@
+       }
+       save(r);
+     } catch (e) {
++      if(r.fullGame){preparing=undefined;await releaseGame().catch(()=>{});}
+       if (!closing) {
+         r.status = r.child ? "failed" : "blocked";
+         r.reason = (e as Error).message;
+@@ -497,6 +527,10 @@
+       // Older dashboards submitted Phase 10 as flagged Practice.
+       if (p.mode === "Practice" && p.fineTuneSelector) p.mode = "End-to-end";
+       const physical = p.mode === "Skill scenarios";
++      const fullGame=p.lesson===fullGameLesson;
++      if(fullGame && (!game || game.busy() || p.mode!=="End-to-end" || p.agents!==1 || p.scenarios))
++        throw Error("Full game requires one agent, End-to-end mode and an idle simulation server");
++      if(!fullGame && p.ticks>2000)throw Error("Scenario tick limit exceeded");
+       if (p.scenarios && !physical)
+         throw Error("Scenario sets require Phase 7B");
+       if (physical || p.mode === "End-to-end") {
+@@ -551,13 +585,13 @@
+               )
+           )
+             throw Error("Start with a Phase 7A or 7B checkpoint");
+-        } else if (
++        } else if (!fullGame && (
+           p.mode !== "End-to-end" ||
+           !scenario ||
+           scenario.blocked ||
+           !scenario.id.startsWith("9") ||
+           scenario.steps.length < 2
+-        )
++        ))
+           throw Error("Phase 10 requires a multi-step integration scenario");
+         if (
+           !selectorJobs
+@@ -590,7 +624,7 @@
+             "Compare a rules agent and a learned agent with identical champions and thresholds",
+           );
+       }
+-      const queue = physical
++      const queue = fullGame ? Array<string>(p.trials).fill(fullGameLesson) : physical
+         ? (p.scenarios ?? [p.lesson])
+         : p.mode === "Full Curriculum"
+           ? fullCurriculumQueue()
+@@ -599,7 +633,7 @@
+             : [p.lesson];
+       if (
+         !queue.length ||
+-        queue.some((id) => !lessons.some((l) => l.id === id))
++        !fullGame && queue.some((id) => !lessons.some((l) => l.id === id))
+       )
+         throw Error("No eligible lessons");
+       if (
+@@ -615,6 +649,7 @@
+         );
+       const r: CurriculumRun = {
+         ...p,
++        ...(fullGame ? {fullGame:true,trials:1} : {}),
+         version: curriculumVersion,
+         id: randomUUID(),
+         created: Date.now(),
+@@ -674,14 +709,16 @@
+           .parse(req.params);
+       if (r.fineTuneSelector && r.cursor >= r.queue.length)
+         throw Error("Use the selector controls to cancel or retry the update");
++      const owner=r.fullGame?game!.scheduler:scheduler;
+       if (working && r.status === "running")
+         throw Error("Changing lessons. Retry shortly.");
+       if (action === "pause" || action === "cancel") {
+         if (!active(r.status)) throw Error("Run is inactive");
+         if (r.child) {
+           const child = store.getRun(r.child);
+-          if (child && active(child.status)) scheduler.action(r.child, action);
++          if (child && active(child.status)) owner.action(r.child, action);
+         }
++        if(r.fullGame && action==="cancel")await releaseGame();
+         r.status = action === "pause" ? "paused" : "cancelled";
+       } else {
+         if (
+@@ -693,7 +730,7 @@
+         if (r.status === "paused" && r.child) {
+           const child = store.getRun(r.child);
+           if (child && active(child.status))
+-            scheduler.action(r.child, "resume");
++            owner.action(r.child, "resume");
+         } else delete r.child;
+         r.status = "running";
+         delete r.reason;
+@@ -713,9 +750,12 @@
+     gates,
+     defaults,
+   }));
+-  return () => {
++  return async () => {
++    preparing?.abort();
+     selectorJobs.close();
+     closing = true;
+     clearInterval(timer);
++    while(working)await new Promise(resolve=>setTimeout(resolve,25));
++    await releaseGame();
+   };
+ }
+diff --git a/apps/control/src/curriculum-inference.ts b/apps/control/src/curriculum-inference.ts
+--- a/apps/control/src/curriculum-inference.ts
++++ b/apps/control/src/curriculum-inference.ts
+@@ -116,15 +116,16 @@
+       const window = observationWindow(historySize);
+       const rememberFrame = (raw: Observation) =>
+         sources.perception && raw.inputs ? window(raw.inputs) : undefined;
+-      const inspect = async (raw: Observation, op: Op, f: SkillFixture) => {
++      const inspect = async (raw: Observation, op: Op, f?: SkillFixture) => {
+         const frame = raw.inputs;
+         if (!frame) throw Error("Missing curriculum observation");
+         observeMemory(m, frame, agent, episode, []);
+         // Return targets must have been seen before leaving the starting area.
+         // Each agent has a private map, even when several share the same seed.
+         firstMap ??= structuredClone(m.map);
++        const stale=job.lesson==="9H.4" && op==="log";
+         const recall =
+-          op === "back" ||
++          stale || op === "back" ||
+           (job.lesson === "9H.2" && op === "log") ||
+           (job.lesson === "9H.3" && op === "withdraw");
+         const landmark =
+@@ -137,22 +138,27 @@
+                     !l.depleted,
+                 )
+                 .sort((a, b) => a.y - b.y)[0];
+-        let recalled: typeof f.targets | undefined;
+-        if (recall && landmark && firstMap.dimension === m.map.dimension) {
++        let recalled: SkillFixture["targets"] | undefined;
++        if (f && recall && landmark && firstMap.dimension === m.map.dimension) {
+           const origin = arenaCellOrigin(f.arena, index);
+           const point = {
+             x: Math.floor(landmark.x) - origin.x - 1,
+             y: Math.floor(landmark.y) - origin.y - 1,
+             z: Math.floor(landmark.z) - origin.z - 1,
+           };
+-          if (
++          if(stale){
++            const old=m.map.cells[coord(landmark)];
++            const replacement=m.map.locations.some(l=>l.block==="oak_log"&&!l.depleted&&
++              f.targets.some(t=>t.x===Math.floor(l.x)-origin.x-1 && t.z===Math.floor(l.z)-origin.z-1));
++            if(old===0 && replacement)recalled=f.targets;
++          } else if (
+             f.targets.some(
+               (t) => t.x === point.x && t.y === point.y && t.z === point.z,
+             )
+           )
+             recalled = f.targets.map((_, i) => ({ ...point, y: point.y + i }));
+         }
+-        const item = f.output || f.item || "waypoint";
++        const item = f?.output || f?.item || "waypoint";
+         const objective =
+           (
+             {
+@@ -162,7 +168,7 @@
+               table: "table",
+             } as Partial<Record<Op, string>>
+           )[op] ?? "survival_complete";
+-        m.objective = op === "back" ? "return_waypoint" : "item:" + item;
++        m.objective = !f ? "survival_complete" : op === "back" ? "return_waypoint" : "item:" + item;
+         const plan = generatePlans(m)[0];
+         const source = m.map.locations.find(
+           (l) => l.item === item && !l.depleted,
+@@ -171,7 +177,7 @@
+           item,
+           // Forecast the planner proposal without disclosing the fixture label.
+           skill: plan?.steps[0]?.skill ?? "EXPLORE",
+-          quantity: f.quantity,
++          quantity: f?.quantity ?? 1,
+           target: source?.id,
+         });
+         const p = m.map.position;
+diff --git a/apps/control/src/full-game.ts b/apps/control/src/full-game.ts
+new file mode 100644
+--- /dev/null
++++ b/apps/control/src/full-game.ts
+@@ -0,0 +1,121 @@
++import { generalistIds } from "../../../packages/core/src/phase3.js";
++import {
++  fullGameLesson,
++  type CurriculumRun,
++} from "../../../packages/core/src/curriculum.js";
++import type {
++  SavedController,
++  SimulationTrial,
++} from "../../../packages/core/src/simulation.js";
++import type { Run } from "@mlcraft/core";
++import { verifyRewards } from "./game-rewards.js";
++import type { Store } from "./store.js";
++import type { Scheduler } from "./scheduler.js";
++import type { SurvivalAdapter } from "./simulations.js";
++
++export type GameHost = {
++  adapter: SurvivalAdapter;
++  scheduler: Scheduler;
++  busy: () => boolean;
++};
++
++export const gameSeed = (seed: number, index: number) =>
++  1 + ((seed + index * 7919) % 2147483646);
++
++export async function launchGame(
++  host: GameHost,
++  store: Store,
++  batch: CurriculumRun,
++  signal: AbortSignal,
++) {
++  if (host.busy()) throw Error("The dedicated survival server is busy");
++  host.adapter.assertIdle();
++  const composition = batch.compositions[0];
++  const controllers: SavedController[] = [];
++  for (const key of generalistIds) {
++    const id = composition.sources[key];
++    if (!id) continue;
++    const source = store.getRun(id);
++    if (!source || !composition.hashes[key])
++      throw Error("Missing frozen controller " + key);
++    const { stage, skill, combat } = source.spec;
++    controllers.push({
++      id,
++      hash: composition.hashes[key],
++      stage,
++      skill,
++      combat,
++    });
++  }
++  const seed = gameSeed(batch.seed, batch.cursor);
++  const generation = await host.adapter.prepare(seed, signal);
++  signal.throwIfAborted();
++  return host.adapter.launch(seed, generation, {
++    batch: batch.id,
++    source: composition.id,
++    offset: batch.cursor,
++    fullGame: { composition, ticks: batch.ticks },
++    agent: { id: composition.id, name: composition.name, controllers },
++  });
++}
++
++export function verifyGame(
++  batch: CurriculumRun,
++  run: Run,
++  trial: SimulationTrial,
++) {
++  const tag = run.spec.simulation;
++  const seed = gameSeed(batch.seed, batch.cursor);
++  const agent = batch.compositions[0];
++  const won =
++    trial.creditsMs !== undefined &&
++    trial.creditsMs === trial.ms &&
++    trial.endMs !== undefined &&
++    trial.dragonMs !== undefined &&
++    trial.endMs >= 0 &&
++    trial.dragonMs >= trial.endMs &&
++    trial.ms >= trial.dragonMs &&
++    trial.ms > 0;
++  if (
++    !tag?.fullGame ||
++    tag.fullGame.ticks !== batch.ticks ||
++    tag.batch !== batch.id ||
++    tag.offset !== batch.cursor ||
++    tag.source !== agent.id ||
++    tag.fullGame.composition.id !== agent.id ||
++    tag.fullGame.composition.hashes.selector !== agent.hashes.selector ||
++    run.spec.stage !== "survival" ||
++    run.spec.component !== "evaluation" ||
++    run.spec.mode !== "minecraft" ||
++    run.spec.agents !== 1 ||
++    run.spec.episodes !== 1 ||
++    run.spec.arena ||
++    run.spec.preview ||
++    run.spec.seed !== seed ||
++    !run.world ||
++    run.world.settings.type !== "survival" ||
++    run.world.settings.seed !== String(seed) ||
++    run.world.generationId !== trial.generation ||
++    trial.child !== run.id ||
++    trial.trial !== batch.cursor + 1 ||
++    trial.seed !== seed ||
++    trial.agent !== agent.id ||
++    !Number.isFinite(trial.ms) ||
++    trial.ms <= 0 ||
++    !Number.isInteger(trial.deaths) ||
++    trial.deaths < 0 ||
++    !Number.isInteger(trial.steps) ||
++    trial.steps < 1 ||
++    trial.steps > batch.ticks ||
++    trial.success !== won ||
++    (!won && trial.steps !== batch.ticks)
++  )
++    throw Error("Unverified or incomplete full-game rollout");
++  return {
++    progress: verifyRewards(trial),
++    lesson: fullGameLesson,
++    success: won,
++    survived: trial.deaths === 0,
++    seed,
++  };
++}
+diff --git a/apps/control/src/game-rewards.ts b/apps/control/src/game-rewards.ts
+new file mode 100644
+--- /dev/null
++++ b/apps/control/src/game-rewards.ts
+@@ -0,0 +1,112 @@
++import type { Observation, ProgressEvidence } from "@mlcraft/core";
++import type {
++  GameReward,
++  SimulationTrial,
++} from "../../../packages/core/src/simulation.js";
++import schedule from "../../../packages/core/src/game-rewards.json" with { type: "json" };
++
++const ids = Object.keys(schedule) as GameReward["id"][];
++
++// One ledger per solo, fresh world. The current decision remains responsible
++// for delayed server events until the next selector sample is committed.
++export function gameRewards() {
++  const events: GameReward[] = [];
++  const claimed = new Set<GameReward["id"]>();
++  let tick: number | undefined;
++  function claim(
++    id: GameReward["id"],
++    source: GameReward["source"],
++    evidence: string,
++  ) {
++    if (claimed.has(id)) return;
++    claimed.add(id);
++    if (tick !== undefined) events.push({ id, tick, source, evidence });
++  }
++  function inventory(raw: Observation) {
++    const sample = raw.inputs?.channels["world.game"];
++    const mode = (sample?.data as { gameMode?: string } | undefined)?.gameMode;
++    for (const id of ids) {
++      const rule = schedule[id];
++      if (!("items" in rule) || claimed.has(id)) continue;
++      const item = rule.items.find((name) => (raw.inventory[name] ?? 0) > 0);
++      if (!item) continue;
++      // The first observation is a baseline. Preloaded equipment and
++      // equipment seen outside live survival cannot be reclaimed by dropping it.
++      if (
++        tick === undefined ||
++        sample?.status !== "ready" ||
++        mode !== "survival"
++      )
++        claimed.add(id);
++      else claim(id, "inventory", item);
++    }
++  }
++  function progress(e: ProgressEvidence, elapsed: number) {
++    if (
++      e.origin !== "live" ||
++      e.gameMode !== "survival" ||
++      !Number.isFinite(elapsed) ||
++      elapsed < 0
++    )
++      return;
++    const id = ids.find((k) => schedule[k].milestone === e.milestoneId);
++    if (!id) return;
++    const rule = schedule[id];
++    if (
++      "dimension" in rule &&
++      e.source === "dimension" &&
++      e.detail === "Observed dimension " + rule.dimension
++    )
++      claim(id, "dimension", rule.dimension);
++    if (
++      "advancement" in rule &&
++      e.source === "advancement" &&
++      e.detail === "Completed " + rule.advancement
++    )
++      claim(id, "advancement", rule.advancement);
++  }
++  return {
++    events,
++    inventory,
++    progress,
++    select(decisionTick: number) {
++      tick = decisionTick;
++    },
++  };
++}
++
++export function verifyRewards(trial: SimulationTrial) {
++  const events = trial.progress;
++  if (!Array.isArray(events)) throw Error("Missing progression ledger");
++  const seen = new Set<string>();
++  let previous = 0;
++  for (const { id, tick, source, evidence } of events) {
++    if (
++      !Object.hasOwn(schedule, id) ||
++      seen.has(id) ||
++      !Number.isInteger(tick) ||
++      tick < previous ||
++      tick >= trial.steps
++    )
++      throw Error("Invalid or repeated progression reward");
++    const rule = schedule[id];
++    const ms = trial.milestones?.[rule.milestone];
++    const valid =
++      source === "inventory"
++        ? "items" in rule && rule.items.includes(evidence)
++        : ms !== undefined &&
++          Number.isFinite(ms) &&
++          ms >= 0 &&
++          ((source === "dimension" &&
++            "dimension" in rule &&
++            rule.dimension === evidence &&
++            ms === (id === "nether" ? trial.netherMs : trial.endMs)) ||
++            (source === "advancement" &&
++              "advancement" in rule &&
++              rule.advancement === evidence));
++    if (!valid) throw Error("Unverified progression reward");
++    seen.add(id);
++    previous = tick;
++  }
++  return events;
++}
+diff --git a/apps/control/src/game-rollout.ts b/apps/control/src/game-rollout.ts
+new file mode 100644
+--- /dev/null
++++ b/apps/control/src/game-rollout.ts
+@@ -0,0 +1,156 @@
++import type {
++  AgentState,
++  Observation,
++  PolicyObservation,
++  Run,
++} from "@mlcraft/core";
++import type { SimulationTrial } from "../../../packages/core/src/simulation.js";
++import {
++  fullGameLesson,
++  type Episode,
++  type Op,
++} from "../../../packages/core/src/curriculum.js";
++import { readSelector } from "./arbitration-runner.js";
++import { frozenInference } from "./curriculum-inference.js";
++import { routeSkill, exploration } from "./skill-router.js";
++import { appendFile, writeFile } from "node:fs/promises";
++import { join } from "node:path";
++import { gameRewards } from "./game-rewards.js";
++
++// Reconsider the high-level action every 20 control steps and on interruptions.
++// The low-level actor sees the same observations as a survival simulation.
++export async function gameRollout(
++  run: Run,
++  agent: AgentState,
++  root: string,
++  dir: string,
++) {
++  const tag = run.spec.simulation!;
++  const { composition } = tag.fullGame!;
++  const selector = await readSelector(composition, root);
++  if (selector?.version !== 2) throw Error("A neural selector is required");
++  const inference = frozenInference({
++    parent: tag.batch,
++    composition,
++    lesson: fullGameLesson,
++    heldOut: false,
++    offset: 0,
++    difficulty: 4,
++  });
++  const inspect = inference.episode(agent, 1, 0);
++  const rewards = gameRewards();
++  const sample = exploration(run.spec.seed, 0);
++  const meta = {
++    episode: 1,
++    child: run.id,
++    composition: composition.id,
++    lesson: fullGameLesson,
++    agent: agent.username,
++    seed: run.spec.seed,
++    heldOut: false,
++  };
++  let next = 0,
++    previous = "",
++    steps = 0;
++  let action:
++    Pick<PolicyObservation, "fullGameSkill" | "decisionState"> | undefined;
++  return {
++    close: inference.close,
++    rewards,
++    async act(
++      raw: Observation,
++      air: number,
++      burning: boolean,
++      deaths: number,
++      milestones: string[],
++    ) {
++      rewards.inventory(raw);
++      const threat = !!raw.combat?.targets.some((t) => t.sight?.visible);
++      const signature = [
++        deaths,
++        threat,
++        burning,
++        air < 10,
++        raw.food < 12,
++        milestones.length,
++        rewards.events.length,
++      ].join("/");
++      if (action && raw.tick < next && previous === signature) {
++        inspect.rememberFrame(raw);
++        return action;
++      }
++      const has = (pattern: RegExp) =>
++        Object.entries(raw.inventory).some(
++          ([item, n]) => n > 0 && pattern.test(item),
++        );
++      const op: Op =
++        burning || air < 10
++          ? "escape"
++          : raw.food < 12
++            ? "eat"
++            : !has(/_log$|_planks$|pickaxe$/)
++              ? "log"
++              : !has(/_planks$|pickaxe$/)
++                ? "planks"
++                : !has(/pickaxe$/)
++                  ? "woodPick"
++                  : !has(/iron_pickaxe|diamond_pickaxe/)
++                    ? "iron"
++                    : has(/ender_eye/)
++                      ? "walk"
++                      : "eyes";
++      const context = await inspect(raw, op);
++      const { decisionState, ...routing } = routeSkill(
++        selector,
++        composition.sources,
++        op,
++        raw,
++        context,
++        { air, burning, threat, progress: Math.min(1, milestones.length / 75) },
++        undefined,
++        sample(),
++      );
++      const network = routing.selection!.selected;
++      await appendFile(
++        join(dir, "decisions.jsonl"),
++        JSON.stringify({
++          ...meta,
++          ...routing,
++          network,
++          tick: raw.tick,
++          skill: op,
++          health: raw.health,
++          food: raw.food,
++          deaths,
++          milestones: milestones.length,
++          status: "Sampled",
++        }) + "\n",
++      );
++      rewards.select(raw.tick);
++      steps++;
++      previous = signature;
++      next = raw.tick + 20;
++      action = { fullGameSkill: network, decisionState };
++      return action;
++    },
++    async finish(trial: SimulationTrial) {
++      if (!steps) throw Error("No decisions in survival attempt");
++      trial.progress = rewards.events.slice();
++      const outcome: Episode = {
++        ...meta,
++        replaySeed: run.spec.seed,
++        success: trial.success,
++        survived: trial.deaths === 0,
++        ms: trial.ms,
++        steps,
++        score: trial.success ? 100 : 0,
++        reason: trial.failure,
++        failure: trial.failure,
++      };
++      await writeFile(
++        join(dir, "curriculum.jsonl"),
++        JSON.stringify(outcome) + "\n",
++      );
++    },
++  };
++}
+diff --git a/apps/control/src/server.ts b/apps/control/src/server.ts
+--- a/apps/control/src/server.ts
++++ b/apps/control/src/server.ts
+@@ -341,7 +341,7 @@
+     if (operation !== undefined && operation !== "release" &&
+       !(Number.isInteger(operation) && typeof operation === "number" && operation >= 0 && operation < 128) &&
+       !(typeof operation === "string" &&
+-        (/^event:[0-7]:(hunger|fire|water|hostile|safe|obstruction)$/.test(operation) || /^tick:\d{1,10}$/.test(operation) || /^stream:\d{4,5}:[a-f0-9]{32}$/.test(operation))))
++        (/^course:[0-7]:[a-z]{2,16}:[01]$/.test(operation) || /^event:[0-7]:(hunger|fire|water|hostile|safe|obstruction)$/.test(operation) || /^tick:\d{1,10}$/.test(operation) || /^stream:\d{4,5}:[a-f0-9]{32}$/.test(operation))))
+       throw new Error("Invalid combat arena status operation");
+     return new Promise<CombatArenaSnapshot>((resolve, reject) => {
+       const timeout = typeof operation === "string" && operation.startsWith("tick:") ? 60000 : 15000;
+diff --git a/apps/control/src/simulation-runtime.ts b/apps/control/src/simulation-runtime.ts
+--- a/apps/control/src/simulation-runtime.ts
++++ b/apps/control/src/simulation-runtime.ts
+@@ -200,7 +200,7 @@
+       )
+         throw Error("Simulation requires a fresh survival world");
+       const inputs = motorInputConfig();
+-      if (tag.agent.random) {
++      if (tag.agent.random || tag.fullGame) {
+         inputs.limits.blockRadius = 4;
+         for (const id of [
+           "self.inventory",
+@@ -220,7 +220,7 @@
+         component: "evaluation",
+         agents: 1,
+         episodes: 1,
+-        ticksPerEpisode: 100000,
++        ticksPerEpisode: tag.fullGame?.ticks ?? 100000,
+         tickMs: 100,
+         seed,
+         inputs,
+diff --git a/apps/control/src/simulations.ts b/apps/control/src/simulations.ts
+--- a/apps/control/src/simulations.ts
++++ b/apps/control/src/simulations.ts
+@@ -52,6 +52,7 @@
+   scheduler: Scheduler,
+   root: string,
+   adapter: SurvivalAdapter,
++  reserved: () => boolean = () => false,
+ ) {
+   const db = store.simulations;
+   const checkpoint = (id: string) => join(root, id, "checkpoint.json");
+@@ -119,7 +120,7 @@
+   }
+   const busy = () => !!db.active() || working || starting;
+   function idle() {
+-    if (busy() || needsRelease)
++    if (reserved() || busy() || needsRelease)
+       throw Error("Wait for the current simulation to finish saving");
+     adapter.assertIdle();
+   }
+@@ -370,7 +371,7 @@
+   });
+   return {
+     tick,
+-    busy,
++    busy: () => busy() || needsRelease,
+     close: async () => {
+       closing = true;
+       clearInterval(timer);
+diff --git a/apps/control/src/worker.ts b/apps/control/src/worker.ts
+--- a/apps/control/src/worker.ts
++++ b/apps/control/src/worker.ts
+@@ -11,6 +11,7 @@
+ import {runArbitrated,readSelector} from "./arbitration-runner.js";
+ import {loadCombatSkill} from "../../../packages/agents/src/combat-neat.js";
+ import {frozenInference} from "./curriculum-inference.js";
++import {gameRollout} from "./game-rollout.js";
+ import {randomSurvival} from "./random-survival.js";
+ import {buildScenario,verifyDelta} from "../../../packages/core/src/curriculum-fixtures.js";
+ import {operations,type Episode,type DecisionTrace} from "../../../packages/core/src/curriculum.js";
+@@ -722,10 +723,15 @@
+     const raw = await bounded(Promise.resolve(env.observe(state.ticks)), 5000);
+     shared?.rememberFrame(raw);
+     const skill = trial.inspect();
++    // The owned dragon belongs only to this exercise. Keep the general
++    // combat target list and normal Minecraft observations unchanged.
++    const observed = skill.expeditionTarget && raw.combat
++      ? {...raw,combat:{...raw.combat,cues:undefined,targets:[skill.expeditionTarget]}}
++      : raw;
+     if (diagnostics) observationMs = performance.now() - start;
+     return {
+       raw,
+-      observation: { ...policyObservation(raw, skill.target), decisionState:shared?.decisionState, skill },
++      observation: { ...policyObservation(observed, skill.target,undefined,undefined,fixture.expedition?.op==="dragon" || spec.stage==="pvp"), decisionState:shared?.decisionState, skill },
+     };
+   };
+   try {
+@@ -858,6 +864,7 @@
+   }
+ }
+ async function main() {
++  let game:Awaited<ReturnType<typeof gameRollout>>|undefined;
+   let hierarchy:ReturnType<typeof randomSurvival>|undefined;
+   let combatStream: CombatTickStream | undefined;
+   let streamAvailable = true;
+@@ -961,6 +968,7 @@
+           : plugin.createPolicy(username, spec),
+       };
+       members.push(member);
++      if(spec.simulation?.fullGame)game=await gameRollout(run,member.state,config.artifactDir,dir);
+       if (spec.simulation) {
+         if (!env.watchProgress || !run.world || config.MC_VERSION!=="1.18.1") throw Error("Missing Minecraft survival evidence");
+         env.watchProgress(evidence=>{
+@@ -970,6 +978,7 @@
+           if (elapsed < 0) return;
+           recordSplit(simulationClock, evidence);
+           simulationMilestones[evidence.milestoneId] ??= elapsed;
++          game?.rewards.progress(evidence, elapsed);
+         });
+       } else if (spec.mode === "minecraft") {
+         const supported = !!env.watchProgress && config.MC_VERSION === "1.18.1";
+@@ -1086,6 +1095,9 @@
+             const sample = job.fineTuneSelector && !job.heldOut ? exploration(scenario.seed,index) : undefined;
+             for (const { op, fixture } of scenario.steps) {
+               if (stopping) return;
++              const challenge=fixture.expedition;
++              const course=(verb:string)=>requestCombatStatus(`course:${index}:${verb}:${challenge!.side}`);
++              if(challenge?.before)await course(challenge.before);
+               const skill = fixture.session;
+               const observation = await bounded(
+                 Promise.resolve(member.env.observe(member.state.ticks)),
+@@ -1095,7 +1107,7 @@
+               const {decisionState,...routing}=routeSkill(selector?.version===2?selector:undefined,
+                 job.composition.sources,op,observation,context,{
+                   air:survival?.air??20,burning:survival?.burning??!!observation.combat?.selfOnFire,
+-                  threat:!!observation.combat?.targets.some(t=>t.sight?.visible),progress:0,
++                  threat:challenge?.op==="dragon"||!!observation.combat?.targets.some(t=>t.sight?.visible),progress:0,
+                 },skill.network,sample?.());
+               const selected=routing.selection?.selected;
+               // A trial supplies task-specific inputs and verification. Never feed
+@@ -1126,7 +1138,9 @@
+               const ok =
+                 row?.result.status === "SUCCESS" &&
+                 verifyDelta(op, fixture, row.before!, row.after!);
++              if(ok&&challenge?.after)await course(challenge.after);
+               const decision: DecisionTrace = {
++                ...(challenge ? {expedition:{dimension:challenge.dimension,evidence:ok?challenge.after:undefined}}:{}),
+                 ...context,
+                 ...routing,
+                 skill: op,
+@@ -1942,11 +1956,14 @@
+             const survival = hierarchy
+               ? await bounded(hierarchy.observe(before, m.state, Object.keys(simulationMilestones)), 10000)
+               : undefined;
++            const vitals=game && m.env.survival?.();
++            const choice=game?await bounded(game.act(before,vitals?.air??20,!!vitals?.burning,
++              simulationDeaths,Object.keys(simulationMilestones)),60000):undefined;
+             const action = frame?.action ?? (
+               spec.component === "environment"
+                 ? {}
+                 : await bounded(
+-                    m.policy.act({...policyObservation(before, m.target, undefined, m.combatTargetId, !!spec.simulation || spec.stage==="pvp"),survival}),
++                    m.policy.act({...policyObservation(before, m.target, undefined, m.combatTargetId, !!spec.simulation || spec.stage==="pvp"),survival,...choice}),
+                     5000,
+                   ));
+             if (!frame) {
+@@ -1958,6 +1975,7 @@
+               Promise.resolve(m.env.observe(++m.state.ticks)),
+               5000,
+             );
++            game?.rewards.inventory(after);
+             await recordInputs(m.state.username, "after", after.inputs, episode);
+             let verifiedKills = 0;
+             let verifiedWin = false;
+@@ -2384,6 +2402,7 @@
+           const trial=survivalResult(spec.simulation,run.id,run.world.generationId,spec.seed,simulationClock,
+             Math.round(trainingElapsedMs),simulationDeaths,timingTick);
+           trial.milestones = simulationMilestones;
++          await game?.finish(trial);
+           await writeFile(resolve(dir,"survival.json"),JSON.stringify(trial));
+         }
+         const episodeRow = JSON.stringify({
+@@ -2448,6 +2467,7 @@
+       await completeTraining(checkpoint);
+     }
+   } finally {
++    game?.close();
+     hierarchy?.close();
+     combatStream?.close();
+     delete playback.manual;
+diff --git a/apps/dashboard/components/selector-reinforcement.tsx b/apps/dashboard/components/selector-reinforcement.tsx
+--- a/apps/dashboard/components/selector-reinforcement.tsx
++++ b/apps/dashboard/components/selector-reinforcement.tsx
+@@ -1,10 +1,12 @@
+ "use client";
+ 
+ import { useState } from "react";
++import gameRewards from "../../../packages/core/src/game-rewards.json";
+ import Link from "next/link";
+ import { Play } from "lucide-react";
+ import {
+   lessons,
++  fullGameLesson,
+   skillScenarios,
+   skillScenarioGroups,
+   operations,
+@@ -62,6 +64,7 @@
+       l.id === lesson ||
+       (physical && (lesson === "all" || group?.lessons.includes(l))),
+   );
++  const fullGame=!physical && lesson===fullGameLesson;
+   const active = jobs.some((j) => ["running", "paused"].includes(j.status));
+   const training = models.some((m) => m.status === "running");
+   const batches = jobs.filter(
+@@ -120,10 +123,19 @@
+             <>{sharedScenarios} of these exercises also appear in <Link href="/?view=training&stage=phase9">Phase 9</Link>.
+               Here, rewards train the selector. In Phase 9, held-out trials test the saved agent for qualification.</>
+           ) : (
+-            <>This controller trains on multi-step curriculum scenarios. Fresh survival worlds require the Phase 10 trainer update.
++            <>Scenarios use the curriculum world. Full-game attempts use fresh survival worlds on the dedicated simulation server.
+               Test a saved candidate in <Link href="/?view=training&stage=phase9">Phase 9</Link>.</>
+           )}
+         </p>
++        {fullGame && (
++          <details className={s.course} open>
++            <summary>Progress rewards · once per world</summary>
++            {Object.entries(gameRewards).map(([id, rule]) => (
++              <div key={id}><strong>{rule.label}</strong><span>+{rule.bonus.toFixed(2)}</span></div>
++            ))}
++            <p>Only verified progress counts. Dying or dropping items does not reset these rewards.</p>
++          </details>
++        )}
+         {!online ? (
+           <p role="status">Controller offline</p>
+         ) : (
+@@ -149,7 +161,7 @@
+           <Link href={setup + "&configure=1"} onNavigate={onConfigure}>
+             Phase 7B Configuration
+           </Link>
+-          . Prepare the curriculum world there before starting.
++          . Prepare the curriculum world for arena scenarios only.
+         </p>
+         <div className={s.form}>
+           <label>
+@@ -173,7 +185,10 @@
+           </label>
+           <label>
+             Scenario
+-            <select value={lesson} onChange={(e) => pick(e.target.value)}>
++            <select value={lesson} onChange={(e) => {
++              if (e.target.value === fullGameLesson) count(1);
++              pick(e.target.value);
++            }}>
+               {physical ? (
+                 <>
+                   <option value="all">
+@@ -201,6 +216,7 @@
+                     : "Choose a scenario"}
+                 </option>
+               )}
++              {!physical && <option value={fullGameLesson}>Full game · fresh survival worlds</option>}
+               {available.map((l) => (
+                 <option key={l.id} value={l.id}>
+                   {physical ? l.name : l.id + " · " + l.name}
+@@ -209,7 +225,7 @@
+             </select>
+           </label>
+           <label>
+-            {physical ? "Episodes per scenario" : "Episodes"}
++            {fullGame ? "Fresh worlds" : physical ? "Episodes per scenario" : "Episodes"}
+             <input
+               type="number"
+               min={1}
+@@ -303,7 +319,7 @@
+               active ||
+               training ||
+               !config ||
+-              !selected.length ||
++              (!fullGame && !selected.length) ||
+               !Number.isInteger(trials) ||
+               trials < 1 ||
+               trials > 200 ||
+@@ -314,13 +330,13 @@
+             onClick={() =>
+               act("/runs", {
+                 composition: agent,
+-                lesson: selected[0].id,
++                lesson: fullGame ? fullGameLesson : selected[0].id,
+                 scenarios: physical ? selected.map((l) => l.id) : undefined,
+                 mode: physical ? "Skill scenarios" : "End-to-end",
+                 trials,
+                 seed,
+                 agents: 1,
+-                ticks: 300,
++                ticks: fullGame ? 100000 : 300,
+                 difficulty: 2,
+               })
+             }
+@@ -331,7 +347,7 @@
+           {active || training ? (
+             <small>Another run is active</small>
+           ) : (
+-            <small>1 agent · difficulty 2 · 300 ticks per skill</small>
++            <small>{fullGame ? "1 agent · up to 100,000 control steps per world · reserves simulation server" : "1 agent · difficulty 2 · 300 ticks per skill"}</small>
+           )}
+         </div>
+       </section>
+@@ -377,6 +393,17 @@
+                 Parent {short(j.compositions[0].arbitration?.model)} ·{" "}
+                 {j.trials * j.agents * j.queue.length} episodes · seed {j.seed}
+               </p>
++              {j.fullGame && (
++                <details className={s.course}>
++                  <summary>Fresh worlds completed · {j.results.length} / {j.queue.length}</summary>
++                  {j.results.map((r, i) => (
++                    <div key={i}>
++                      <strong>World {i + 1} · +{r.progress?.reduce((sum,e)=>sum+gameRewards[e.id].bonus,0).toFixed(2) ?? "0.00"}</strong>
++                      <span>{r.progress?.map(e=>gameRewards[e.id].label).join(", ") || "No milestones earned"}</span>
++                    </div>
++                  ))}
++                </details>
++              )}
+               {physical && j.results.length > 0 && (
+                 <details className={s.course}>
+                   <summary>
+diff --git a/packages/agents/src/backends/expedition-trial.ts b/packages/agents/src/backends/expedition-trial.ts
+new file mode 100644
+--- /dev/null
++++ b/packages/agents/src/backends/expedition-trial.ts
+@@ -0,0 +1,226 @@
++import type { Bot } from "mineflayer";
++import { Vec3 } from "vec3";
++import type { Action } from "@mlcraft/core";
++import type { SkillFixture, SkillTrial } from "../../../core/src/phase3.js";
++import { arenaCellOrigin } from "../../../core/src/arenas.js";
++
++const dimension = (b: Bot) =>
++  String(b.game.dimension)
++    .replace(/^minecraft:/, "")
++    .replace(/^the_/, "");
++export async function expeditionTrial(
++  b: Bot,
++  f: SkillFixture,
++  index: number,
++  apply: (action: Action) => Promise<void>,
++): Promise<SkillTrial> {
++  const c = f.expedition!,
++    { op } = c;
++  const cell = arenaCellOrigin(f.arena, index);
++  const at = (x: number, z: number, y = 0) =>
++    new Vec3(cell.x + 1 + x, cell.y + 1 + y, cell.z + 1 + z);
++  const inside = (p: Vec3) =>
++    p.x >= cell.x + 1 &&
++    p.x < cell.x + 22 &&
++    p.z >= cell.z + 1 &&
++    p.z < cell.z + 22;
++  for (
++    let n = 0;
++    n < 100 &&
++    (dimension(b) !== c.dimension ||
++      !inside(b.entity.position) ||
++      !b.blockAt(at(10, 16, -1)));
++    n++
++  )
++    await b.waitForTicks(1);
++  if (dimension(b) !== c.dimension || !inside(b.entity.position))
++    throw Error("Expedition dimension did not synchronise");
++  const t = f.targets[0];
++  let point = at(t.x, t.z, t.y);
++  const block = (p: Vec3) => b.blockAt(p)?.name;
++  // Locate the arch and the approach to the frame from the loaded blocks.
++  if (op === "fortress" || op === "stronghold" || op === "room") {
++    const [name, z, y] =
++      op === "fortress"
++        ? (["nether_bricks", 5, -1] as const)
++        : op === "stronghold"
++          ? (["stone_bricks", 13, -1] as const)
++          : (["end_portal_frame", 11, 0] as const);
++    const find = () =>
++      Array.from({ length: 19 }, (_, i) => i + 1).find((x) =>
++        [-1, 0, 1].every((dx) => block(at(x + dx, z, y)) === name),
++      );
++    for (let i = 0; i < 60 && find() === undefined; i++)
++      await b.waitForTicks(1);
++    const x = find();
++    if (x === undefined) throw Error("Missing expedition landmark " + name);
++    point = at(x, op === "room" ? z + 2 : z);
++  }
++  const count = () =>
++    b.inventory
++      .items()
++      .filter((i) => i.name === f.item)
++      .reduce((n, i) => n + i.count, 0);
++  const initial = count();
++  let used = false,
++    error: string | undefined,
++    dragonId: number | undefined,
++    hit = false;
++  let shortcut: Vec3 | undefined,
++    crossed = false,
++    wrong = false;
++  if (op === "shortcut") {
++    const gaps = Array.from({ length: 21 }, (_, x) => at(x, 10)).filter(
++      (p) => block(p) === "air",
++    );
++    if (gaps.length !== 2) throw Error("Expected two candidate routes");
++    const cost = (p: Vec3) =>
++      p.distanceTo(b.entity.position) + p.distanceTo(point);
++    shortcut = gaps.sort((a, b) => cost(a) - cost(b))[0];
++  }
++  const portal =
++    op === "enterNether" || op === "returnNether"
++      ? "nether_portal"
++      : op === "enterEnd" || op === "exitEnd"
++        ? "end_portal"
++        : undefined;
++  const dragon = () =>
++    b.nearestEntity((e) => e.name === "ender_dragon" && inside(e.position));
++  if (op === "dragon") {
++    for (let i = 0; i < 50 && !dragon(); i++) await b.waitForTicks(1);
++    dragonId = dragon()?.id;
++    if (dragonId === undefined) throw Error("Controlled dragon did not spawn");
++  }
++  const onTick = () => {
++    if (!shortcut || crossed) return;
++    const here = b.entity.position.floored();
++    if (here.z === shortcut.z) {
++      crossed = here.x === shortcut.x;
++      wrong = !crossed;
++    }
++  };
++  b.on("physicsTick", onTick);
++  function inspect() {
++    const feet = b.entity.position;
++    const ref = op === "frame" ? point.offset(0, -1, 0) : point;
++    const target =
++      op === "dragon"
++        ? (dragon()?.position ?? point).offset(0, 1, 0)
++        : (shortcut && !crossed ? shortcut : ref).offset(
++            0.5,
++            ["frame", "insertEye", "light"].includes(op) ? 0.5 : 0,
++            0.5,
++          );
++    const inRange = feet.offset(0, 1.62, 0).distanceTo(target) < 4.45;
++    const aligned = b.blockAtCursor(4.5)?.position.equals(ref) ?? false;
++    let done = feet.distanceTo(target) < 1.1 && b.entity.onGround;
++    if (op === "shortcut")
++      done = done && crossed && !wrong && feet.z < shortcut!.z;
++    if (op === "fortress")
++      done = done && block(point.offset(0, -1, 0)) === "nether_bricks";
++    if (op === "stronghold")
++      done = done && block(point.offset(0, -1, 0)) === "stone_bricks";
++    if (op === "room") done = done && block(at(10, 11)) === "end_portal_frame";
++    if (op === "frame")
++      done = used && initial - count() === 1 && block(point) === "obsidian";
++    if (op === "light")
++      done = used && block(point.offset(0, 1, 0)) === "nether_portal";
++    if (op === "castEye") done = used && initial - count() === 1;
++    if (op === "insertEye")
++      done =
++        used && initial - count() === 1 && block(at(10, 9)) === "end_portal";
++    if (op === "dragon") done = hit && !b.entities[dragonId!];
++    if (op === "exitEnd")
++      done =
++        block(feet.floored()) === "smooth_stone_slab" &&
++        block(feet.floored().offset(0, -1, 0)) === "end_portal";
++    else if (portal)
++      done = [0, 0.5, 1].some(
++        (d) => block(feet.offset(0, d, 0).floored()) === portal,
++      );
++    return {
++      target,
++      expeditionTarget:
++        dragonId !== undefined && b.entities[dragonId]
++          ? { id: dragonId, type: "ender_dragon", position: target }
++          : undefined,
++      task: f.session.network,
++      step: f.session.step,
++      health: b.health,
++      food: b.food,
++      oxygen: b.oxygenLevel ?? 20,
++      aligned,
++      inRange,
++      visible: true,
++      held: b.heldItem?.name === f.item,
++      progress: done ? 1 : crossed ? 0.5 : 0,
++      done:
++        done && b.health > 0 && dimension(b) === c.dimension && inside(feet),
++      mounted: false,
++      submerged: false,
++      hungry: b.food < 18,
++      loaded: false,
++      fuelled: false,
++      ready: !wrong,
++      error: wrong ? "Took the longer route" : error,
++    };
++  }
++  async function hold() {
++    const item = b.inventory.items().find((i) => i.name === f.item);
++    if (!item) return false;
++    if (b.heldItem?.name !== f.item) await b.equip(item, "hand");
++    return true;
++  }
++  return {
++    inspect,
++    async apply(a) {
++      await apply({ look: a.look, controls: a.controls });
++      const s = inspect();
++      if (s.done) return;
++      try {
++        if (op === "dragon" && a.attack && s.inRange && (await hold())) {
++          const entity = dragon();
++          if (entity?.id === dragonId && entity) {
++            b.swingArm("right");
++            hit = true;
++          }
++        } else if (
++          op === "frame" &&
++          a.operation === "place" &&
++          s.inRange &&
++          s.aligned &&
++          (await hold())
++        ) {
++          const floor = b.blockAt(point.offset(0, -1, 0));
++          if (floor && block(point) === "air") {
++            used = true;
++            await b.placeBlock(floor, new Vec3(0, 1, 0));
++          }
++        } else if (a.operation === "activate") {
++          if (op === "castEye" && !used && (await hold())) {
++            used = true;
++            b.activateItem();
++          }
++          if (
++            (op === "insertEye" || op === "light") &&
++            s.inRange &&
++            s.aligned &&
++            (await hold())
++          ) {
++            const frame = b.blockAt(point);
++            if (frame) {
++              used = true;
++              await b.activateBlock(frame, new Vec3(0, 1, 0));
++            }
++          }
++        }
++      } catch (e) {
++        error = (e as Error).message;
++      }
++    },
++    async close() {
++      b.off("physicsTick", onTick);
++      await apply({});
++    },
++  };
++}
+diff --git a/packages/agents/src/backends/skill-trial.ts b/packages/agents/src/backends/skill-trial.ts
+--- a/packages/agents/src/backends/skill-trial.ts
++++ b/packages/agents/src/backends/skill-trial.ts
+@@ -1,3 +1,4 @@
++import {expeditionTrial} from "./expedition-trial.js";
+ import {playerTrial} from "./player-trial.js";
+ import { motorTracker,motorKeys,type MotorFrame } from "../../../core/src/motor-feedback.js";
+ import { travelTracker } from "../../../core/src/travel-feedback.js";
+@@ -55,6 +56,7 @@
+   index: number,
+   apply: (a: Action) => Promise<void>,
+ ): Promise<SkillTrial> {
++  if(f.expedition && !["log","planks"].includes(f.expedition.op))return expeditionTrial(b,f,index,apply);
+   if(f.player)return playerTrial(b,f,index,apply);
+   if(f.mining)return miningTrial(b,f,index,apply);
+   const { network: id, step: k } = f.session;
+diff --git a/packages/agents/src/survival-policy.ts b/packages/agents/src/survival-policy.ts
+--- a/packages/agents/src/survival-policy.ts
++++ b/packages/agents/src/survival-policy.ts
+@@ -343,6 +343,11 @@
+         selected =
+           intent.ranking.find((n) => eligible.includes(n)) ?? eligible[0];
+       }
++      if(o.fullGameSkill) {
++        selected=o.fullGameSkill;
++        if(!this.frozen.some(({c})=>(c.stage==="pvp"?"3D.1":c.skill?.network)===selected))
++          throw Error("Sampled survival skill is unavailable");
++      }
+       const choose = (pattern: RegExp) =>
+         this.frozen.find(({ c }) => pattern.test(c.skill?.network ?? c.stage));
+       const { policy, c } =
+@@ -391,7 +396,7 @@
+           fuelled: false,
+         },
+       });
+-      if (!o.survival && fight && dist < 3.5 && c.stage !== "pvp")
++      if (!o.fullGameSkill && !o.survival && fight && dist < 3.5 && c.stage !== "pvp")
+         a.attack = true;
+       if (
+         canDig &&
+@@ -405,7 +410,7 @@
+       if (food && b.food < 12 && !choose(/^3I|^3H/)) a.operation = "consume";
+       else if (!fight && o.tick % 20 === 0 && !choose(/^3E/))
+         a.operation = "craft";
+-      else if (!o.survival && eyes && o.tick % 80 === 0)
++      else if (!o.fullGameSkill && !o.survival && eyes && o.tick % 80 === 0)
+         a.operation = "activate";
+     }
+     if (a.operation === "equip")
+@@ -460,7 +465,7 @@
+         placement &&
+         block &&
+         (a.operation === "place" ||
+-          (!this.source.random && placement.name === "crafting_table"))
++          (!o.fullGameSkill && !this.source.random && placement.name === "crafting_table"))
+       ) {
+         await b
+           .equip(placement, "hand")
+diff --git a/packages/core/src/curriculum-fixtures.ts b/packages/core/src/curriculum-fixtures.ts
+--- a/packages/core/src/curriculum-fixtures.ts
++++ b/packages/core/src/curriculum-fixtures.ts
+@@ -1,3 +1,4 @@
++import { buildExpedition } from "./expeditions.js";
+ import { skillFixture } from "./skill-arenas.js";
+ import {
+   allLessons as lessons,
+@@ -32,6 +33,8 @@
+     job.heldOut,
+   );
+   const variant = job.difficulty === 1 ? 0 : scenarioSeed;
++  const expedition=buildExpedition(lesson,job,variant,agents);
++  if(expedition)return {...expedition,events:undefined,seed:scenarioSeed,replaySeed};
+   const dynamicSurvival =
+     !!job.composition.arbitration && ["9F.3", "9F.4"].includes(job.lesson);
+   const steps = (dynamicSurvival ? lesson.steps.slice(1) : lesson.steps).map(
+diff --git a/packages/core/src/curriculum.ts b/packages/core/src/curriculum.ts
+--- a/packages/core/src/curriculum.ts
++++ b/packages/core/src/curriculum.ts
+@@ -6,7 +6,7 @@
+   ArbitrationMetrics,
+   summarise,
+ } from "./arbitration.js";
+-export const curriculumVersion = 2;
++export const curriculumVersion = 3;
+ export const modes = [
+   "Practice",
+   "Evaluation",
+@@ -29,6 +29,23 @@
+   final: 80,
+ };
+ export const operations = {
++  survey: ["3B.1",0,"Leave the observed resource and revisit its site"],
++  shortcut: ["3B.1",0,"Choose the nearer gap through the wall"],
++  finishRoute: ["3B.1",0,"Reach the far side by the shorter route"],
++  approach: ["3B.1",0,"Approach the portal frame"],
++  frame: ["3F.1",0,"Complete the obsidian frame"],
++  light: ["3H.1",1,"Light the completed obsidian frame"],
++  enterNether: ["3B.1",0,"Cross the Nether threshold"],
++  fortress: ["3B.1",0,"Locate the Nether brick arch"],
++  returnNether: ["3B.1",0,"Return through the Nether portal"],
++  castEye: ["3H.1",1,"Launch an eye of ender"],
++  stronghold: ["3B.1",0,"Follow the eye to the stronghold"],
++  room: ["3B.1",0,"Locate the portal room"],
++  insertEye: ["3H.1",1,"Install the final eye of ender"],
++  enterEnd: ["3B.1",0,"Enter the active End portal"],
++  island: ["3B.1",0,"Approach the dragon landing site"],
++  dragon: ["3D.1",0,"Defeat the arena dragon"],
++  exitEnd: ["3B.1",0,"Cross the End exit portal"],
+   observe: ["3C.1", 0, "Acquire the coal target"],
+   walk: ["3B.1", 0, "Reach the marker"],
+   detour: ["3B.1", 2, "Navigate around the obstacle"],
+@@ -70,6 +87,9 @@
+ ];
+ export const curriculumGeneralists = [...new Set(curriculumTasks.map(phaseGeneralist))];
+ export type Op = keyof typeof operations;
++export const expeditionStarts = new Set<Op>([
++  "survey", "shortcut", "approach", "fortress", "castEye", "stronghold", "room", "island",
++]);
+ export type Phase9Id =
+   `phase9${"a" | "b" | "c" | "d" | "e" | "f" | "g" | "h" | "i" | "j" | "k" | "l" | "m" | "n"}`;
+ export type ScenarioSpec = {
+@@ -119,9 +139,8 @@
+     }),
+   };
+ }
+-const nether = "Requires fortress detection or verified portal travel",
+-  end = "Requires dragon and exit portal event verification",
+-  portal = "Requires a managed stronghold and portal transitions";
++const netherTrip: Op[] = ["approach","frame","light","enterNether","fortress","returnNether"];
++const endTrip: Op[] = ["castEye","stronghold","room","insertEye","enterEnd","island","dragon","exitEnd"];
+ export const curriculum = [
+   stage("a", "Component integration", [
+     [
+@@ -244,7 +263,7 @@
+     [
+       "Stale memory",
+       "Reject a missing resource and recover",
+-      "Requires a mid-episode terrain change",
++      ["survey","log"],
+     ],
+   ]),
+   stage("i", "Advanced planning", [
+@@ -256,12 +275,12 @@
+     [
+       "Compare routes",
+       "Choose the lower-cost feasible route",
+-      "Requires alternative route execution",
++      ["shortcut","finishRoute"],
+     ],
+     [
+       "Dependency recovery",
+       "Replace an inaccessible prerequisite",
+-      "Requires dynamic fixture changes",
++      ["survey","log","planks"],
+     ],
+     [
+       "Multiple objectives",
+@@ -281,7 +300,7 @@
+       "Collect a diamond using an iron pickaxe",
+       ["diamond"],
+     ],
+-    ["Prepare Nether entry", "Complete and activate a portal", portal],
++    ["Prepare Nether entry", "Complete and activate a portal", ["approach","frame","light"]],
+   ]),
+   stage(
+     "k",
+@@ -289,16 +308,16 @@
+     [
+       ["Nether navigation", "Reach a safe Nether waypoint", ["detour"]],
+       ["Nether supplies", "Collect the requested Nether supplies", ["quartz"]],
+-      ["Fortress", "Reach the target fortress", nether],
+-      ["Portal return", "Return through the entry portal", nether],
++      ["Fortress", "Reach the target fortress", ["fortress"]],
++      ["Portal return", "Return through the entry portal", ["fortress","returnNether"]],
+     ],
+     "Nether",
+   ),
+   stage("l", "Stronghold and portal progression", [
+     ["Prepare eyes", "Craft the required eyes", ["eyes"]],
+-    ["Locate stronghold", "Locate a stronghold using eyes", portal],
+-    ["Find portal room", "Reach the portal room", portal],
+-    ["Activate portal", "Enter the End through an activated portal", portal],
++    ["Locate stronghold", "Locate a stronghold using eyes", ["castEye","stronghold"]],
++    ["Find portal room", "Reach the portal room", ["stronghold","room"]],
++    ["Activate portal", "Enter the End through an activated portal", ["room","insertEye","enterEnd"]],
+   ]),
+   stage(
+     "m",
+@@ -310,8 +329,8 @@
+         "Reach the marked destination in the End",
+         ["detour"],
+       ],
+-      ["Dragon encounter", "Complete the controlled encounter", end],
+-      ["Exit portal", "Verify End return through the exit portal", end],
++      ["Dragon encounter", "Complete the controlled encounter", ["island","dragon"]],
++      ["Exit portal", "Verify End return through the exit portal", ["island","exitEnd"]],
+     ],
+     "End",
+   ),
+@@ -324,12 +343,12 @@
+         "Gather wood, craft planks, mine iron, smelt and store it",
+         ["log", "planks", "iron", "smelt", "storeIron"],
+       ],
+-      ["Nether expedition", "Complete a Nether round trip", nether],
+-      ["End expedition", "Complete the End objectives and return", end],
++      ["Nether expedition", "Complete a Nether round trip", netherTrip],
++      ["End expedition", "Complete the End objectives and return", endTrip],
+       [
+         "Cross-dimension exam",
+         "Complete the continuous progression route",
+-        portal,
++        [...netherTrip,...endTrip],
+       ],
+     ],
+     "Multiple",
+@@ -539,6 +558,7 @@
+   reason?: string;
+ };
+ export type EvaluationResult = {
++  progress?: import("./simulation.js").GameReward[];
+   lesson: string;
+   composition: string;
+   arbitration?: ReturnType<typeof summarise>;
+@@ -551,7 +571,9 @@
+   passed: boolean;
+   regression: boolean;
+ };
++export const fullGameLesson = "10.survival";
+ export type CurriculumRun = {
++  fullGame?: boolean;
+   matchedSeeds?: string[];
+   fineTuneSelector?: boolean;
+   version: number;
+diff --git a/packages/core/src/expeditions.ts b/packages/core/src/expeditions.ts
+new file mode 100644
+--- /dev/null
++++ b/packages/core/src/expeditions.ts
+@@ -0,0 +1,190 @@
++import { skillFixture } from "./skill-arenas.js";
++import {
++  expeditionStarts,
++  operations,
++  type CurriculumLesson,
++  type Op,
++  type Assignment,
++} from "./curriculum.js";
++import type { SkillFixture } from "./phase3.js";
++import type { ArenaPoint } from "./index.js";
++
++export type Challenge = {
++  op: Op;
++  side: number;
++  dimension: "overworld" | "nether" | "end";
++  before?: string;
++  after?: string;
++};
++
++// Every transition uses the same player. Only the initial setup may supply items.
++export function buildExpedition(
++  lesson: CurriculumLesson,
++  job: Assignment,
++  variant: number,
++  agents: number,
++) {
++  if (!expeditionStarts.has(lesson.steps[0])) return;
++  const side = (variant >>> 3) & 1,
++    sign = side ? 1 : -1;
++  const point = (x: number, z: number, y = 0): ArenaPoint => ({ x, y, z });
++  const initial = skillFixture(
++    { network: "3B.1", step: 0, population: Math.max(8, agents) },
++    variant,
++    1,
++    agents,
++    true,
++  );
++  const { arena, setup } = initial;
++  arena.origin = { x: 27000, y: 96, z: 27000 };
++  arena.gap = 12;
++  const board = arena.blueprint;
++  Object.assign(board, {
++    width: 21,
++    depth: 21,
++    height: 10,
++    spawn: point(10 + (variant % 3) - 1, 16),
++  });
++  let dimension: Challenge["dimension"] =
++    lesson.dimension === "End"
++      ? "end"
++      : lesson.dimension === "Nether"
++        ? "nether"
++        : "overworld";
++  if (dimension !== "overworld") arena.curriculumDimension = dimension;
++  const give = (item: string, count = 1) =>
++    setup.items.push({
++      item: "minecraft:" + item,
++      slot: setup.items.length,
++      count,
++    });
++  if (lesson.steps.includes("frame")) {
++    give("obsidian");
++    give("flint_and_steel");
++  }
++  const eyes = lesson.steps.filter(
++    (op) => op === "castEye" || op === "insertEye",
++  ).length;
++  if (eyes) give("ender_eye", eyes);
++  if (lesson.steps.includes("dragon")) give("diamond_sword");
++  if (lesson.steps.includes("survey")) {
++    board.regions.push({
++      block: "minecraft:oak_log",
++      from: point(10, 13),
++      to: point(10, 13, 1),
++    });
++  }
++  if (lesson.steps.includes("shortcut")) {
++    const gaps = [10 + 2 * sign, 10 - 7 * sign].sort((a, b) => a - b);
++    for (const [left, right] of [
++      [0, gaps[0] - 1],
++      [gaps[0] + 1, gaps[1] - 1],
++      [gaps[1] + 1, 20],
++    ])
++      board.regions.push({
++        block: "minecraft:stone",
++        from: point(left, 10),
++        to: point(right, 10, 3),
++      });
++  }
++  const steps = lesson.steps.map((op, i) => {
++    const [network, step] = operations[op],
++      source = job.composition.sources[network];
++    if (!source) throw Error("Missing champion " + network);
++    const session = { network, step, source, population: Math.max(8, agents) };
++    const f: SkillFixture = skillFixture(
++      network === "3D.1" ? { ...session, network: "3B.1" } : session,
++      variant,
++      1,
++      agents,
++      true,
++    );
++    Object.assign(f, { arena, setup, session, continuation: i > 0 });
++    const c: Challenge = { op, side, dimension };
++    f.expedition = c;
++    switch (op) {
++      case "survey":
++        f.targets = [point(10, 10)];
++        c.after = lesson.id === "9H.4" ? "deplete" : "obstruct";
++        break;
++      case "log":
++        f.targets = [point(10 + sign * 3, 9), point(10 + sign * 3, 9, 1)];
++        break;
++      case "planks":
++        break;
++      case "shortcut":
++        f.targets = [point(10, 4)];
++        break;
++      case "finishRoute":
++        f.targets = [point(10, 2)];
++        break;
++      case "approach":
++        c.before = "frame";
++        f.targets = [point(10, 13)];
++        break;
++      case "frame":
++        f.item = "obsidian";
++        f.targets = [point(10, 10)];
++        break;
++      case "light":
++        f.item = "flint_and_steel";
++        f.targets = [point(10, 10)];
++        break;
++      case "enterNether":
++        f.targets = [point(10, 10, 1)];
++        c.after = "nether";
++        dimension = "nether";
++        break;
++      case "fortress":
++        c.before = "fortress";
++        f.targets = [point(10 + sign * 5, 5)];
++        break;
++      case "returnNether":
++        f.targets = [point(10, 10, 1)];
++        c.after = "return";
++        dimension = "overworld";
++        break;
++      case "castEye":
++        c.before = "stronghold";
++        f.item = "ender_eye";
++        f.targets = [point(10 + sign * 5, 13)];
++        c.after = "eye";
++        break;
++      case "stronghold":
++        if (!i) c.before = "stronghold";
++        f.targets = [point(10 + sign * 5, 13)];
++        break;
++      case "room":
++        if (!i) c.before = "stronghold";
++        f.targets = [point(10, 13)];
++        break;
++      case "insertEye":
++        f.item = "ender_eye";
++        f.targets = [point(10, 11)];
++        break;
++      case "enterEnd":
++        f.targets = [point(10, 9)];
++        c.after = "end";
++        dimension = "end";
++        break;
++      case "island":
++        c.before = lesson.steps.includes("dragon") ? "dragon" : "fountain";
++        f.targets = [point(10, 12)];
++        break;
++      case "dragon":
++        f.item = "diamond_sword";
++        f.targets = [point(10, 9, 1)];
++        c.after = "kill";
++        break;
++      case "exitEnd":
++        f.targets = [point(10, 6)];
++        c.after = "exit";
++        dimension = "overworld";
++        break;
++      default:
++        throw Error("Unsupported expedition step " + op);
++    }
++    return { op, fixture: f };
++  });
++  return { arena, setup, steps };
++}
+diff --git a/packages/core/src/game-rewards.json b/packages/core/src/game-rewards.json
+new file mode 100644
+--- /dev/null
++++ b/packages/core/src/game-rewards.json
+@@ -0,0 +1,59 @@
++{
++  "stone": {
++    "label": "Stone tools",
++    "bonus": 0.05,
++    "items": [
++      "stone_pickaxe",
++      "stone_axe",
++      "stone_shovel",
++      "stone_hoe",
++      "stone_sword"
++    ],
++    "milestone": "stone-pick",
++    "advancement": "minecraft:story/upgrade_tools"
++  },
++  "iron": {
++    "label": "Iron equipment",
++    "bonus": 0.05,
++    "items": [
++      "iron_pickaxe",
++      "iron_axe",
++      "iron_shovel",
++      "iron_hoe",
++      "iron_sword",
++      "iron_helmet",
++      "iron_chestplate",
++      "iron_leggings",
++      "iron_boots"
++    ],
++    "milestone": "armor",
++    "advancement": "minecraft:story/obtain_armor"
++  },
++  "nether": {
++    "label": "Nether entry",
++    "bonus": 0.1,
++    "milestone": "enter-nether",
++    "dimension": "the_nether"
++  },
++  "rod": {
++    "label": "Blaze rod",
++    "bonus": 0.1,
++    "items": [
++      "blaze_rod"
++    ],
++    "milestone": "rod",
++    "advancement": "minecraft:nether/obtain_blaze_rod"
++  },
++  "stronghold": {
++    "label": "Stronghold discovery",
++    "bonus": 0.1,
++    "milestone": "stronghold",
++    "advancement": "minecraft:story/follow_ender_eye"
++  },
++  "end": {
++    "label": "End entry",
++    "bonus": 0.2,
++    "milestone": "enter-end",
++    "dimension": "the_end"
++  }
++}
+diff --git a/packages/core/src/index.ts b/packages/core/src/index.ts
+--- a/packages/core/src/index.ts
++++ b/packages/core/src/index.ts
+@@ -854,7 +854,7 @@
+   aim: number;
+   range: number;
+ }
+-export type CombatArenaOperation = `event:${number}:${import("./arbitration.js").Hazard|"safe"}` | "release" | number | `tick:${number}` | `stream:${number}:${string}`;
++export type CombatArenaOperation = `course:${number}:${string}:${number}` | `event:${number}:${import("./arbitration.js").Hazard|"safe"}` | "release" | number | `tick:${number}` | `stream:${number}:${string}`;
+ export type CombatArenaSnapshot = {
+   cells: { alive: number; kills: number; damage: number }[];
+   serverTick?: number;
+diff --git a/packages/core/src/inputs.ts b/packages/core/src/inputs.ts
+--- a/packages/core/src/inputs.ts
++++ b/packages/core/src/inputs.ts
+@@ -54,6 +54,7 @@
+   networkInputs?: { tick: number; names: string[]; values: number[] };
+ }
+ export interface PolicyObservation {
++  fullGameSkill?: import("./phase3.js").NetworkId;
+   /** Snapshot at the most recent curriculum selection. Per-tick inputs stay separate. */
+   decisionState?: import("./skill-selector.js").SkillState;
+   survival?: import("./simulation.js").SurvivalIntent;
+diff --git a/packages/core/src/phase3.ts b/packages/core/src/phase3.ts
+--- a/packages/core/src/phase3.ts
++++ b/packages/core/src/phase3.ts
+@@ -253,6 +253,7 @@
+   "3L.1": ["launch", "mount", "dismount"],
+ };
+ export interface SkillFixture {
++  expedition?: import("./expeditions.js").Challenge;
+   player?:import("./player-fixtures.js").PlayerTask;
+   motorTask?: import("./motor-lessons.js").MotorTask;
+   travel?: import("./travel-lessons.js").TravelTask;
+@@ -272,6 +273,7 @@
+   operations: Operation[];
+ }
+ export interface SkillFeedback {
++  expeditionTarget?: {id:number;type:string;position:ArenaPoint};
+   player?:{inputs:number[];objective:number;kind:string;failure?:string;evidence:string[]};
+   motorFeedback?: import("./motor-feedback.js").MotorFeedback;
+   travel?: import("./travel-feedback.js").TravelFeedback;
+diff --git a/packages/core/src/simulation.ts b/packages/core/src/simulation.ts
+--- a/packages/core/src/simulation.ts
++++ b/packages/core/src/simulation.ts
+@@ -25,6 +25,7 @@
+   controllers?: SavedController[];
+ };
+ export type SimulationTag = {
++  fullGame?: { composition: import("./curriculum.js").AgentComposition; ticks: number };
+   batch: string;
+   source: string;
+   offset: number;
+@@ -44,7 +45,15 @@
+   cursor: number;
+   child?: string;
+ }
++export type GameReward = {
++  id: keyof typeof import("./game-rewards.json");
++  tick: number;
++  source: "inventory" | "dimension" | "advancement";
++  evidence: string;
++};
+ export type SimulationTrial = {
++  progress?: GameReward[];
++  creditsMs?: number;
+   agent: string;
+   trial: number;
+   seed: number;
+@@ -125,6 +134,7 @@
+     dragonMs,
+     success,
+     ms: success ? credits : elapsed,
++    ...(tag.fullGame ? { creditsMs: credits, progress: [] } : {}),
+     deaths,
+     steps,
+     failure: success
+diff --git a/packages/core/src/skill-selector.ts b/packages/core/src/skill-selector.ts
+--- a/packages/core/src/skill-selector.ts
++++ b/packages/core/src/skill-selector.ts
+@@ -1,9 +1,13 @@
+ import { generalistIds, phaseGeneralist, type NetworkId } from "./phase3.ts";
+-import { lessons, operations, type Op } from "./curriculum.ts";
++import { expeditionStarts, lessons, operations, type Op } from "./curriculum.ts";
+ 
+ // These describe a task and what is known about it. No lesson, fixture, selected
+ // network, source checkpoint or teacher action is part of the feature vector.
+ const objectives = {
++  survey:"destination",shortcut:"destination",finishRoute:"destination",approach:"destination",
++  frame:"barrier",light:"passage",enterNether:"destination",fortress:"destination",returnNether:"return",
++  castEye:"eyes",stronghold:"destination",room:"destination",insertEye:"eyes",enterEnd:"destination",
++  island:"destination",dragon:"safety",exitEnd:"return",
+   observe: "inspect",
+   turn: "inspect",
+   walk: "destination",
+@@ -772,7 +776,8 @@
+   channel?: string;
+ }[] = [
+   ...lessons
+-    .filter((l) => !l.blocked && l.steps.length)
++    // Preserve the Phase 7A training distribution and existing label counts.
++    .filter((l) => !l.blocked && l.steps.length && !expeditionStarts.has(l.steps[0]))
+     .map((l) => ({
+       name: l.id + " · " + l.name,
+       steps: l.steps.map((op): Step => [
+diff --git a/plugins/viewer-guard/src/dev/rlcraft/viewer/Expeditions.java b/plugins/viewer-guard/src/dev/rlcraft/viewer/Expeditions.java
+new file mode 100644
+--- /dev/null
++++ b/plugins/viewer-guard/src/dev/rlcraft/viewer/Expeditions.java
+@@ -0,0 +1,195 @@
++package dev.rlcraft.viewer;
++
++import java.util.*;
++import org.bukkit.*;
++import org.bukkit.block.Block;
++import org.bukkit.block.BlockFace;
++import org.bukkit.block.data.type.EndPortalFrame;
++import org.bukkit.entity.*;
++import org.bukkit.event.*;
++import org.bukkit.event.entity.*;
++import org.bukkit.event.player.*;
++import org.bukkit.inventory.EquipmentSlot;
++import org.bukkit.plugin.java.JavaPlugin;
++
++/** Controlled Phase 9 fixtures. Only the console-owned arena can request transitions.
++ * A portal must be occupied in the source cell. The managed destination keeps the
++ * same player and inventory without creating uncontrolled vanilla portal links. */
++final class Expeditions implements Listener {
++    private final Map<UUID, Cell> players = new HashMap<>();
++    Expeditions(JavaPlugin plugin) {
++        Bukkit.getPluginManager().registerEvents(this,plugin);
++    }
++    void clear(String run) {
++        players.values().removeIf(c -> {
++            if (run!=null && !c.run.equals(run)) return false;
++            if(c.dragon!=null && c.dragon.isValid()) c.dragon.remove();
++            if(c.signal!=null && c.signal.isValid()) c.signal.remove();
++            return true;
++        });
++    }
++    private static void require(boolean present,String error) {
++        if(!present) throw new IllegalArgumentException(error);
++    }
++    private static final class Cell {
++        final String run;
++        final int x,y,z,sign;
++        World world;
++        EnderDragon dragon;
++        EnderSignal signal;
++        boolean defeated, stronghold;
++        int nextStrike;
++        Cell(String run, World world,int x,int y,int z,boolean right){
++            this.run=run;this.world=world;this.x=x;this.y=y;this.z=z;sign=right?1:-1;
++        }
++        boolean inside(Location pos) {
++            return pos.getWorld()==world && pos.getBlockX()>=x && pos.getBlockX()<x+21 &&
++                pos.getBlockY()>=y && pos.getBlockY()<y+10 && pos.getBlockZ()>=z && pos.getBlockZ()<z+21;
++        }
++        Block block(int a,int b,int h) {return world.getBlockAt(x+a,y+h,z+b);}
++        void put(int a,int b,int h,Material m) {block(a,b,h).setType(m,false);}
++        Location point(int a,int b,int h) {return block(a,b,h).getLocation().add(.5,0,.5);}
++        void netherFrame(boolean active) {
++            for(int a=9;a<=12;a++)for(int h=0;h<=4;h++){
++                boolean edge=a==9||a==12||h==0||h==4;
++                if(!active && h==0 && a==10)continue;
++                if(edge)put(a,10,h,Material.OBSIDIAN);
++                else if(active)put(a,10,h,Material.NETHER_PORTAL);
++            }
++        }
++        void frame(int a,int b,BlockFace face,boolean eye) {
++            EndPortalFrame f=(EndPortalFrame)Material.END_PORTAL_FRAME.createBlockData();
++            f.setFacing(face);f.setEye(eye);block(a,b,0).setBlockData(f,false);
++        }
++        void stronghold(){
++            stronghold=true;
++            int side=10+5*sign;
++            for(int i=-1;i<=1;i++){
++                put(side+i,13,-1,Material.STONE_BRICKS);
++                put(side+i,12,2,Material.MOSSY_STONE_BRICKS);
++                frame(10+i,7,BlockFace.SOUTH,true);
++                frame(10+i,11,BlockFace.NORTH,i!=0);
++                frame(8,9+i,BlockFace.EAST,true);
++                frame(12,9+i,BlockFace.WEST,true);
++            }
++        }
++        void fountain(){
++            // Direct End exit contact starts the vanilla credits before Paper
++            // delivers a cancellable portal event. Cover the trigger and verify
++            // the player's position on its walkable surface instead.
++            for(int i=9;i<=11;i++)for(int j=5;j<=7;j++){
++                put(i,j,-1,Material.END_PORTAL);
++                put(i,j,0,Material.SMOOTH_STONE_SLAB);
++            }
++        }
++        void travel(Player p, World.Environment from, World.Environment to,Material portal){
++            require(world.getEnvironment()==from,"Unexpected source dimension");
++            Location feet=p.getLocation();
++            boolean contact=from==World.Environment.THE_END
++                ? feet.getBlock().getType()==Material.SMOOTH_STONE_SLAB &&
++                  feet.getBlock().getRelative(BlockFace.DOWN).getType()==portal
++                : feet.getBlock().getType()==portal || feet.clone().add(0,1,0).getBlock().getType()==portal;
++            require(contact,"Missing server portal contact");
++            World destination=Bukkit.getWorlds().stream().filter(w->w.getEnvironment()==to).findFirst().orElseThrow();
++            for(Player other:destination.getPlayers()){
++                Location q=other.getLocation();
++                require(q.getX()<x-1 || q.getX()>=x+22 || q.getZ()<z-1 || q.getZ()>=z+22 ||
++                        q.getY()<y-1 || q.getY()>=y+11,"Occupied expedition destination");
++            }
++            world=destination;
++            Material floor=to==World.Environment.NETHER?Material.NETHERRACK:
++                to==World.Environment.THE_END?Material.END_STONE:Material.STONE;
++            for(int a=-1;a<=21;a++)for(int b=-1;b<=21;b++)for(int h=-1;h<=10;h++){
++                Material m=h<0?floor:a<0||a>20||b<0||b>20||h==10?Material.BARRIER:Material.AIR;
++                if(block(a,b,h).getType()!=m)put(a,b,h,m);
++            }
++            require(p.teleport(point(10,16,0)) && inside(p.getLocation()),"Missing destination arrival");
++        }
++    }
++    @EventHandler(priority=EventPriority.HIGHEST)
++    public void portal(PlayerPortalEvent e) {
++        Cell c=players.get(e.getPlayer().getUniqueId());
++        if(c!=null && c.inside(e.getFrom()))e.setCancelled(true);
++    }
++    @EventHandler(priority=EventPriority.HIGHEST)
++    public void eye(PlayerInteractEvent event) {
++        Player p=event.getPlayer(); Cell c=players.get(p.getUniqueId());
++        if(c==null || !c.stronghold || c.signal!=null || !c.inside(p.getLocation()) ||
++           event.getHand()!=EquipmentSlot.HAND || event.getMaterial()!=Material.ENDER_EYE ||
++           event.getAction()!=org.bukkit.event.block.Action.RIGHT_CLICK_AIR) return;
++        event.setCancelled(true);
++        EnderSignal eye=c.world.spawn(p.getEyeLocation(),EnderSignal.class);
++        eye.setTargetLocation(c.point(10+5*c.sign,13,2));eye.setDropItem(false);
++        c.signal=eye;
++        var hand=p.getInventory().getItemInMainHand();
++        hand.setAmount(hand.getAmount()-1);
++        p.getInventory().setItemInMainHand(hand);
++    }
++    // A stationary dragon has no reliable vanilla multipart hitbox. Score this
++    // encounter from the owner's aimed sword swings, never a client kill claim.
++    // Retire the fixture without advancing the world's vanilla dragon fight.
++    @EventHandler(priority=EventPriority.HIGHEST,ignoreCancelled=true)
++    public void strike(PlayerAnimationEvent event) {
++        Player p=event.getPlayer();
++        Cell c=players.get(p.getUniqueId());
++        if(c==null || c.dragon==null || !c.dragon.isValid() || c.defeated ||
++           event.getAnimationType()!=PlayerAnimationType.ARM_SWING || p.isDead() ||
++           !c.inside(p.getLocation()) || !c.inside(c.dragon.getLocation()) ||
++           p.getInventory().getItemInMainHand().getType()!=Material.DIAMOND_SWORD ||
++           Bukkit.getCurrentTick()<c.nextStrike) return;
++        Location eye=p.getEyeLocation();
++        var delta=c.dragon.getLocation().add(0,1,0).toVector().subtract(eye.toVector());
++        double distance=delta.length();
++        if(distance>3.5 || distance<0.01 || eye.getDirection().dot(delta.normalize())<0.85 ||
++           c.world.rayTraceBlocks(eye,delta,distance,FluidCollisionMode.NEVER,true)!=null) return;
++        c.nextStrike=Bukkit.getCurrentTick()+13;
++        if(c.dragon.getHealth()>6) c.dragon.setHealth(c.dragon.getHealth()-6);
++        else {
++            c.defeated=true;
++            c.dragon.remove();
++        }
++    }
++    void step(String run,Player p,World world,int x,int y,int z,String op,boolean right){
++        require(x>=27001 && x<=27246 && (x-27001)%35==0 && y==97 && z==27001,"Invalid expedition bounds");
++        Cell c=players.computeIfAbsent(p.getUniqueId(),id->new Cell(run,world,x,y,z,right));
++        require(c.run.equals(run)&&c.inside(p.getLocation())&&!p.isDead(),"Player left the expedition");
++        switch(op){
++            case "deplete","obstruct" -> {
++                for(int h=0;h<2;h++){
++                    require(c.block(10,13,h).getType()==Material.OAK_LOG,"Resource already changed");
++                    c.put(10,13,h,op.equals("deplete")?Material.AIR:Material.BEDROCK);
++                    c.put(10+3*c.sign,9,h,Material.OAK_LOG);
++                }
++            }
++            case "frame" -> c.netherFrame(false);
++            case "nether" -> c.travel(p,World.Environment.NORMAL,World.Environment.NETHER,Material.NETHER_PORTAL);
++            case "fortress" -> {
++                require(c.world.getEnvironment()==World.Environment.NETHER,"Expected the Nether");
++                c.netherFrame(true);
++                int a=10+5*c.sign;
++                for(int t=-1;t<=1;t++){
++                    c.put(a+t,5,-1,Material.NETHER_BRICKS);
++                    c.put(a+t,5,3,Material.NETHER_BRICKS);
++                    if(t!=0)for(int h=0;h<3;h++)c.put(a+t,5,h,Material.NETHER_BRICKS);
++                }
++            }
++            case "return" -> c.travel(p,World.Environment.NETHER,World.Environment.NORMAL,Material.NETHER_PORTAL);
++            case "stronghold" -> c.stronghold();
++            case "eye" -> require(c.signal!=null,"Missing eye launch");
++            case "end" -> c.travel(p,World.Environment.NORMAL,World.Environment.THE_END,Material.END_PORTAL);
++            case "dragon" -> {
++                require(c.world.getEnvironment()==World.Environment.THE_END&&c.dragon==null,"Invalid dragon encounter");
++                c.dragon=c.world.spawn(c.point(10,9,0),EnderDragon.class,d->{
++                    d.setAI(false);d.setGravity(false);d.setHealth(12);d.setPersistent(false);
++                });
++            }
++            case "kill" -> {
++                require(c.defeated,"Missing verified dragon defeat");
++                c.fountain();
++            }
++            case "fountain" -> c.fountain();
++            case "exit" -> c.travel(p,World.Environment.THE_END,World.Environment.NORMAL,Material.END_PORTAL);
++            default -> throw new IllegalArgumentException("Unknown expedition operation");
++        }
++    }
++}
+diff --git a/plugins/viewer-guard/src/dev/rlcraft/viewer/TrainingArenas.java b/plugins/viewer-guard/src/dev/rlcraft/viewer/TrainingArenas.java
+--- a/plugins/viewer-guard/src/dev/rlcraft/viewer/TrainingArenas.java
++++ b/plugins/viewer-guard/src/dev/rlcraft/viewer/TrainingArenas.java
+@@ -29,6 +29,7 @@
+ /** Console-only, bounded arena preparation. All block/entity mutations stay on the main thread. */
+ final class TrainingArenas implements Listener {
+     private final JavaPlugin plugin;
++    private final Expeditions courses;
+     private final Predicate<Player> viewer;
+     private final Map<String, Job> jobs = new HashMap<>();
+     private final Map<String, Plan> ready = new HashMap<>();
+@@ -42,6 +43,7 @@
+     private static final Set<String> MOB_TYPES = Set.of("cow", "pig", "sheep", "chicken", "rabbit", "wolf", "zombie", "skeleton", "spider", "husk", "drowned", "stray", "cave_spider", "creeper", "witch", "pillager", "vindicator", "ravager", "slime", "magma_cube", "blaze", "wither_skeleton", "zombified_piglin", "zoglin", "polar_bear", "llama");
+     TrainingArenas(JavaPlugin plugin, Predicate<Player> viewer) {
+         this.plugin = plugin; this.viewer = viewer;
++        this.courses = new Expeditions(plugin);
+         Bukkit.getPluginManager().registerEvents(this, plugin);
+         Bukkit.getMessenger().registerOutgoingPluginChannel(plugin, "rlcraft:boat");
+     }
+@@ -230,6 +232,7 @@
+             YamlConfiguration payload = new YamlConfiguration();
+             payload.loadFromString(new String(Base64.getUrlDecoder().decode(args[2]), StandardCharsets.UTF_8));
+             Plan plan = new Plan(args[1], payload); plan.checkPlayers();
++            courses.clear(args[1]);
+             ready.remove(args[1]);
+             Job job = new Job(args[0], plan); jobs.put(args[1], job); job.start();
+         } catch (Exception error) { result(args[0], String.valueOf(error.getMessage())); }
+@@ -268,6 +271,22 @@
+         if ((args.length != 2 && args.length != 3) || !args[0].matches("[a-f0-9-]{36}") || !args[1].matches("[a-f0-9-]{36}")) return false;
+         Plan plan = ready.get(args[1]);
+         if (plan == null) { plugin.getLogger().warning("RLCRAFT_ARENA_STATUS_ERROR " + args[0] + " Arena not ready"); return true; }
++        if (args.length == 3 && args[2].startsWith("course:")) {
++            try {
++                String[] fields = args[2].split(":");
++                int i = integer(Integer.valueOf(fields[1]),0,7);
++                Player player = plan.agent(i);
++                if (player==null || plan.combat || !plan.owned(player) || viewer.test(player) ||
++                    plan.width!=21 || plan.depth!=21 || plan.height!=10 || plan.cells.size()!=plan.agents)
++                    throw new IllegalArgumentException("Invalid expedition participant");
++                Point cell = plan.cells.get(i);
++                courses.step(plan.run,player,plan.world,cell.x+1,cell.y+1,cell.z+1,fields[2],fields[3].equals("1"));
++                publishCombatStatus(plan,args[0],Bukkit.getCurrentTick());
++            } catch(RuntimeException error) {
++                plugin.getLogger().warning("RLCRAFT_ARENA_STATUS_ERROR "+args[0]+" "+error.getMessage());
++            }
++            return true;
++        }
+         if (args.length == 3 && args[2].startsWith("event:")) {
+             try {
+                 String[] fields = args[2].split(":");
+@@ -541,9 +560,10 @@
+             return;
+         }
+     }
+-    void cancel(String run) { Job job = jobs.get(run); if (job != null) job.finish("Arena operation cancelled"); ready.remove(run); trackedMobs.entrySet().removeIf(entry -> entry.getValue().equals(run)); }
++    void cancel(String run) { courses.clear(run); Job job = jobs.get(run); if (job != null) job.finish("Arena operation cancelled"); ready.remove(run); trackedMobs.entrySet().removeIf(entry -> entry.getValue().equals(run)); }
+     void close() {
+         for (String run : new ArrayList<>(jobs.keySet())) cancel(run);
++        courses.clear(null);
+         ready.clear();
+         combatStreams.clear();
+         if (combatChannel != null) try { combatChannel.close(); } catch (IOException ignored) {}
+diff --git a/tests/arbitration.test.ts b/tests/arbitration.test.ts
+--- a/tests/arbitration.test.ts
++++ b/tests/arbitration.test.ts
+@@ -90,7 +90,7 @@
+ }
+ test("All arbitration fixtures support managed Mineflayer setups and disjoint held-out seeds", () => {
+   assert.equal(arbitrationLessons.length, 19);
+-  assert.equal(lessons.filter((l) => !l.blocked).length, 42);
++  assert.equal(lessons.filter((l) => !l.blocked).length, 56);
+   for (const l of [
+     ...arbitrationLessons,
+     ...lessons.filter((l) => l.stage === "phase9g"),
+diff --git a/tests/expeditions.test.ts b/tests/expeditions.test.ts
+new file mode 100644
+--- /dev/null
++++ b/tests/expeditions.test.ts
+@@ -0,0 +1,324 @@
++import { test } from "node:test";
++import assert from "node:assert/strict";
++import { randomUUID } from "node:crypto";
++import {
++  lessons,
++  fullGameLesson,
++  type CurriculumRun,
++} from "../packages/core/src/curriculum.js";
++import { buildScenario } from "../packages/core/src/curriculum-fixtures.js";
++import { arenaCellOrigin } from "../packages/core/src/arenas.js";
++import { expeditionTrial } from "../packages/agents/src/backends/expedition-trial.js";
++import { verifyGame, gameSeed } from "../apps/control/src/full-game.js";
++import { survivalResult } from "../packages/core/src/simulation.js";
++import { Vec3 } from "vec3";
++import { EventEmitter } from "node:events";
++import type { Run } from "@mlcraft/core";
++import type { Bot } from "mineflayer";
++import { registerCurriculum } from "../apps/control/src/curriculum-control.js";
++import { Store } from "../apps/control/src/store.js";
++import Fastify from "fastify";
++
++const composition = {
++  id: randomUUID(),
++  created: 0,
++  name: "sample",
++  hashes: { selector: "hash" },
++  sources: Object.fromEntries(
++    lessons.flatMap((l) => l.networks).map((id) => [id, randomUUID()]),
++  ),
++};
++const make = (lesson: string, seed = 31) =>
++  buildScenario(
++    {
++      parent: "p",
++      composition,
++      lesson,
++      offset: 0,
++      heldOut: false,
++      difficulty: 4,
++    },
++    seed,
++    1,
++    1,
++  );
++test("all 14 advanced courses have deterministic tasks and explicit evidence", () => {
++  const advanced = lessons.filter(
++    (l) => make(l.id).steps[0].fixture.expedition,
++  );
++  assert.deepEqual(
++    advanced.map((l) => l.id),
++    [
++      "9H.4",
++      "9I.2",
++      "9I.3",
++      "9J.4",
++      "9K.3",
++      "9K.4",
++      "9L.2",
++      "9L.3",
++      "9L.4",
++      "9M.3",
++      "9M.4",
++      "9N.2",
++      "9N.3",
++      "9N.4",
++    ],
++  );
++  for (const l of advanced) {
++    const sides = new Set<number>();
++    for (let seed = 1; seed < 24; seed++) {
++      const s = make(l.id, seed);
++      assert.deepEqual(make(l.id, s.replaySeed), s);
++      assert.deepEqual(
++        s.steps.map((x) => x.op),
++        l.steps,
++      );
++      for (const { fixture: f } of s.steps) {
++        sides.add(f.expedition!.side);
++        assert.equal(f.setup, s.setup);
++        assert.equal(f.arena, s.arena);
++        assert.ok(
++          f.targets.every((p) => p.x >= 0 && p.x < 21 && p.z >= 0 && p.z < 21),
++        );
++      }
++    }
++    assert.equal(sides.size, 2);
++  }
++  const { steps, setup } = make("9N.4");
++  assert.deepEqual(
++    steps.map((x) => x.fixture.expedition?.after).filter(Boolean),
++    ["nether", "return", "eye", "end", "kill", "exit"],
++  );
++  assert.equal(
++    setup.items.find((i) => i.item === "minecraft:ender_eye")?.count,
++    2,
++  );
++  assert.ok(!make("9I.3").setup.items.some((i) => i.item.endsWith("log")));
++  assert.throws(
++    () =>
++      buildScenario(
++        {
++          composition: { ...composition, sources: {} },
++          lesson: "9N.4",
++          parent: "p",
++          difficulty: 4,
++          offset: 0,
++          heldOut: false,
++        },
++        2,
++        1,
++        1,
++      ),
++    /Missing champion/,
++  );
++});
++
++function fakeBot(f: ReturnType<typeof make>["steps"][number]["fixture"]) {
++  const o = arenaCellOrigin(f.arena, 0);
++  const origin = new Vec3(o.x + 1, o.y + 1, o.z + 1);
++  let tile = "air";
++  const bot = Object.assign(new EventEmitter(), {
++    entity: { position: origin.offset(10.5, 0, 16.5), onGround: true },
++    game: { dimension: "overworld" },
++    health: 20,
++    food: 20,
++    inventory: { items: () => [] },
++    blockAtCursor: () => null,
++    blockAt: (p: Vec3) => ({ name: p.y < origin.y ? "stone" : tile }),
++  });
++  return {
++    bot: bot as unknown as Bot,
++    origin,
++    set: (name: string) => (tile = name),
++  };
++}
++test("portal contact requires the correct live block and living participant", async () => {
++  const f = make("9N.2").steps.find((s) => s.op === "enterNether")!.fixture;
++  const { bot, origin, set } = fakeBot(f);
++  const trial = await expeditionTrial(bot, f, 0, async () => {});
++  bot.entity.position = origin.offset(10.5, 1, 10.5);
++  assert.equal(trial.inspect().done, false);
++  set("end_portal");
++  assert.equal(trial.inspect().done, false);
++  set("nether_portal");
++  assert.equal(trial.inspect().done, true);
++  bot.health = 0;
++  assert.equal(trial.inspect().done, false);
++  await trial.close();
++  assert.equal(bot.listenerCount("physicsTick"), 0);
++});
++test("managed End exit requires a slab over a live portal", async () => {
++  const f = make("9M.4").steps.at(-1)!.fixture;
++  const { bot, origin } = fakeBot(f);
++  bot.game.dimension = "the_end" as typeof bot.game.dimension;
++  bot.entity.position = origin.offset(10.5, 0.5, 6.5);
++  let cover = "air",
++    base = "stone";
++  bot.blockAt = ((p: Vec3) => ({
++    name: p.y < origin.y ? base : cover,
++  })) as Bot["blockAt"];
++  const trial = await expeditionTrial(bot, f, 0, async () => {});
++  cover = "smooth_stone_slab";
++  assert.equal(trial.inspect().done, false);
++  base = "end_portal";
++  assert.equal(trial.inspect().done, true);
++  cover = "air";
++  assert.equal(trial.inspect().done, false);
++  await trial.close();
++});
++test("shortcut gate requires a real crossing and rejects the longer gap", async () => {
++  const f = make("9I.2").steps[0].fixture;
++  for (const valid of [false, true]) {
++    const { bot, origin } = fakeBot(f);
++    const sign = f.expedition!.side ? 1 : -1;
++    bot.blockAt = ((p: Vec3) => ({
++      name:
++        p.z !== origin.z + 10 ||
++        [10 + 2 * sign, 10 - 7 * sign].includes(p.x - origin.x)
++          ? "air"
++          : "stone",
++    })) as Bot["blockAt"];
++    const trial = await expeditionTrial(bot, f, 0, async () => {});
++    bot.entity.position = origin.offset(
++      10.5 + (valid ? 2 : -7) * sign,
++      0,
++      10.5,
++    );
++    bot.emit("physicsTick");
++    bot.entity.position = origin.offset(10.5, 0, 4.5);
++    assert.equal(trial.inspect().done, valid);
++    await trial.close();
++  }
++});
++test("full-game attempts bind the world, parent and full survival horizon", () => {
++  const batch = {
++    id: "batch",
++    compositions: [composition],
++    seed: 0,
++    cursor: 0,
++    ticks: 40,
++  } as unknown as CurriculumRun;
++  const tag = {
++    batch: batch.id,
++    source: composition.id,
++    offset: 0,
++    fullGame: { composition, ticks: 40 },
++    agent: { id: composition.id, name: "demo" },
++  };
++  const run = {
++    id: "child",
++    spec: {
++      stage: "survival",
++      component: "evaluation",
++      mode: "minecraft",
++      agents: 1,
++      episodes: 1,
++      seed: 1,
++      simulation: tag,
++    },
++    world: { settings: { type: "survival", seed: "1" }, generationId: "gen" },
++  } as unknown as Run;
++  const trial = survivalResult(
++    tag,
++    "child",
++    "gen",
++    1,
++    { startedAt: 0, splits: {} },
++    1234,
++    0,
++    40,
++  );
++  assert.equal(gameSeed(0, 0), 1);
++  assert.notEqual(gameSeed(0, 1), 1);
++  assert.equal(verifyGame(batch, run, trial).success, false);
++  for (const update of [
++    { steps: 39 },
++    { trial: 2 },
++    { success: true },
++    { generation: "other" },
++    { agent: "other" },
++    { seed: 3 },
++    { child: "stale" },
++  ])
++    assert.throws(() => verifyGame(batch, run, { ...trial, ...update }));
++  const win = {
++    ...trial,
++    steps: 32,
++    endMs: 10,
++    dragonMs: 234,
++    creditsMs: trial.ms,
++    success: true,
++  };
++  assert.equal(verifyGame(batch, run, win).success, true);
++  assert.throws(() => verifyGame(batch, run, { ...win, creditsMs: undefined }));
++  assert.equal(
++    verifyGame(batch, run, { ...trial, endMs: 10, dragonMs: 234 }).success,
++    false,
++  );
++  assert.throws(() => verifyGame(batch, run, { ...win, dragonMs: 2 }));
++  assert.throws(() => verifyGame(batch, run, { ...win, steps: 41 }));
++});
++test("only explicit solo Phase 10 requests reserve full survival episodes", async () => {
++  const app = Fastify(),
++    store = new Store(":memory:");
++  let busy = true;
++  const model = randomUUID();
++  const selector = { id: model, kind: "skill-selector", status: "completed" };
++  const agent = { ...composition, arbitration: { model } };
++  store.saveCurriculum("selector", selector);
++  store.saveCurriculum("composition", agent);
++  const close = registerCurriculum(
++    app,
++    store,
++    {} as never,
++    "",
++    async () => {
++      throw Error("no launch");
++    },
++    async () => ({ ready: false, reason: "no arena" }),
++    {
++      adapter: {} as never,
++      scheduler: {} as never,
++      reserve: () => {},
++      busy: () => busy,
++    },
++  );
++  try {
++    const start = (extra = {}) =>
++      app.inject({
++        url: "/curriculum/runs",
++        method: "POST",
++        payload: {
++          composition: composition.id,
++          lesson: fullGameLesson,
++          mode: "End-to-end",
++          agents: 1,
++          seed: 0,
++          trials: 2,
++          ticks: 100000,
++          difficulty: 2,
++          ...extra,
++        },
++      });
++    assert.match((await start()).body, /idle simulation/);
++    busy = false;
++    for (const bad of [
++      { agents: 2 },
++      { mode: "Practice" },
++      { fineTuneSelector: false },
++      { ticks: 100001 },
++      { lesson: "9A.3" },
++    ])
++      assert.ok((await start(bad)).statusCode >= 400);
++    const r = (await start()).json();
++    assert.equal(r.fullGame, true);
++    assert.equal(r.fineTuneSelector, true);
++    assert.equal(r.trials, 1);
++    assert.deepEqual(r.queue, [fullGameLesson, fullGameLesson]);
++  } finally {
++    await close();
++    await app.close();
++    store.close();
++  }
++});
+diff --git a/tests/full_game_test.py b/tests/full_game_test.py
+new file mode 100644
+--- /dev/null
++++ b/tests/full_game_test.py
+@@ -0,0 +1,122 @@
++import hashlib
++import json
++import tempfile
++import unittest
++from pathlib import Path
++
++from scripts.learning.selector_reinforce import train, trajectories
++
++
++class FullGameTest(unittest.TestCase):
++    def test_six_bonuses_change_the_selector_update_without_recording_a_win(self):
++        with tempfile.TemporaryDirectory() as temp:
++            root = Path(temp)
++            child = root / "game"
++            parent = root / "arbitration" / "parent"
++            child.mkdir()
++            parent.mkdir(parents=True)
++            model = dict(version=2, schema="schema", catalogue=["3B.1", "3C.1"],
++                         hashes={"3B.1": "b", "3C.1": "c"}, vocabulary=[],
++                         hidden=[[0.1]], bias=[0.0], head=[[0.0], [0.0]], offset=[0.0, 0.0])
++            raw = json.dumps(model).encode()
++            (parent / "model.json").write_bytes(raw)
++            meta = dict(seed=8, lesson="10.survival", episode=1, child="game",
++                        agent="player", heldOut=False, composition="agent")
++            outcome = dict(meta, steps=2, success=False, survived=True, ms=1000)
++            (child / "curriculum.jsonl").write_text(json.dumps(outcome))
++            decisions = [dict(meta, tick=t, selectorSchema="schema", selectorInput={"features": [1]},
++                              selection={"selected": "3B.1", "behaviorProbability": 0.5})
++                         for t in (0, 20)]
++            (child / "decisions.jsonl").write_text("\n".join(map(json.dumps, decisions)))
++            events = [
++                dict(id="stone", tick=0, source="inventory", evidence="stone_pickaxe"),
++                dict(id="iron", tick=0, source="inventory", evidence="iron_pickaxe"),
++                dict(id="nether", tick=0, source="dimension", evidence="the_nether"),
++                dict(id="rod", tick=20, source="inventory", evidence="blaze_rod"),
++                dict(id="stronghold", tick=20, source="advancement",
++                     evidence="minecraft:story/follow_ender_eye"),
++                dict(id="end", tick=20, source="dimension", evidence="the_end"),
++            ]
++
++            def update(name, progress):
++                directory = parent.parent / name
++                directory.mkdir()
++                proof = dict(agent="agent", seed=8, generation="gen", child="game", steps=30,
++                             success=False, deaths=0, ms=1000, progress=progress,
++                             milestones={"enter-nether": 10, "stronghold": 400, "enter-end": 500},
++                             netherMs=10, endMs=500)
++                (child / "survival.json").write_text(json.dumps(proof))
++                data = dict(episodes=1, composition="agent", stage="10", parent="parent",
++                            parentHash=hashlib.sha256(raw).hexdigest(), hashes=model["hashes"],
++                            children=["game"], lessons=["10.survival"], runs=["batch"],
++                            progressByChild={"game": progress})
++                (directory / "input.json").write_text(json.dumps(data))
++                train(directory)
++                return json.loads((directory / "model.json").read_text())
++
++            baseline = update("baseline", [])
++            shaped = update("shaped", events)
++            self.assertAlmostEqual(shaped["meanReward"] - baseline["meanReward"], 0.60)
++            self.assertEqual(shaped["successRate"], 0)
++            self.assertGreater(shaped["offset"][0], baseline["offset"][0])
++            self.assertEqual((parent / "model.json").read_bytes(), raw)
++
++    def test_matches_survival_evidence_before_training(self):
++        with tempfile.TemporaryDirectory() as temp:
++            child = Path(temp) / "game"
++            child.mkdir()
++            data = dict(episodes=1, composition="parent", stage="10", progressByChild={"game": []})
++            meta = dict(seed=8, lesson="10.survival", episode=1, child="game",
++                        agent="player", heldOut=False, composition="parent")
++            outcome = dict(meta, steps=2, survived=True, success=False, ms=4200)
++            proof = dict(seed=8, generation="world", child="game", agent="parent", progress=[],
++                         steps=30, deaths=0, success=False, ms=4200)
++            (child / "curriculum.jsonl").write_text(json.dumps(outcome))
++            (child / "survival.json").write_text(json.dumps(proof))
++
++            def read(ticks):
++                rows = [dict(meta, tick=t, selectorSchema="schema",
++                             selection={"selected": "3C.1"}, selectorInput={}) for t in ticks]
++                (child / "decisions.jsonl").write_text("\n".join(map(json.dumps, rows)))
++                return list(trajectories(child.parent, data, {"schema": "schema"},
++                                         "game", "10.survival"))
++
++            baseline, total, success = read([0, 20])[0]
++            self.assertEqual(len(baseline), 2)
++            self.assertAlmostEqual(total, -0.61)
++            self.assertFalse(success)
++            for ticks in [[0], [0, 0], [0, 30], [20, 0]]:
++                with self.assertRaises(ValueError):
++                    read(ticks)
++            stone = dict(id="stone", tick=0, source="inventory", evidence="stone_pickaxe")
++            end = dict(id="end", tick=20, source="dimension", evidence="the_end")
++
++            def ledger(events, **changes):
++                data["progressByChild"]["game"] = events
++                updated = dict(proof, progress=events, milestones={"enter-end": 3000}, endMs=3000)
++                updated.update(changes)
++                (child / "survival.json").write_text(json.dumps(updated))
++                return read([0, 20])[0]
++
++            first, reward, _ = ledger([stone])
++            self.assertAlmostEqual(reward, total + 0.05)
++            self.assertEqual(first[0], baseline[0])  # Later decision gets no earlier bonus.
++            self.assertAlmostEqual(first[1][1], baseline[1][1] + 0.05)
++            both, reward, won = ledger([stone, end])
++            self.assertFalse(won)
++            self.assertAlmostEqual(reward, total + 0.25)
++            self.assertAlmostEqual(both[0][1], baseline[0][1] + 0.2)
++            self.assertAlmostEqual(both[1][1], baseline[1][1] + 0.05 + 0.99 * 0.2)
++            for events in [[stone, stone], [dict(stone, tick=5)], [dict(stone, id="fake")],
++                           [dict(stone, evidence="dirt")], [end, stone], [dict(end, source="setup")]]:
++                with self.assertRaises(ValueError):
++                    ledger(events)
++            with self.assertRaises(ValueError):
++                ledger([end], endMs=1)
++            with self.assertRaises(ValueError):
++                ledger([stone], progress=[])
++            data["progressByChild"]["game"] = []
++            for change in [dict(seed=42), dict(deaths=1), dict(success=True)]:
++                (child / "survival.json").write_text(json.dumps({**proof, **change}))
++                with self.assertRaises(ValueError):
++                    read([0, 20])
+diff --git a/tests/game-rewards.test.ts b/tests/game-rewards.test.ts
+new file mode 100644
+--- /dev/null
++++ b/tests/game-rewards.test.ts
+@@ -0,0 +1,177 @@
++import { test } from "node:test";
++import assert from "node:assert/strict";
++import { EventEmitter } from "node:events";
++import { Vec3 } from "vec3";
++import type { Bot } from "mineflayer";
++import type { Observation, ProgressEvidence } from "@mlcraft/core";
++import { MinecraftProgress } from "../packages/agents/src/progression.js";
++import {
++  gameRewards,
++  verifyRewards,
++} from "../apps/control/src/game-rewards.js";
++import schedule from "../packages/core/src/game-rewards.json" with { type: "json" };
++import type { SimulationTrial } from "../packages/core/src/simulation.js";
++import { lessons, skillScenarios } from "../packages/core/src/curriculum.js";
++
++function observe(inventory: Record<string, number>, gameMode = "survival") {
++  return {
++    inventory,
++    inputs: {
++      channels: { "world.game": { status: "ready", data: { gameMode } } },
++    },
++  } as unknown as Observation;
++}
++test("7B shares 21 exercises with the 56-lesson curriculum", () => {
++  const overlap = skillScenarios.filter((s) =>
++    lessons.some((l) => l.id === s.id),
++  );
++  assert.equal(skillScenarios.length, 45);
++  assert.equal(lessons.length, 56);
++  assert.equal(overlap.length, 21);
++});
++test("six full-game rewards follow live inventory, dimension and advancement evidence", () => {
++  const ledger = gameRewards();
++  const client = new EventEmitter();
++  const bot = Object.assign(new EventEmitter(), {
++    _client: client,
++    version: "1.18.1",
++    game: { gameMode: "survival", dimension: "overworld" },
++    entity: { position: new Vec3(0, 64, 0) },
++    inventory: { slots: [] },
++    blockAt: () => null,
++  });
++  const milestones: Record<string, number> = {};
++  let time = 0;
++  const tracker = new MinecraftProgress(bot as unknown as Bot, (e) => {
++    if (e.origin === "live") milestones[e.milestoneId] ??= time;
++    ledger.progress(e, time);
++  });
++  const advance = (packet: unknown) =>
++    client.emit("packet", packet, { state: "play", name: "advancements" });
++  try {
++    advance({ reset: true });
++    tracker.setOrigin("live");
++    ledger.inventory(observe({}));
++    ledger.select(0);
++    ledger.inventory(
++      observe({ stone_axe: 1, stone_pickaxe: 1, iron_ingot: 5 }),
++    );
++    ledger.select(20);
++    ledger.inventory(observe({ iron_helmet: 1 }));
++    ledger.inventory(observe({}));
++    ledger.inventory(observe({ iron_pickaxe: 1, stone_sword: 2 }));
++    time = 50;
++    bot.game.dimension = "the_nether";
++    tracker.sample();
++    bot.game.dimension = "overworld";
++    tracker.sample();
++    bot.game.dimension = "the_nether";
++    tracker.sample();
++    ledger.select(40);
++    ledger.inventory(observe({ blaze_rod: 6 }));
++    ledger.inventory(observe({ blaze_rod: 1 }));
++    time = 60;
++    const key = "minecraft:story/follow_ender_eye";
++    advance({
++      advancementMapping: [{ key, value: { requirements: [["enter"]] } }],
++      progressMapping: [
++        {
++          key,
++          value: [{ criterionIdentifier: "enter", criterionProgress: 1 }],
++        },
++      ],
++    });
++    tracker.sample();
++    time = 80;
++    ledger.select(60);
++    bot.game.dimension = "the_end";
++    tracker.sample();
++    const trial = {
++      steps: 80,
++      ms: 100,
++      progress: ledger.events,
++      milestones,
++      netherMs: 50,
++      endMs: 80,
++    } as SimulationTrial;
++    assert.deepEqual(
++      verifyRewards(trial).map((r) => [r.id, r.tick]),
++      [
++        ["stone", 0],
++        ["iron", 20],
++        ["nether", 20],
++        ["rod", 40],
++        ["stronghold", 40],
++        ["end", 60],
++      ],
++    );
++    assert.equal(
++      ledger.events.reduce(
++        (n, r) => n + Math.round(schedule[r.id].bonus * 100),
++        0,
++      ),
++      60,
++    );
++    assert.throws(() => verifyRewards({ ...trial, endMs: 88 }));
++    assert.throws(() =>
++      verifyRewards({
++        ...trial,
++        progress: [...ledger.events, ledger.events[5]],
++      }),
++    );
++    assert.throws(() =>
++      verifyRewards({
++        ...trial,
++        progress: [{ ...ledger.events[0], evidence: "dirt" }],
++      }),
++    );
++    assert.throws(() =>
++      verifyRewards({
++        ...trial,
++        progress: [{ ...ledger.events[0], tick: 80 }],
++      }),
++    );
++  } finally {
++    tracker.close();
++  }
++});
++test("setup, non-survival, invalid and repeated evidence cannot farm bonuses", () => {
++  const ledger = gameRewards();
++  ledger.inventory(observe({ stone_pickaxe: 1 }));
++  ledger.select(0);
++  ledger.inventory(observe({ iron_sword: 1 }, "creative"));
++  ledger.inventory(observe({}));
++  ledger.inventory(
++    observe({
++      stone_pickaxe: 1,
++      iron_sword: 1,
++      iron_ingot: 64,
++      blaze_powder: 1,
++    }),
++  );
++  const event: ProgressEvidence = {
++    at: 100,
++    milestoneId: "stronghold",
++    source: "advancement",
++    origin: "live",
++    gameMode: "survival",
++    detail: "Completed minecraft:story/follow_ender_eye",
++  };
++  for (const origin of ["setup", "existing"] as const)
++    ledger.progress({ ...event, origin }, 100);
++  ledger.progress({ ...event, gameMode: "spectator" }, 100);
++  ledger.progress(
++    { ...event, detail: "Completed minecraft:story/enter_the_end" },
++    100,
++  );
++  ledger.progress({ ...event, milestoneId: "enter-nether" }, 100);
++  ledger.progress(event, -1);
++  assert.equal(ledger.events.length, 0);
++  ledger.progress(event, 200);
++  ledger.select(20);
++  ledger.progress(event, 250);
++  assert.deepEqual(
++    ledger.events.map((r) => r.tick),
++    [0],
++  );
++});
+diff --git a/docs/arbitration.md b/docs/arbitration.md
+--- a/docs/arbitration.md
++++ b/docs/arbitration.md
+@@ -4,7 +4,7 @@
+ 
+ ## 7A · Supervised pre-training
+ 
+-1. Select **Train classifier** to build an independent CPU checkpoint. The 233 lessons include 42 runnable curriculum chains, 13 short integration examples, 26 paired decisions and 152 interruptions. For example, a wood objective can require mining, retrieving supplies from a remembered cache, picking up a visible drop or responding to a nearby threat. The source task IDs are training labels and never enter the input vector.
++1. Select **Train classifier** to build an independent CPU checkpoint. The 233 classifier lessons include the original 42 curriculum chains, 13 short integration examples, 26 paired decisions and 152 interruptions. For example, a wood objective can require mining, retrieving supplies from a remembered cache, picking up a visible drop or responding to a nearby threat. The source task IDs are training labels and never enter the input vector.
+ 2. In **Test a decision**, choose a scenario group, select a lesson and change the step to inspect the saved model's scores. This preview uses a synthetic observation with all twelve skills available. Validation holds out entire task and interruption combinations, plus unseen variations of other lessons. It measures classification on generated examples. It does not measure Minecraft success.
+ 3. Expand **Include saved practice data** to add labelled decisions from successful, surviving practice episodes recorded in 7B Arena lessons or Phase 9. Evaluation, comparison and failed episodes are excluded. The trainer checks matching checkpoint hashes across practice runs.
+ 4. Choose **Use in a new 7B agent** to open 7B Configuration. Attach frozen skill checkpoints, save the composition and compare it against a baseline on matched scenarios. Training never promotes the classifier automatically or changes an active player training run.
+@@ -25,6 +25,8 @@
+ 
+ Open [Phase 7B](http://localhost:3000/?view=training&stage=phase4r). Save a 7A selector or a previous 7B candidate with at least two frozen skill networks in [Configuration](http://localhost:3000/?view=training&stage=phase4r&configure=1). Prepare the managed curriculum world. The dashboard shows which skills each scenario needs.
+ 
++Phase 7B shares 21 scenarios with the 56-lesson Phase 9 curriculum. In 7B, sampled choices update the skill selector after a batch. In Phase 9, Evaluation uses held-out seeds to test a saved composition with frozen weights. A 7B training result cannot qualify a Phase 9 lesson.
++
+ The course has 45 scenarios across crafting, tools and storage, navigation and memory, supplies and livestock, environmental emergencies, and interrupted work. The same planks goal can start with logs in hand or require gathering wood first. Other scenarios inject hunger, fire, water, a blocked target or a hostile encounter during a task. A trial checks the resulting world state, inventory changes and applicable event evidence.
+ 
+ Choose one scenario, a group or every compatible scenario. The default is three episodes per scenario with different seeds. One frozen selector samples decisions throughout the course. Failed attempts contribute to the update. The controller verifies each completed scenario and records its child run ID, excluding incomplete retries. One REINFORCE update combines all verified episodes using the rewards below. A separate 7B checkpoint retains the parent hash. The results describe the training attempts, so use a new agent to evaluate the candidate on fresh seeds.
+@@ -33,12 +35,41 @@
+ 
+ ## Required Phase 10 reinforcement learning
+ 
+-[End-to-end learning](http://localhost:3000/?view=training&stage=phase10) refines a saved selector on every run using an integrated Minecraft practice batch. The full-game trainer is still planned. Current runs cover multi-step Phase 9 scenarios in the managed curriculum world. The actor starts from the saved Phase 7 weights or a previous Phase 10 candidate.
++[End-to-end learning](http://localhost:3000/?view=training&stage=phase10) refines a saved selector on every run using an integrated Minecraft practice batch. Choose a multi-step Phase 9 scenario or **Full game · fresh survival worlds**. The actor starts from the saved Phase 7 weights or a previous Phase 10 candidate.
+ 
+-1. Save an agent with the selector, at least two player skill checkpoints and any desired input encoders. Prepare the curriculum world in Configuration.
++1. Save an agent with the selector, at least two player skill checkpoints and any desired input encoders. For scenarios, prepare the curriculum world in Configuration. For full games, leave the dedicated simulation server idle and ensure the managed Paper installation is ready.
+ 2. In Phase 10, choose the saved agent, scenario, episode count and seed. Each decision samples from the installed skills using a softmax temperature of 2. Other modes retain greedy selection. The skill policies and input models stay frozen.
+ 3. After the episodes finish, one REINFORCE update uses the sampled decisions and discounted returns. Completion earns +1, surviving a failed attempt earns −0.6 and death earns −1. Each decision costs 0.005 and the discount is 0.99. Failed attempts contribute to the gradient. The trainer verifies the parent hash and the probability of each sampled action under the frozen parent. It excludes evaluation, comparison and ordinary practice data.
+ 4. Training saves a separate candidate with parent ID and hash, batch ID, mean reward and training completion rate. These statistics describe the parent during exploration. Evaluate the candidate separately in a new agent on held-out scenarios before choosing it for another batch. No model is automatically promoted.
++
++### Full survival training
++
++The dashboard starts with one fresh world and a limit of 100,000 control steps per world. Each attempt uses one agent in normal survival with structures, a new world generation and a deterministic seed. The simulation server is reserved during the attempt. The selector samples an installed skill every 20 control steps and when a hazard, death, hunger threshold or milestone changes. Existing survival actions execute the sampled skill. A win requires End entry, dragon defeat and the server finish signal in that order. A timeout counts as a failed attempt. Deaths affect the survival reward. Only the selector is updated.
++
++#### Progress rewards
++
++Only full survival training awards these bonuses. Each applies once per world, including across deaths. A first observation with preloaded equipment earns no inventory bonus. A second tool, another portal crossing or a dropped and recovered item cannot repeat a bonus.
++
++| First verified milestone | Bonus | Evidence |
++| --- | ---: | --- |
++| Stone tools | +0.05 | Stone pickaxe, axe, shovel, hoe or sword in live inventory, or the stone tool advancement |
++| Iron equipment | +0.05 | Iron tool, sword or armour in live inventory, or the iron armour advancement |
++| Nether entry | +0.10 | Live Nether dimension split |
++| Blaze rod | +0.10 | First rod in inventory or the rod advancement |
++| Stronghold discovery | +0.10 | Completed `minecraft:story/follow_ender_eye` advancement |
++| End entry | +0.20 | Live End dimension split |
++
++The selector receives credit at the decision active when the evidence arrives. Earlier decisions receive discounted credit. Later decisions cannot claim past milestones. The maximum bonus is +0.60 before terminal reward and decision costs. The bonus changes neither win detection nor qualification. Phase 7B, Phase 9, Phase 10 scenario training and speedrunning retain their existing scoring.
++
++The dashboard lists progress per world. The worker records the decision tick and source in `survival.json`. The trainer matches each event to a sampled decision and the controller's verified result, then looks up the bonus in `packages/core/src/game-rewards.json`. An altered ledger, duplicate award or invalid source fails the update.
++
++For a shorter smoke test, post the following JSON to `/curriculum/runs` with a saved composition ID. The survival limit is 20 to 100,000 steps per world. Scenario limits remain unchanged.
++
++```json
++{"composition":"<saved composition UUID>","lesson":"10.survival","mode":"End-to-end","trials":1,"agents":1,"ticks":1000,"difficulty":2,"seed":17}
++```
++
++Inspect each child's `survival.json`, `decisions.jsonl` and `curriculum.jsonl`. The controller checks the world, parent, episode and finish evidence. The trainer checks the sampled decisions against the parent and survival outcome. A saved candidate confirms that an update completed. Use separate evaluations to measure play quality.
+ 
+ Start a run with `POST /curriculum/runs` and `mode` set to `End-to-end`. The controller always runs the selector update after collecting episodes. Phase 10 stays incomplete until the controller validates and saves the new checkpoint. The dashboard checks off Phase 10 automatically. If updating fails after a complete batch, retry with `POST /arbitration/models` using `{"kind":"selector-rl","runs":["<batch UUID>"]}`. A retry starts from the original parent.
+ 
+diff --git a/docs/curriculum.md b/docs/curriculum.md
+--- a/docs/curriculum.md
++++ b/docs/curriculum.md
+@@ -28,13 +28,14 @@
+ 
+ ## Coverage
+ 
+-42 lessons have executable scenarios. A runnable scenario still needs its required checkpoints and a ready world. The remaining 14 have explicit blockers.
++Version 3 includes all 56 lessons. Each still requires its frozen checkpoints and a compatible managed server. Rebuild the viewer guard plugin and restart Paper before using the new lessons. Earlier records remain in the store. Qualification is specific to the curriculum version.
+ 
+-| Lessons | Missing capability |
++| Lessons | Evidence in the new exercises |
+ | --- | --- |
+-| 9H.4, 9I.2â€“3 | Changing terrain and alternative route or dependency execution |
+-| 9J.4, 9K.3â€“4, 9L.2â€“4 | Fortress and stronghold search, managed portal travel |
+-| 9M.3â€“4 | Dragon and exit portal events |
+-| 9N.2â€“4 | Continuous expeditions across dimensions |
++| 9H.4, 9I.2–3 | An observed resource disappears, a route must cross the shorter opening, or a blocked prerequisite must be replaced. |
++| 9J.4, 9K.3–4 | Complete and light a frame, find a Nether brick landmark, use the return portal. |
++| 9L.2–4 | Cast an eye, locate stronghold landmarks, fill the missing frame and enter the End. |
++| 9M.3–4 | Land two aimed sword strikes on the controlled dragon or reach the covered exit portal. |
++| 9N.2–4 | Complete a Nether, End or combined expedition with one inventory and one player. |
+ 
+-Full qualification is unavailable while these blockers remain. Use individual evaluations to run supported lessons beyond the first blocker. Isolated Nether and End trials verify the active dimension and use controlled arena geometry.
++These exercises use seeded, bounded cells, supplied materials and managed destinations. The course provides movement targets, including the lower-cost gap. The player must physically complete each action. The plugin checks portal contact and carries the player to a protected cell in the next dimension. The exit uses a slab over a live portal to prevent vanilla credits from interrupting the trial. The eye points to a built landmark and the dragon is a stationary target with a server-verified reach, line of sight and strike cooldown. Passing these exercises does not establish independent navigation, unrestricted combat or full survival completion. Use [Phase 10](arbitration.md) for fresh survival worlds.
+diff --git a/scripts/learning/selector_reinforce.py b/scripts/learning/selector_reinforce.py
+--- a/scripts/learning/selector_reinforce.py
++++ b/scripts/learning/selector_reinforce.py
+@@ -8,6 +8,40 @@
+ 
+ import torch
+ from torch import nn
++
++
++def progress_returns(data, proof, child, ticks):
++    """Credit each verified first occurrence to the skill that earned it."""
++    events = proof.get("progress")
++    checked = data.get("progressByChild", {}).get(child)
++    if data.get("stage") != "10" or not isinstance(events, list) or events != checked:
++        raise ValueError("Missing or changed full-game progression ledger")
++    path = Path(__file__).resolve().parents[2] / "packages/core/src/game-rewards.json"
++    schedule = json.loads(path.read_text(encoding="utf8"))
++    seen = set()
++    gains = defaultdict(float)
++    previous = 0
++    for event in events:
++        key, tick = event["id"], event["tick"]
++        if (key not in schedule or key in seen or type(tick) is not int or
++                tick < previous or tick not in ticks):
++            raise ValueError("Invalid progression reward or decision tick")
++        rule = schedule[key]
++        source, evidence = event["source"], event["evidence"]
++        elapsed = proof.get("milestones", {}).get(rule["milestone"])
++        live = type(elapsed) in (int, float) and math.isfinite(elapsed) and elapsed >= 0
++        if not (
++            (source == "inventory" and evidence in rule.get("items", [])) or
++            (source == "advancement" and live and "advancement" in rule and
++             rule["advancement"] == evidence) or
++            (source == "dimension" and live and "dimension" in rule and
++             rule["dimension"] == evidence and elapsed == proof.get(key + "Ms"))
++        ):
++            raise ValueError("Unverified progression evidence")
++        gains[tick] += rule["bonus"]
++        previous = tick
++        seen.add(key)
++    return gains
+ 
+ 
+ def trajectories(root, data, model, child, lesson):
+@@ -27,25 +61,49 @@
+         if key in outcomes or not all(isinstance(row[k], bool) for k in ("success", "survived")):
+             raise ValueError("Invalid episode outcome")
+         outcomes[key] = row
++    game = lesson == "10.survival"
++    if game:
++        proof = json.loads((path / "survival.json").read_text())
++        if (len(outcomes) != 1 or proof["agent"] != data["composition"] or
++                proof["child"] != child or not proof["generation"] or proof["steps"] < 1):
++            raise ValueError("Missing full-game evidence")
++        last_tick = -1
++        decision_ticks = []
+     decisions = defaultdict(list)
+     for key, row in records("decisions"):
+         if row.get("selectorSchema") != model["schema"] or not row.get("selection"):
+             raise ValueError("Missing selector policy observation")
++        if game:
++            tick = row["tick"]
++            if (row["seed"] != proof["seed"] or not isinstance(tick, int) or
++                    not last_tick < tick < proof["steps"]):
++                raise ValueError("Invalid full-game decision sequence")
++            last_tick = tick
++            decision_ticks.append(tick)
+         decisions[key].append((row["selectorInput"], row["selection"]))
+     if not outcomes or outcomes.keys() != decisions.keys() or len(outcomes) != data["episodes"]:
+         raise ValueError("Incomplete rollout batch")
+ 
+     for key, outcome in outcomes.items():
++        if game and (key[1] != 1 or outcome["steps"] != len(decisions[key]) or
++                     outcome["seed"] != proof["seed"] or outcome["ms"] != proof["ms"] or
++                     outcome["success"] != proof["success"] or
++                     outcome["survived"] != (proof["deaths"] == 0)):
++            raise ValueError("Full-game outcome differs from survival evidence")
+         # Terminal reward and a per-decision cost give earlier choices credit
+         # for later completion, survival and efficient use of the skills.
+         reward = -1.0 if not outcome["survived"] else 1.0 if outcome["success"] else -0.6
++        gains = progress_returns(data, proof, child, set(decision_ticks)) if game else {}
+         future = reward
+         steps = []
+-        for row in reversed(decisions[key]):
++        for i in range(len(decisions[key]) - 1, -1, -1):
++            row = decisions[key][i]
++            if game:
++                future += gains.get(decision_ticks[i], 0.0)
+             future -= 0.005
+             steps.append((row, future))
+             future *= 0.99
+-        yield steps, reward - 0.005 * len(steps), outcome["success"]
++        yield steps, reward + sum(gains.values()) - 0.005 * len(steps), outcome["success"]
+ 
+ 
+ def train(directory):

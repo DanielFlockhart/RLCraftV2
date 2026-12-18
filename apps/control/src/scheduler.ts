@@ -30,14 +30,15 @@ import { initialPlayback, changePlayback } from "./playback.js";
 import { DEFAULT_AGENT_SETUP } from "@mlcraft/core";
 import { arenaSpawn } from "../../../packages/core/src/arenas.js";
 import { agentSetupSchema } from "./agent-setup.js";
+import {previewAllowed,type PreviewRequest} from "../../../packages/core/src/preview.js";
 export class Scheduler {
  private pilotCalls=new Map<string,{run:string;finish:(m:Extract<WorkerMessage,{type:"pilot-result"}>)=>void}>();
- pilot(id:string,username:string,pilot:import("../../../packages/core/src/interaction.js").SkillRequest){
+ pilot(id:string,username:string,pilot:PreviewRequest){
    const child=this.workers.get(id),run=this.store.getRun(id);
-   if(!child?.connected||run?.status!=="running"||!run.spec.preview||run.spec.backend!=="mineflayer"||this.pilotCalls.size)throw Error("Preview unavailable or pilot busy");
+   if(!child?.connected||run?.status!=="running"||!previewAllowed(run.spec)||this.pilotCalls.size)throw Error("Preview unavailable or pilot busy");
    const requestId=randomUUID();
    return new Promise<import("../../../packages/core/src/interaction.js").SkillResult>((accept,reject)=>{
-     const timer=setTimeout(()=>{this.pilotCalls.delete(requestId);reject(Error("Pilot outcome unconfirmed"))},30000);
+     const timer=setTimeout(()=>{this.pilotCalls.delete(requestId);reject(Error("Pilot outcome unconfirmed"))},pilot.skill==="SMELT"?105000:30000);
      this.pilotCalls.set(requestId,{run:id,finish:m=>{
        clearTimeout(timer);this.pilotCalls.delete(requestId);
        if(m.result)accept(m.result);else reject(Error(m.error||"Pilot unavailable"));

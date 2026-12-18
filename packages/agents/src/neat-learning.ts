@@ -1,4 +1,5 @@
 import { neatSchemaMigration } from "./neat-schema.js";
+import { actionIdentity, actionPaths, editRates, phaseOutputs, rehearsalOrder, type ScoredTrial } from "./neat-selection.js";
 import type { Action, ModelInspection, PolicyObservation, RunSpec } from "@mlcraft/core";
 import {
   MOTOR_TRIALS_PER_EVOLUTION,
@@ -159,6 +160,9 @@ export abstract class NeatPopulation<Behavior> {
   protected trialWins = new Set<number>();
   protected trialBehaviors = new Map<number, Behavior>();
   protected trainingBehaviors = new Map<number, Behavior[]>();
+  private exercises = new Map<number, NonNullable<import("@mlcraft/core").Transition["skillExercise"]>>();
+  private scores = new Map<number,ScoredTrial[]>();
+  private readonly activeOutputs?: number[];
   protected behaviorNiches = 0;
   protected behaviorPreserved = 0;
   protected overflowImmigrants = 0;
@@ -210,6 +214,8 @@ export abstract class NeatPopulation<Behavior> {
     private weightMutationRate = mutationRates.weight,
   ) {
     this.state = spec.seed >>> 0;
+    if(spec.skill?.neatRevision===2 || spec.combatNeatRevision===2)
+      this.activeOutputs=phaseOutputs(spec,inputCount);
     this.nextNode = inputCount + outputCount + 1;
   }
 
@@ -235,7 +241,10 @@ export abstract class NeatPopulation<Behavior> {
     return this.innovations.get(key)!;
   }
   protected initial(): Genome {
-    const family = this.evolutionVersion === 3 ? seedFamily(() => this.random()) : undefined;
+    const sparse = this.activeOutputs && this.random() < .25;
+    const sparseCount = sparse ? Math.floor(this.random() * 9) : 0;
+    const family = sparse ? { count: sparseCount, depth: Math.min(2, sparseCount), feedback: 0 }
+      : this.evolutionVersion === 3 ? seedFamily(() => this.random()) : undefined;
     const hiddenNodes = family?.count ?? Math.floor(this.random() * (seedTopology.maxHiddenNodes + 1));
     const connectionChance = MIN_INITIAL_CONNECTION_CHANCE +
       this.random() * (MAX_INITIAL_CONNECTION_CHANCE - MIN_INITIAL_CONNECTION_CHANCE);
@@ -246,7 +255,9 @@ export abstract class NeatPopulation<Behavior> {
     const connections: Connection[] = [];
     for (let from = 0; from <= this.inputCount; from++)
       for (let output = 0; output < this.outputCount; output++) {
-        if (from !== this.inputCount && this.random() >= connectionChance)
+        if (from !== this.inputCount && (sparse
+            ? !this.activeOutputs!.includes(this.inputCount+1+output) || this.random() >= .12
+            : this.random() >= connectionChance))
           continue;
         connections.push({
           innovation: this.innovation(from, this.inputCount + 1 + output),
@@ -396,13 +407,15 @@ export abstract class NeatPopulation<Behavior> {
     return network.outputs.map((slot) => slot === undefined ? 0 : values[slot]);
   }
 
-  observe(index: number, reward: number, won = false, behavior?: Behavior) {
+  observe(index: number, reward: number, won = false, behavior?: Behavior,
+    exercise?:import("@mlcraft/core").Transition["skillExercise"]) {
     const candidate = this.assigned.get(index);
     if (candidate !== undefined) {
       this.trialRewards.set(
         candidate,
         (this.trialRewards.get(candidate) ?? 0) + reward,
       );
+      if (exercise) this.exercises.set(candidate,exercise);
       if (won) this.trialWins.add(candidate);
       if (behavior) this.trialBehaviors.set(candidate, behavior);
     }
@@ -429,8 +442,12 @@ export abstract class NeatPopulation<Behavior> {
     const weightRate = this.weightRate(genome);
     const v3 = this.evolutionVersion === 3;
     const rates = v3 ? { ...mutationRates, ...structural } : mutationRates;
+    const active=this.activeOutputs && structural===standardRates
+      ? actionPaths(genome,this.activeOutputs) : undefined;
+    const ratesByPath=editRates(genome.connections.length,active?.size??0,weightRate);
     for (const connection of genome.connections) {
-      if (this.random() >= weightRate) continue;
+      const probability=active?.has(connection.innovation) ? ratesByPath.active : ratesByPath.other;
+      if (this.random() >= probability) continue;
       connection.weight = this.random() < rates.weightReset
         ? this.random() * 2 - 1
         : clamp(connection.weight + (this.random() * 2 - 1) * rates.weightStep, -4, 4);
@@ -516,7 +533,9 @@ export abstract class NeatPopulation<Behavior> {
     );
     const longest = this.evolutionVersion === 3 && this.random() < .4 ? paths(genome).longest : undefined;
     const deep = longest && available.filter(e => longest.has(e.innovation));
-    const candidates = deep?.length ? deep : available;
+    const active=this.activeOutputs && this.random()<.75 ? actionPaths(genome,this.activeOutputs) : undefined;
+    const focused=active && available.filter(e=>active.has(e.innovation));
+    const candidates = focused?.length ? focused : deep?.length ? deep : available;
     let edge = candidates[Math.floor(this.random() * candidates.length)];
     for (let i = 0; edge && i < count; i++) {
       const from = genome.nodes.find(n => n.id === edge.from)!.depth;
@@ -670,6 +689,9 @@ export abstract class NeatPopulation<Behavior> {
           compatible: (a,b) => this.distance(weightsOf(a),weightsOf(b)) <= this.compatibilityThreshold * 1.15,
           behavior: i => this.signature(this.trainingBehaviors.get(i) ?? []),
           recall: this.recall,
+          actionKey: this.activeOutputs ? g=>actionIdentity(g,this.activeOutputs!) : undefined,
+          rehearsal: this.activeOutputs ? rehearsalOrder(this.genomes,this.scores) : undefined,
+          scores: this.activeOutputs && this.spec.skill ? this.scores : undefined,
           adaptiveCombat: this.spec.stage === "pvp" || this.spec.stage === "skill",
           breed: (a,b,rates) => {
             if (rates === standardRates && this.random() < 0.2) {
@@ -709,6 +731,7 @@ export abstract class NeatPopulation<Behavior> {
       this.species = this.lineages.length;
       this.evaluated.clear();
       this.trainingBehaviors.clear();
+      this.scores.clear();
       this.generation++;
       return;
     }
@@ -867,6 +890,12 @@ export abstract class NeatPopulation<Behavior> {
         this.genomes[candidate].fitness +=
           (this.trialRewards.get(candidate) ?? 0) / (MOTOR_TRIALS_PER_EVOLUTION - 1);
         if (this.trialWins.has(candidate)) this.genomes[candidate].wins++;
+        const exercise=this.exercises.get(candidate);
+        if(this.activeOutputs && exercise) {
+          const row=this.scores.get(candidate)??[];
+          row[trial.scenario]={...exercise,won:this.trialWins.has(candidate),reward:this.trialRewards.get(candidate)??0};
+          this.scores.set(candidate,row);
+        }
         const behavior = this.trialBehaviors.get(candidate);
         if (behavior) {
           const earlier = this.trainingBehaviors.get(candidate) ?? [];
@@ -878,6 +907,7 @@ export abstract class NeatPopulation<Behavior> {
       this.evaluated.set(candidate, scenarios);
     }
     this.assigned.clear();
+    this.exercises.clear();
     this.trialRewards.clear();
     this.trialWins.clear();
     this.trialBehaviors.clear();
@@ -926,6 +956,10 @@ export abstract class NeatPopulation<Behavior> {
     inputNames: readonly string[],
     outputNames: readonly string[],
   ) {
+    const count = genome.connections.length;
+    const reachable = this.activeOutputs ? actionPaths(genome, this.activeOutputs).size : 0;
+    const rates = editRates(count, reachable, this.weightRate(genome));
+    const expectedWeightEdits = reachable * rates.active + (count - reachable) * rates.other;
     const firstHiddenNode = this.inputCount + 1 + this.outputCount;
     const enabledConnections = genome.connections.filter((connection) => connection.enabled);
     // The transport also limits the serialized inspection to 128 KiB.
@@ -965,8 +999,9 @@ export abstract class NeatPopulation<Behavior> {
         freshGenomeMaxHiddenDepth: seedTopology.maxHiddenDepth,
         weightMutationRate: this.weightMutationRate,
         ...(this.evolutionVersion === 3 ? {
-          effectiveWeightMutationRate: this.weightRate(genome),
-          expectedWeightEdits: genome.connections.length * this.weightRate(genome),
+          effectiveWeightMutationRate: count ? expectedWeightEdits / count : this.weightRate(genome),
+          expectedWeightEdits,
+          ...(this.activeOutputs ? { activeActionConnections: reachable, activeWeightMutationRate: rates.active } : {}),
           structureOnlyChance: 0.2,
         } : {}),
         weightMutationStep: mutationRates.weightStep,
@@ -1065,6 +1100,7 @@ export abstract class NeatPopulation<Behavior> {
       );
       this.heldoutRewards = new Map(saved.heldoutRewards ?? []);
       this.trainingBehaviors = new Map(saved.trainingBehaviors ?? []);
+      if (this.activeOutputs && !transfer) this.scores=new Map(saved.scoredExercises??[]);
       this.behaviorNiches = Number(checkpoint.behaviorNiches) || 0;
       this.behaviorPreserved = Number(checkpoint.behaviorPreserved) || 0;
       this.overflowImmigrants = Number(checkpoint.overflowImmigrants) || 0;
@@ -1088,6 +1124,20 @@ export abstract class NeatPopulation<Behavior> {
         saved.hasChampion && checkpoint.champion
           ? { ...structuredClone(checkpoint.champion), wins: Number(checkpoint.champion.wins) || 0 }
           : undefined;
+      // Historical fitness and archive records belong to the old reward
+      // scale. Keep their history, genes, species IDs and random stream.
+      if (this.activeOutputs && saved.neatRevision !== 2 && !transfer) {
+        if (this.evaluated.size) throw Error("Upgrade NEAT only on a completed generation");
+        this.diversity.record = undefined;
+        this.diversity.stale = 0;
+        this.diversity.archive = [];
+        this.lastGlobalImproved = this.generation;
+        for (const lineage of this.lineages) {
+          lineage.bestFitness = 0;
+          lineage.bestWins = -1;
+          lineage.lastImproved = this.generation;
+        }
+      }
       if (transfer) {
         this.episode =
           this.generation * this.trial(1).episodesPerEvolution;
@@ -1323,6 +1373,7 @@ export abstract class NeatPopulation<Behavior> {
         ]),
         heldoutRewards: [...this.heldoutRewards],
         trainingBehaviors: [...this.trainingBehaviors],
+        ...(this.activeOutputs ? {neatRevision:2,scoredExercises:[...this.scores]} : {}),
         heldoutPopulationMeanReward: this.heldoutPopulationMeanReward,
         nextSpeciesId: this.nextSpeciesId,
         lastGlobalImproved: this.lastGlobalImproved,

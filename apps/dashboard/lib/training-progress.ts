@@ -1,4 +1,4 @@
-import { stageCode } from "./training-stages";
+import { roleStages, stageCode } from "./training-stages";
 import {
   arbitrationComponents,
   curriculumComponents,
@@ -47,22 +47,20 @@ import {
 export function isWorkspaceStage(id?: string): id is MemoryStage {
   return !!id && Object.hasOwn(memoryStages, id);
 }
+function roleCard(id: keyof typeof roleStages): [string, string] {
+  const {name, description} = roleStages[id];
+  return [name, description];
+}
+
 export const components = {
   ...memoryStages,
   ...curriculumComponents,
   ...arbitrationComponents,
-  phase4b: [
-    "Supervised pre-training",
-    "Select a skill from goals, observed surroundings, player state, memory and plans.",
-  ],
-  phase4r: [
-    "Reinforcement learning",
-    "Refine skill selection through goal-driven Minecraft scenarios.",
-  ],
-  phase10: [
-    "End-to-end learning",
-    "Every run updates the Phase 7 selector through reinforcement learning.",
-  ],
+  phase4b: roleCard("phase4b"),
+  phase4r: roleCard("phase4r"),
+  phase9: roleCard("phase9"),
+  phase10: roleCard("phase10"),
+  phase11: ["Sticking point detection", "Find recurring failures and recommend focused retraining."],
   phase12: [
     "Speedrunning",
     "Minimise full-game completion time after consistent survival wins.",
@@ -188,6 +186,7 @@ export type Plan = {
     lastSuccessRate?: number;
     lastWinRate?: number;
     evaluationWinRate?: number;
+    failedReviews?: number;
   }[];
 };
 
@@ -246,8 +245,18 @@ export function active(status: Progress["status"]) {
   return ["running", "queued", "pausing", "paused"].includes(status);
 }
 
+// The same 9A–9N lesson can be a selector rollout or a frozen assessment.
+// Use the recorded training intent before looking at the lesson prefix.
+export function assessmentRuns<T extends {fineTuneSelector?: boolean; queue: string[]}>(
+  runs: T[], arena: boolean,
+) {
+  return runs.filter((run) =>
+    !run.fineTuneSelector && run.queue[0]?.startsWith(arena ? "4" : "9"),
+  );
+}
+
 export function runStage({ spec }: Run) {
-  if (spec.simulation) return undefined;
+  if (spec.simulation) return spec.simulation.fullGame ? spec.simulation.fullGame.speedrun ? "phase12" : "phase10" : undefined;
   if (spec.speedrun) return "phase12";
   if (spec.curriculum?.fineTuneSelector)
     return spec.curriculum.lesson.startsWith("4R") ||
@@ -278,7 +287,8 @@ export function sessionName({ spec }: Run) {
 
 export function runName(run: Run) {
   if (run.spec.simulation)
-    return "Simulate · " + (run.spec.simulation.agent?.name ?? "Survival");
+    return (runStage(run) === "phase12" ? "Phase 12 · Speed training · " : runStage(run) === "phase10" ? "Phase 10 · Full-game training · " : "Simulate · ") +
+      (run.spec.simulation.agent?.name ?? "Survival");
   const id = runStage(run);
   const name =
     id === "phase0"

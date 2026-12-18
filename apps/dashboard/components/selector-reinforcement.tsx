@@ -1,10 +1,12 @@
 "use client";
 
 import { useState } from "react";
+import gameRewards from "../../../packages/core/src/game-rewards.json";
 import Link from "next/link";
 import { Play } from "lucide-react";
 import {
   lessons,
+  fullGameLesson,
   skillScenarios,
   skillScenarioGroups,
   operations,
@@ -18,6 +20,7 @@ import { useSelectorTraining } from "./use-selector-training";
 import { SelectorPreview } from "./skill-selector";
 import s from "./curriculum.module.css";
 
+const sharedScenarios = skillScenarios.filter(s=>lessons.some(l=>l.id===s.id)).length;
 const setup = "/?view=training&stage=phase4r";
 const short = (id?: string) => id?.slice(0, 8);
 
@@ -61,10 +64,11 @@ export function SelectorReinforcement({
       l.id === lesson ||
       (physical && (lesson === "all" || group?.lessons.includes(l))),
   );
+  const fullGame=!physical && lesson===fullGameLesson;
   const active = jobs.some((j) => ["running", "paused"].includes(j.status));
   const training = models.some((m) => m.status === "running");
   const batches = jobs.filter(
-    (j) => j.fineTuneSelector && (j.mode === "Skill scenarios") === physical,
+    (j) => !j.speedrun && j.fineTuneSelector && (j.mode === "Skill scenarios") === physical,
   );
   const disabled = busy || !online || !supported;
 
@@ -72,19 +76,16 @@ export function SelectorReinforcement({
     <div className={s.workspace}>
       <section className={s.banner}>
         <div className={s.line}>
-          <h3>Skill selection from episode rewards</h3>
+          <h3>{physical ? "Choose the right skill" : "Combine skills over longer attempts"}</h3>
           <span className={s.pill}>
-            {physical ? "Step 2 of 2 · 7B" : "Required · Phase 10"}
+            {physical ? "7B" : "10"} · Trains the selector
           </span>
         </div>
         <p>
           {physical ? (
             <>
-              Start with a{" "}
-              <Link href="/?view=training&stage=phase4b">7A checkpoint</Link>.
-              The agent chooses a skill from live observations and a goal. For
-              example, it may need to stop mining, eat, then finish gathering
-              materials for planks.
+              Start with a <Link href="/?view=training&stage=phase4b">7A selector</Link> or a saved 7B candidate.
+              Train on {skillScenarios.length} short scenarios, such as pausing mining to eat and then returning to work.
             </>
           ) : (
             <>
@@ -94,12 +95,10 @@ export function SelectorReinforcement({
               </Link>{" "}
               or a{" "}
               <Link href="/?view=training&stage=phase4r">7B checkpoint</Link>.
-              The agent explores different skills during longer tasks.
+              The selector learns when to switch skills as the agent progresses towards the End.
             </>
           )}{" "}
-          Every run must finish a REINFORCE update and save a new selector
-          checkpoint. The original agent, skill networks and input models stay
-          frozen.
+          Each batch saves a new selector. Specialist skills and input models stay frozen.
         </p>
         <div className={s.stats}>
           <div>
@@ -120,10 +119,23 @@ export function SelectorReinforcement({
           </div>
         </div>
         <p>
-          These runs use the managed curriculum world. Unrestricted full-game
-          training is still planned. Evaluation and comparison runs never update
-          weights.
+          {physical ? (
+            <>{sharedScenarios} of these exercises also appear in <Link href="/?view=training&stage=phase9">Phase 9</Link>.
+              Here, rewards train the selector. In Phase 9, held-out trials test the saved agent for qualification.</>
+          ) : (
+            <>Scenarios use the curriculum world. Full-game attempts use fresh survival worlds on the dedicated simulation server.
+              Test a saved candidate in <Link href="/?view=training&stage=phase9">Phase 9</Link>.</>
+          )}
         </p>
+        {fullGame && (
+          <details className={s.course} open>
+            <summary>Progress rewards · once per world</summary>
+            {Object.entries(gameRewards).map(([id, rule]) => (
+              <div key={id}><strong>{rule.label}</strong><span>+{rule.bonus.toFixed(2)}</span></div>
+            ))}
+            <p>Only verified progress counts. Dying or dropping items does not reset these rewards.</p>
+          </details>
+        )}
         {!online ? (
           <p role="status">Controller offline</p>
         ) : (
@@ -141,15 +153,15 @@ export function SelectorReinforcement({
       )}
       <section className={s.card}>
         <h3>
-          {physical ? "Minecraft scenario course" : "End-to-end training"}
+          {physical ? "Scenario training" : "Progression training"}
         </h3>
         <p>
-          Save an agent with a trained selector and at least two player skills
+          Save an agent with a trained selector and at least two specialist skills
           in{" "}
           <Link href={setup + "&configure=1"} onNavigate={onConfigure}>
             Phase 7B Configuration
           </Link>
-          . Prepare the curriculum world there before starting.
+          . Prepare the curriculum world for arena scenarios only.
         </p>
         <div className={s.form}>
           <label>
@@ -173,7 +185,10 @@ export function SelectorReinforcement({
           </label>
           <label>
             Scenario
-            <select value={lesson} onChange={(e) => pick(e.target.value)}>
+            <select value={lesson} onChange={(e) => {
+              if (e.target.value === fullGameLesson) count(1);
+              pick(e.target.value);
+            }}>
               {physical ? (
                 <>
                   <option value="all">
@@ -201,6 +216,7 @@ export function SelectorReinforcement({
                     : "Choose a scenario"}
                 </option>
               )}
+              {!physical && <option value={fullGameLesson}>Full game · fresh survival worlds</option>}
               {available.map((l) => (
                 <option key={l.id} value={l.id}>
                   {physical ? l.name : l.id + " · " + l.name}
@@ -209,7 +225,7 @@ export function SelectorReinforcement({
             </select>
           </label>
           <label>
-            {physical ? "Episodes per scenario" : "Episodes"}
+            {fullGame ? "Fresh worlds" : physical ? "Episodes per scenario" : "Episodes"}
             <input
               type="number"
               min={1}
@@ -303,7 +319,7 @@ export function SelectorReinforcement({
               active ||
               training ||
               !config ||
-              !selected.length ||
+              (!fullGame && !selected.length) ||
               !Number.isInteger(trials) ||
               trials < 1 ||
               trials > 200 ||
@@ -314,13 +330,13 @@ export function SelectorReinforcement({
             onClick={() =>
               act("/runs", {
                 composition: agent,
-                lesson: selected[0].id,
+                lesson: fullGame ? fullGameLesson : selected[0].id,
                 scenarios: physical ? selected.map((l) => l.id) : undefined,
                 mode: physical ? "Skill scenarios" : "End-to-end",
                 trials,
                 seed,
                 agents: 1,
-                ticks: 300,
+                ticks: fullGame ? 100000 : 300,
                 difficulty: 2,
               })
             }
@@ -331,7 +347,7 @@ export function SelectorReinforcement({
           {active || training ? (
             <small>Another run is active</small>
           ) : (
-            <small>1 agent · difficulty 2 · 300 ticks per skill</small>
+            <small>{fullGame ? "1 agent · up to 100,000 control steps per world · reserves simulation server" : "1 agent · difficulty 2 · 300 ticks per skill"}</small>
           )}
         </div>
       </section>
@@ -362,7 +378,7 @@ export function SelectorReinforcement({
                         " · " +
                         skillScenarios.find((l) => l.id === j.queue[j.cursor])
                           ?.name
-                    : j.queue[0]}{" "}
+                    : j.queue[0] === "10.survival" ? "Full-game progression" : "Progression scenario · " + j.queue[0]}{" "}
                   · {j.compositions[0].name}
                 </h3>
                 <span className={s.pill}>
@@ -377,6 +393,17 @@ export function SelectorReinforcement({
                 Parent {short(j.compositions[0].arbitration?.model)} ·{" "}
                 {j.trials * j.agents * j.queue.length} episodes · seed {j.seed}
               </p>
+              {j.fullGame && (
+                <details className={s.course}>
+                  <summary>Fresh worlds completed · {j.results.length} / {j.queue.length}</summary>
+                  {j.results.map((r, i) => (
+                    <div key={i}>
+                      <strong>World {i + 1} · +{r.progress?.reduce((sum,e)=>sum+gameRewards[e.id].bonus,0).toFixed(2) ?? "0.00"}</strong>
+                      <span>{r.progress?.map(e=>gameRewards[e.id].label).join(", ") || "No milestones earned"}</span>
+                    </div>
+                  ))}
+                </details>
+              )}
               {physical && j.results.length > 0 && (
                 <details className={s.course}>
                   <summary>

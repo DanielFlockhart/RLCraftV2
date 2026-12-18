@@ -36,11 +36,11 @@ export function SelectorPretraining({ online }: { online: boolean }) {
       )}
       <section className={s.banner}>
         <div className={s.line}>
-          <h3>Neural skill selector</h3>
+          <h3>Learn from labelled examples</h3>
           <span className={s.pill}>Phase 7A</span>
         </div>
         <p>
-          The same goal can require different skills. To get wood, the agent
+          Each example teaches the selector which specialist to use. To get wood, the agent
           might mine a tree, pick up a dropped log or retrieve one from a
           remembered cache. A threat can interrupt any of those choices.
         </p>
@@ -69,9 +69,8 @@ export function SelectorPretraining({ online }: { online: boolean }) {
           </div>
         </div>
         <p>
-          Next, <Link href={arena}>7B · Reinforcement learning</Link> uses real
-          Minecraft outcomes to refine a copy of this selector. Phase 10 updates
-          it again during end-to-end training.
+          Save the first selector here. Then use <Link href={arena}>7B</Link> to
+          refine it with rewards from Minecraft scenarios.
         </p>
         <div className={s.line}>
           <button

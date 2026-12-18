@@ -37,6 +37,7 @@ export async function miningTrial(
   let remembered: Vec3 | undefined,
     digging: Promise<void> | undefined,
     error: string | undefined;
+  let firstSight: number | undefined, lostSight = false, reacquiredAt: number | undefined;
   let alignedTicks = 0,
     ticks = 0,
     acquired = 0,
@@ -94,7 +95,11 @@ export async function miningTrial(
       cursor.name === (covers.length ? "dirt" : f.item);
     if (aligned && ticks > 0) alignedTicks++;
     if (aligned && !acquired) acquired = Math.max(1, ticks);
-    if (seen.length) remembered = center(seen[0]);
+    if (seen.length) {
+      remembered = center(seen[0]);
+      firstSight ??= ticks;
+      if (lostSight) reacquiredAt ??= ticks;
+    } else if (firstSight !== undefined) lostSight = true;
     const drop =
       extract &&
       b.nearestEntity(
@@ -122,7 +127,8 @@ export async function miningTrial(
         (f.quantity * (extract ? 2 : 1));
     const done = aim
       ? aligned &&
-        (m.variant !== 5 || pos.distanceTo(initial) > 0.6) &&
+        (m.variant !== 5 || (pos.distanceTo(initial) > 0.6 &&
+          Math.hypot(b.entity.velocity.x, b.entity.velocity.z) > 0.04)) &&
         (m.variant !== 13 || turned)
       : !remaining.length && (!extract || gained >= f.quantity);
     const ahead = pos
@@ -178,10 +184,13 @@ export async function miningTrial(
       miningInputs: inputs,
       miningStats: {
         material: f.item,
+        variant: m.variant,
+        targetHeight: f.targets[0].y,
         environment: m.environment,
         lesson: m.lesson,
         ticks,
         alignedTicks,
+        ...(f.session.neatRevision === 2 ? { firstSight: firstSight ?? -1, reacquiredAt: reacquiredAt ?? -1 } : {}),
         acquisitionTicks: acquired,
         acquired: Number(acquired > 0),
         quota: extract ? f.quantity : 0,

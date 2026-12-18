@@ -221,7 +221,8 @@ export class DatasetManager {
       if(!existsSync(file)) continue;
       const j=JSON.parse(readFileSync(file,"utf8"));
       if(j.id===id && j.generatorId==="progression" && j.status==="completed" &&
-         idSchema.safeParse(j.perceptionModel).success && idSchema.safeParse(j.recordings).success)
+         (idSchema.safeParse(j.planningDataset).success ||
+          (idSchema.safeParse(j.perceptionModel).success && idSchema.safeParse(j.recordings).success)))
         this.jobs.set(id,j);
     }
   }

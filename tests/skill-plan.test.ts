@@ -43,7 +43,7 @@ test("all networks screen retained candidates on shared starts and confirm indep
         const t = skillTask(p);
         finishPanel(p, {
           runId: "test",
-          wins,
+          wins: Math.round(wins * t.generations / (t.panel === "screen" ? 4 : 8)),
           trials: t.generations * settings.agents,
           slot: t.slot!,
           panel: t.panel!,
@@ -68,7 +68,7 @@ test("all networks screen retained candidates on shared starts and confirm indep
         assert.equal(skillTask(p).step, step - 1);
         assert.equal(skillTask(p).sourceRunId, "train" + step);
         score(15);
-        assert.equal(p.champions.at(-1)?.regressionDelta, -0.0625);
+        assert.equal(p.champions.at(-1)?.regressionDelta, (reference.generations * 2 - 1) / (reference.generations * 2) - 1);
       }
       assert.equal(p.champions.length, step + 1);
       assert.equal(p.history.at(-1)?.step, step);

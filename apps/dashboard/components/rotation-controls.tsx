@@ -4,6 +4,7 @@ import { useState, useEffect } from "react";
 import { Repeat2, Play, Pause, SkipForward, Square } from "lucide-react";
 import type {
   RotationCommand,
+  RotationPhase,
   RotationSettings,
   RotationStatus,
 } from "../../../packages/core/src/training-rotation";
@@ -43,14 +44,18 @@ export function useRotation() {
     };
   }, [busy]);
   const [actionError, setActionError] = useState("");
-  async function act(action: RotationCommand, settings?: RotationSettings) {
+  async function act(
+    action: RotationCommand,
+    settings?: RotationSettings,
+    phase?: RotationPhase,
+  ) {
     setBusy(true);
     setActionError("");
     try {
       const res = await fetch(endpoint, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ action, settings }),
+        body: JSON.stringify({ action, settings, phase }),
       });
       const data = await res.json();
       if (!res.ok) throw Error(data.error ?? "Unable to update rotation");
@@ -138,7 +143,7 @@ export function RotationControls({
             {status.state === "paused" ? (
               <button
                 className="primary"
-                disabled={busy}
+                disabled={busy || !status.current.length}
                 onClick={() => void act("resume")}
               >
                 <Play size={14} />
@@ -177,8 +182,10 @@ export function RotationControls({
         )}
       </div>
       <div className={styles.queue}>
-        Adaptive rotation gives slower phases up to twice the base time.
-        Maintenance takes 15–30 minutes. Each server switches independently.
+        Progress-based scheduling gives improving phases up to twice the base
+        time and consistent passes up to three times the base. Stalled lessons
+        get half a turn for corrective practice. Each server switches
+        independently.
       </div>
       {!stopped && (
         <div className={styles.queue}>
@@ -193,14 +200,34 @@ export function RotationControls({
                 <>
                   {" "}
                   · {i.allocation.minutes} min ({i.allocation.kind}
+                  {i.allocation.reason && ` · ${i.allocation.reason}`}
                   {i.allocation.target && ` · ${i.allocation.target}`})
                 </>
               )}
             </span>
           ))}
-          <span>Next · {status.next.map(stageCode).join(" / ")}</span>
+          <span>
+            Next ·{" "}
+            {status.next.map(stageCode).join(" / ") || "No eligible phases"}
+          </span>
         </div>
       )}
+      {status?.suspended &&
+        (Object.keys(status.suspended) as RotationPhase[]).map((phase) => (
+          <div className={styles.actions} key={phase}>
+            <span role="alert">
+              {stageCode(phase)} suspended after repeated errors ·{" "}
+              {status.suspended?.[phase]?.reason}
+            </span>
+            <button
+              className="secondary"
+              disabled={busy || status.current.some((t) => t.phase === phase)}
+              onClick={() => void act("retry", undefined, phase)}
+            >
+              Return {stageCode(phase)} to rotation
+            </button>
+          </div>
+        ))}
       {error && <p role="alert">{error}</p>}
     </div>
   );

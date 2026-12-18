@@ -343,6 +343,10 @@
 .identity {
   gap: 13px;
 }
+.identity > div {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
 .identity > svg {
   margin: 0 0 auto auto;
   flex: none;
